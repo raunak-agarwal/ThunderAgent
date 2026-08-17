@@ -27,15 +27,24 @@ def add_program(router, program_id, *, tokens, status, backend_url=None, acting_
     return state
 
 
-def add_paused_program(router, program_id, *, tokens, step_count, status):
-    """Place a program in the global waiting queue as the router would."""
+def add_paused_program(router, program_id, *, tokens, step_count, status,
+                       origin_backend=None):
+    """Place a program in the global waiting queue as the router would.
+
+    With origin_backend the entry mimics a scheduler demotion (CPU tier,
+    origin affinity); without it, a new/spilled program (waiting tier).
+    """
     state = router.get_or_create_program(program_id)
     state.total_tokens = tokens
     state.step_count = step_count
     state.status = status
     state.state = ProgramState.PAUSED
     state.waiting_event = asyncio.Event()
-    router._add_to_global_waiting_queue_sync(program_id, state, backend=None)
+    backend = router.backends.get(origin_backend) if origin_backend else None
+    if backend is not None:
+        state.origin_backend = origin_backend
+    router._add_to_global_waiting_queue_sync(
+        program_id, state, backend=backend, tier="cpu" if backend else "waiting")
     return state
 
 
@@ -93,6 +102,47 @@ def test_cancelled_queued_request_releases_program():
         await asyncio.gather(task, return_exceptions=True)
         assert "p2" not in router.programs
         assert "p2" not in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+def test_release_during_weight_sync_refuses_request():
+    """A request held by weight sync has registered no liveness yet (neither
+    waiters nor in_flight); releasing its program during the hold must not
+    let it proceed and re-register the terminated object on a backend."""
+    async def body():
+        router = make_router()
+        await router.begin_weight_sync()
+        p1 = router.get_or_create_program("p1")
+        task = asyncio.create_task(router.update_program_before_request("p1", p1, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+
+        assert await router.release_program("p1")
+        await router.end_weight_sync()
+
+        ok = await asyncio.wait_for(task, timeout=2.0)
+        assert ok is False
+        assert "p1" not in router.programs
+        assert "p1" not in router.backends["http://backend0"]._programs
+        await router.client.aclose()
+    run(body())
+
+
+def test_parked_acting_entry_does_not_block_direct_admission():
+    """The fairness gate holds new programs only behind request-ready queued
+    work; a parked ACTING entry (no pending request) can sit in the pool
+    indefinitely and must not tax every arrival a scheduler tick."""
+    async def body():
+        router = make_router(capacity=10_000)
+        add_paused_program(router, "parked", tokens=100, step_count=3,
+                           status=ProgramStatus.ACTING)
+        assert router._select_backend_for_new_program(100) == "http://backend0"
+
+        # A request-ready entry restores the FIFO gate.
+        add_paused_program(router, "ready", tokens=100, step_count=2,
+                           status=ProgramStatus.REASONING)
+        assert router._select_backend_for_new_program(100) is None
         await router.client.aclose()
     run(body())
 
@@ -158,6 +208,48 @@ def test_marking_stops_once_projected_release_covers_overflow():
                         backend_url=url)
 
         # 900 tokens + 300 buffer = 1200 > 1000: one 300-token victim suffices.
+        await router._pause_until_safe(router.backends[url])
+
+        marked = [p for p in router.programs.values() if p.marked_for_pause]
+        assert len(marked) == 1
+        await router.client.aclose()
+    run(body())
+
+
+def test_cleared_mark_subtracts_pledged_snapshot():
+    """total_tokens can drop between mark and clear (authoritative usage);
+    subtracting the current value would leave phantom pledged capacity that
+    suppresses all future marking."""
+    async def body():
+        router = make_router(capacity=1_000)
+        backend = router.backends["http://backend0"]
+        state = add_program(router, "p", tokens=1_000, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+
+        router._mark_program_for_pause("p", state)
+        assert backend.future_paused_tokens == 1_000
+
+        # Request finishes with real usage far below the estimate; the mark
+        # clears and pauses the program on this boundary.
+        router.update_program_after_request("p", state, total_tokens=100, prompt_tokens=0)
+        assert state.state == ProgramState.PAUSED
+        assert backend.future_paused_tokens == 0  # exactly the pledge, no residue
+        await router.client.aclose()
+    run(body())
+
+
+def test_mark_projection_includes_freed_buffer():
+    """A marked program frees its per-program buffer too when it pauses;
+    omitting it from the projection marks unnecessary extra victims."""
+    async def body():
+        router = make_router(capacity=780)
+        url = "http://backend0"
+        for i in range(3):
+            add_program(router, f"r{i}", tokens=260, status=ProgramStatus.REASONING,
+                        backend_url=url)
+
+        # 780 tokens + 300 buffer = 1080 -> 300 over; one victim frees
+        # 260 + 100 buffer = 360, which covers it. Tokens alone would not.
         await router._pause_until_safe(router.backends[url])
 
         marked = [p for p in router.programs.values() if p.marked_for_pause]
@@ -355,18 +447,130 @@ def test_paused_acting_program_not_resumed_without_pending_request():
     run(body())
 
 
+def test_swap_demotes_idler_resident_for_ready_program():
+    """An exactly-full backend must not deadlock ready work behind an idle
+    resident: with decay off (MORI default) neither resume (no free room)
+    nor demotion (no overflow) would ever fire — the swap displaces the
+    more-idle resident."""
+    async def body():
+        router = make_router(capacity=1_000, use_acting_token_decay=False,
+                             victim_policy="idleness")
+        resident = add_program(router, "resident", tokens=900,
+                               status=ProgramStatus.ACTING,
+                               backend_url="http://backend0", acting_age=300.0)
+        resident.step_windows.append([1.0, 10.0])   # historically idle too
+        ready = add_paused_program(router, "ready", tokens=700, step_count=3,
+                                   status=ProgramStatus.REASONING)
+        ready.step_windows.append([10.0, 0.5])      # busy program, pending request
+
+        await router._greedy_resume()
+
+        assert ready.state == ProgramState.ACTIVE
+        assert ready.backend_url == "http://backend0"
+        assert resident.state == ProgramState.PAUSED
+        assert "resident" in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+def test_swap_never_demotes_busier_resident():
+    """The swap is strictly idleness-ordered: a resident busier than the
+    candidate is never displaced (this also makes the swap thrash-free)."""
+    async def body():
+        router = make_router(capacity=1_000, use_acting_token_decay=False,
+                             victim_policy="idleness")
+        resident = add_program(router, "resident", tokens=900,
+                               status=ProgramStatus.ACTING,
+                               backend_url="http://backend0", acting_age=0.5)
+        resident.step_windows.append([10.0, 0.5])   # busy resident
+        lazy = add_paused_program(router, "lazy", tokens=700, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        lazy.step_windows.append([1.0, 10.0])       # idle candidate
+
+        await router._greedy_resume()
+
+        assert resident.state == ProgramState.ACTIVE
+        assert lazy.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_unplaceable_candidate_does_not_block_smaller_ones():
+    """Selection and placement are a single pass: a program too large for
+    every backend must not consume an aggregate budget that starves later,
+    placeable candidates (two 1K replicas summing to 2K fit no 1.5K program,
+    but must still admit a 0.8K one)."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000)
+        huge = add_paused_program(router, "huge", tokens=1_500, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        newp = add_paused_program(router, "newp", tokens=800, step_count=1,
+                                  status=ProgramStatus.REASONING)
+
+        await router._greedy_resume()
+
+        assert huge.state == ProgramState.PAUSED
+        assert newp.state == ProgramState.ACTIVE
+        await router.client.aclose()
+    run(body())
+
+
+def test_cpu_tier_ready_promoted_before_waiting_ready():
+    """MORI promotion order: CPU-resident ready programs outrank spilled/
+    discarded ones — their KV is still warm, so promoting them first
+    minimizes re-prefill."""
+    async def body():
+        router = make_router(capacity=300)
+        w = add_paused_program(router, "w", tokens=100, step_count=3,
+                               status=ProgramStatus.REASONING)  # waiting tier
+        c = add_paused_program(router, "c", tokens=100, step_count=3,
+                               status=ProgramStatus.REASONING,
+                               origin_backend="http://backend0")  # cpu tier
+
+        await router._greedy_resume()  # capacity fits exactly one
+
+        assert c.state == ProgramState.ACTIVE
+        assert w.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_cpu_tier_budget_spills_oldest_to_waiting():
+    """The CPU tier mirrors LMCache's bounded LRU DRAM: a new demotion past
+    the budget spills the oldest entry, which loses affinity and priority."""
+    async def body():
+        router = make_router(capacity=10_000, cpu_cache_tokens=500)
+        url = "http://backend0"
+        a = add_program(router, "a", tokens=300, status=ProgramStatus.ACTING,
+                        backend_url=url, acting_age=10.0)
+        router._pause_program("a", a)
+        assert router.global_waiting_queue["a"].tier == "cpu"
+
+        b = add_program(router, "b", tokens=300, status=ProgramStatus.ACTING,
+                        backend_url=url, acting_age=1.0)
+        router._pause_program("b", b)
+
+        assert router.global_waiting_queue["b"].tier == "cpu"  # newest stays
+        spilled = router.global_waiting_queue["a"]
+        assert spilled.tier == "waiting"
+        assert spilled.origin_backend is None
+        assert a.origin_backend is None
+        await router.client.aclose()
+    run(body())
+
+
 def test_resume_prefers_origin_backend_when_it_fits():
-    """MORI-style affinity: the origin backend may still hold the program's
-    KV (HBM LRU or an offloading layer), so resume goes there when it has
-    room even if another backend has more."""
+    """MORI-style affinity: a CPU-tier program's KV plausibly still lives on
+    its origin node (HBM LRU or LMCache DRAM), so resume goes there when it
+    has room even if another backend has more."""
     async def body():
         router = make_router(num_backends=2, capacity=10_000)
-        # backend1 has strictly more room; plain BFD would pick it.
+        # backend1 has strictly more room; plain most-free would pick it.
         add_program(router, "resident", tokens=2_000, status=ProgramStatus.REASONING,
                     backend_url="http://backend0")
         p = add_paused_program(router, "p", tokens=500, step_count=3,
-                               status=ProgramStatus.REASONING)
-        p.origin_backend = "http://backend0"
+                               status=ProgramStatus.REASONING,
+                               origin_backend="http://backend0")
 
         await router._greedy_resume()
 
@@ -382,8 +586,27 @@ def test_resume_migrates_when_origin_backend_lacks_capacity():
         add_program(router, "hog", tokens=900, status=ProgramStatus.REASONING,
                     backend_url="http://backend0")
         p = add_paused_program(router, "p", tokens=500, step_count=3,
+                               status=ProgramStatus.REASONING,
+                               origin_backend="http://backend0")
+
+        await router._greedy_resume()
+
+        assert p.state == ProgramState.ACTIVE
+        assert p.backend_url == "http://backend1"
+        await router.client.aclose()
+    run(body())
+
+
+def test_spilled_program_placed_by_most_free_not_affinity():
+    """A waiting-tier (spilled/discarded) program has no resident KV, so
+    stickiness buys nothing: most-free placement wins."""
+    async def body():
+        router = make_router(num_backends=2, capacity=10_000)
+        add_program(router, "resident", tokens=2_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        # Waiting tier: no origin_backend on the queue entry.
+        p = add_paused_program(router, "p", tokens=500, step_count=3,
                                status=ProgramStatus.REASONING)
-        p.origin_backend = "http://backend0"
 
         await router._greedy_resume()
 
@@ -539,10 +762,19 @@ def test_shared_tokens_credit_dies_with_contributing_programs():
 
         await router.release_program("old")
 
-        # Credit clamped to tracked reasoning tokens (now 0): a 14,809-token
-        # request must see only the physical 10,000, not 18,000.
+        # Credit clamped to the still-reasoning tokens of its contributors
+        # (now none): a 14,809-token request must see only the physical
+        # 10,000, not 18,000.
         assert backend.remaining_capacity() == 10_000
         assert router._select_backend_for_new_program(14_809) is None
+
+        # An unrelated later arrival must not resurrect the departed
+        # program's credit (an aggregate clamp would re-activate all 8,000
+        # and admit another 8K into the full backend).
+        add_program(router, "unrelated", tokens=9_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        assert backend.effective_shared_tokens == 0
+        assert router._select_backend_for_new_program(8_000) is None
         await router.client.aclose()
     run(body())
 

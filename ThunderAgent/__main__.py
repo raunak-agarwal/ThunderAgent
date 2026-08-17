@@ -38,7 +38,14 @@ def main() -> int:
                         action="store_true", default=False,
                         help="Only transition a program to ACTING when its last in-flight "
                              "request finishes (for clients making parallel calls under one "
-                             "program_id); off by default")
+                             "program_id); off by default. Fixes only the phase transition — "
+                             "capacity still tracks the largest branch, so subagents should "
+                             "use their own program_id")
+    parser.add_argument("--cpu-cache-tokens", type=int, default=0,
+                        help="Modeled per-backend CPU DRAM budget in tokens (set to LMCache's "
+                             "max_local_cpu_size). Demoted programs keep origin affinity while "
+                             "among the newest within budget; older ones spill to the waiting "
+                             "tier (0 = unbounded, every demoted program keeps affinity)")
     parser.add_argument("--victim-policy", default="size", choices=["size", "idleness"],
                         help="Pause/resume ordering: 'size' = smallest context first "
                              "(ThunderAgent paper), 'idleness' = most idle first on pause, "
@@ -70,6 +77,7 @@ def main() -> int:
         track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
+        cpu_cache_tokens=args.cpu_cache_tokens,
     )
     set_config(config)
     

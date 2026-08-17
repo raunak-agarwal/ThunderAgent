@@ -29,7 +29,14 @@ def main() -> int:
     ap.add_argument("--in-flight-tracking", dest="track_in_flight",
                     action="store_true", default=False,
                     help="Transition to ACTING only when the last in-flight request of a "
-                         "program finishes (for parallel calls under one program_id)")
+                         "program finishes (for parallel calls under one program_id). "
+                         "Fixes only the phase transition — capacity still tracks the "
+                         "largest branch; subagents should use their own program_id")
+    ap.add_argument("--cpu-cache-tokens", type=int, default=0,
+                    help="Modeled per-backend CPU DRAM budget in tokens (set to LMCache's "
+                         "max_local_cpu_size). Demoted programs keep origin affinity while "
+                         "among the newest within budget; older ones spill to the waiting "
+                         "tier (0 = unbounded, every demoted program keeps affinity)")
     ap.add_argument("--victim-policy", default="size", choices=["size", "idleness"],
                     help="'size' = smallest context first (paper), 'idleness' = MORI-style "
                          "most-idle-first pause / least-idle-first resume")
@@ -76,6 +83,7 @@ def main() -> int:
         track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
+        cpu_cache_tokens=args.cpu_cache_tokens,
     )
     set_config(cfg)
 
@@ -96,6 +104,7 @@ def main() -> int:
         track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
+        cpu_cache_tokens=args.cpu_cache_tokens,
     )
 
     def caps():
@@ -126,6 +135,7 @@ def main() -> int:
               f"halflife={router.acting_token_halflife:.1f}s "
               f"lease={args.program_lease_seconds:.0f}s "
               f"in_flight_tracking={args.track_in_flight} "
+              f"cpu_cache_tokens={args.cpu_cache_tokens} "
               f"acting_token_weight={args.acting_token_weight} profile={args.profile}", flush=True)
         try:
             yield

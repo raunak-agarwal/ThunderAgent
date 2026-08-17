@@ -54,6 +54,11 @@ class BackendState:
         # Shared tokens (prefix cache savings), updated only during thrashing check
         # = reasoning_program_tokens - vllm_actual_used_tokens
         self.shared_tokens: int = 0
+
+        # Program ids whose reasoning tokens the current shared_tokens value
+        # was computed against. The credit is only valid while those programs
+        # are still reasoning here; see effective_shared_tokens.
+        self._shared_contributors: set = set()
         
         # Future paused tokens: sum of tokens from REASONING programs marked for pause
         # These will be released when they transition to ACTING
@@ -136,19 +141,34 @@ class BackendState:
         self.shared_tokens = self.metrics_client.calculate_shared_tokens(
             self.reasoning_program_tokens
         )
+        self._shared_contributors = {
+            pid for pid, p in self._programs.items()
+            if p.status == ProgramStatus.REASONING
+        }
 
     @property
     def effective_shared_tokens(self) -> int:
-        """Prefix-savings credit, bounded by what is still tracked.
+        """Prefix-savings credit, bounded by the programs that earned it.
 
         shared_tokens was computed against the reasoning programs present at
-        the last successful metrics fetch. Once those programs release or
-        transition to ACTING, their cached credit must not keep admitting
-        unrelated work beyond physical capacity — the savings can never
-        exceed the reasoning tokens currently tracked. Errs toward
-        under-admission between refreshes.
+        the last successful metrics fetch. The credit deflates as those
+        specific programs release or transition to ACTING; unrelated
+        later arrivals must not resurrect it (an aggregate clamp would let a
+        new 9K program re-activate 8K of credit earned by a departed one and
+        over-admit beyond physical capacity). Errs toward under-admission
+        between refreshes.
         """
-        return min(self.shared_tokens, self.reasoning_program_tokens)
+        contributed = sum(
+            p.total_tokens for pid, p in self._programs.items()
+            if pid in self._shared_contributors
+            and p.status == ProgramStatus.REASONING
+        )
+        return min(self.shared_tokens, contributed)
+
+    @property
+    def marked_program_count(self) -> int:
+        """Number of programs on this backend marked for pause."""
+        return sum(1 for p in self._programs.values() if p.marked_for_pause)
 
     @property
     def active_program_tokens_ratio(self) -> float:
@@ -185,15 +205,18 @@ class BackendState:
         where buffer = active_count * BUFFER_PER_PROGRAM
         
         Args:
-            include_future_release: If True, subtract future_paused_tokens from the calculation.
-                                   Use this when checking if more programs need to be paused.
+            include_future_release: If True, subtract future_paused_tokens
+                                   plus the per-program buffer each marked
+                                   program will free when it actually pauses.
+                                   Use this when checking if more programs
+                                   need to be paused.
         """
         if not self.cache_config:
             return 0
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
         required = self.active_program_tokens - self.effective_shared_tokens + buffer
         if include_future_release:
-            required -= self.future_paused_tokens
+            required -= self.future_paused_tokens + self.marked_program_count * BUFFER_PER_PROGRAM
         overflow = required - self.cache_config.total_tokens_capacity
         return max(0, overflow)
     

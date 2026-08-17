@@ -267,13 +267,14 @@ def test_cli_import_order_honors_set_config():
         "from ThunderAgent.config import Config, set_config\n"
         "set_config(Config(backends=['http://flagged:9'], router_mode='default',\n"
         "                  program_lease_seconds=42.0, victim_policy='idleness',\n"
-        "                  track_in_flight=True))\n"
+        "                  track_in_flight=True, cpu_cache_tokens=7777))\n"
         "from ThunderAgent.app import router\n"
         "assert list(router.backends) == ['http://flagged:9'], list(router.backends)\n"
         "assert router.scheduling_enabled is False\n"
         "assert router.program_lease_seconds == 42.0\n"
         "assert router.victim_policy == 'idleness'\n"
         "assert router.track_in_flight is True\n"
+        "assert router.cpu_cache_tokens == 7777\n"
     )
     repo_root = Path(__file__).resolve().parent.parent
     proc = subprocess.run([sys.executable, "-c", code], cwd=repo_root,

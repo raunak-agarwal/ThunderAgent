@@ -7,6 +7,9 @@ tool-call/reasoning time ratio over its last 5 steps) and acting-token decay
 OFF (MORI has no decay function — promotion uses actual capacity; idle
 programs free capacity by being demoted as their idleness rises, not by
 their counted weight decaying, which avoids resume-into-demotion churn).
+Pass --cpu-cache-tokens (set to LMCache's max_local_cpu_size) to bound the
+modeled CPU tier: demoted programs keep origin affinity while within budget,
+older ones spill to the discarded waiting tier.
 The engine-side half of MORI (typed KV block labels) needs inference-engine
 support that vLLM does not have yet — see docs/ta-vs-mori.md.
 """

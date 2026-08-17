@@ -32,6 +32,11 @@ class PausedInfo:
     paused_at: float
     origin_backend: Optional[str]  # None for new programs that haven't been assigned yet
     step_count: int
+    # "cpu": demoted from a backend, KV plausibly still in that node's DRAM
+    # (LMCache) — keeps origin affinity and top promotion priority.
+    # "waiting": discarded — new programs never admitted, or cpu entries
+    # spilled past the modeled DRAM budget; resumed by most-free placement.
+    tier: str = "waiting"
 
 
 class MultiBackendRouter:
@@ -70,6 +75,7 @@ class MultiBackendRouter:
         track_in_flight: bool = False,
         program_lease_seconds: float = 0.0,
         victim_policy: str = "size",
+        cpu_cache_tokens: int = 0,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
@@ -107,7 +113,19 @@ class MultiBackendRouter:
         self.programs: Dict[str, Program] = {}
 
         # Global paused pool shared across backends (program_id -> PausedInfo).
+        # Each entry is tiered (MORI §4.1): "cpu" — demoted from a backend
+        # whose node-local DRAM (LMCache) plausibly still holds its KV; keeps
+        # origin affinity and top promotion priority. "waiting" — discarded:
+        # new programs never admitted, and cpu entries spilled past the DRAM
+        # budget; placed by most-free capacity, full re-prefill on resume.
         self.global_waiting_queue: Dict[str, PausedInfo] = {}
+
+        # Modeled per-backend CPU DRAM budget in tokens (mirror LMCache's
+        # max_local_cpu_size). The router cannot direct where KV lives; it
+        # mirrors LMCache's own bounded LRU: the newest demotions up to this
+        # budget count as CPU-resident, older ones spill to "waiting".
+        # 0 = unbounded tier (every demoted program keeps affinity).
+        self.cpu_cache_tokens = cpu_cache_tokens
 
         # Lock for atomic claim (select + pop) from global_waiting_queue.
         self.pause_resume_lock = asyncio.Lock()
@@ -374,10 +392,15 @@ class MultiBackendRouter:
             None if should wait in queue
         """
         from ..backend.state import BUFFER_PER_PROGRAM
-        
-        # Only assign if queue is empty and backend has capacity
-        if len(self.global_waiting_queue) > 0:
-            return None  # Queue not empty, must wait for fairness
+
+        # Fairness gate: only request-ready queued programs block direct
+        # admission. Parked ACTING entries (no pending request) can sit in
+        # the pool indefinitely and must not tax every new arrival a
+        # scheduler tick when capacity is free.
+        for pid in self.global_waiting_queue:
+            waiting = self.programs.get(pid)
+            if waiting is not None and waiting.status == ProgramStatus.REASONING:
+                return None  # ready work is ahead in the queue, must wait
         
         # Find backend with least active tokens that has capacity for this program
         best_backend = None
@@ -414,6 +437,12 @@ class MultiBackendRouter:
         if not self._weight_sync_event.is_set():
             logger.debug(f"Program {program_id} waiting for weight sync to complete")
             await self._weight_sync_event.wait()
+            if self.programs.get(program_id) is not state:
+                # Released while held (explicit release, or the idle lease —
+                # a request parked here has not registered any liveness yet).
+                # Proceeding would resurrect the terminated object into
+                # backend accounting; refuse and let the client retry.
+                return False
 
         arrival = time.time()
         # Close the previous step's acting interval (tool-call duration) for
@@ -627,9 +656,11 @@ class MultiBackendRouter:
         elif backend and state.state == ProgramState.ACTIVE:
             backend.unregister_program(program_id)
         
-        # Clear mark if was marked
+        # Clear mark if was marked (subtract the pledged snapshot, not the
+        # possibly-drifted current total)
         if backend and state.marked_for_pause:
-            backend.future_paused_tokens -= state.total_tokens
+            backend.future_paused_tokens -= state.marked_tokens
+            state.marked_tokens = 0
             if backend.future_paused_tokens < 0:
                 backend.future_paused_tokens = 0
             state.marked_for_pause = False
@@ -655,6 +686,7 @@ class MultiBackendRouter:
 
     def _add_to_global_waiting_queue_sync(
         self, program_id: str, state: Program, backend: Optional[BackendState] = None,
+        tier: str = "waiting",
     ) -> None:
         """Add a program to the global waiting queue (synchronous version)."""
         paused_info = PausedInfo(
@@ -663,6 +695,7 @@ class MultiBackendRouter:
             paused_at=time.time(),
             origin_backend=backend.url if backend else None,
             step_count=state.step_count,
+            tier=tier,
         )
         self.global_waiting_queue[program_id] = paused_info
 
@@ -755,22 +788,55 @@ class MultiBackendRouter:
         
         # Unregister from backend
         backend.unregister_program(program_id)
-        
-        # Add to global paused pool
-        self._add_to_global_waiting_queue_sync(program_id, state, backend)
-        
+
+        # Add to global paused pool: demoted programs enter the CPU tier of
+        # their origin (their KV plausibly lands in that node's DRAM via the
+        # offloading layer). May spill older entries past the DRAM budget.
+        self._add_to_global_waiting_queue_sync(program_id, state, backend, tier="cpu")
+
         # Save origin backend and clear current backend
         state.origin_backend = state.backend_url
         state.backend_url = None
         state.state = ProgramState.PAUSED
-        
+
         # Create waiting event if needed
         if state.waiting_event is None:
             state.waiting_event = asyncio.Event()
         else:
             state.waiting_event.clear()
-        
+
+        if self.cpu_cache_tokens > 0:
+            self._enforce_cpu_budget(backend.url)
+
         logger.info(f"Paused program {program_id} from {state.origin_backend} (tokens={state.total_tokens})")
+
+    def _enforce_cpu_budget(self, backend_url: str) -> None:
+        """Spill the oldest CPU-tier entries of a backend past the DRAM budget.
+
+        Mirrors LMCache's bounded LRU CPU cache: at most cpu_cache_tokens of
+        demoted KV is attributed to a node's DRAM; a new demotion evicts the
+        oldest. Spilled entries become "waiting" (discarded): they lose origin
+        affinity — their KV is gone, so most-free placement beats stickiness —
+        and rank below CPU-resident programs on promotion.
+        """
+        entries = [info for info in self.global_waiting_queue.values()
+                   if info.tier == "cpu" and info.origin_backend == backend_url]
+        load = sum(e.total_tokens for e in entries)
+        if load <= self.cpu_cache_tokens:
+            return
+        for info in sorted(entries, key=lambda e: e.paused_at):  # oldest first
+            if load <= self.cpu_cache_tokens:
+                break
+            info.tier = "waiting"
+            info.origin_backend = None
+            spilled = self.programs.get(info.program_id)
+            if spilled is not None:
+                spilled.origin_backend = None
+            load -= info.total_tokens
+            logger.info(
+                f"CPU tier of {backend_url} over budget ({self.cpu_cache_tokens} tokens); "
+                f"spilled {info.program_id} to waiting tier (tokens={info.total_tokens})"
+            )
 
     def _mark_program_for_pause(self, program_id: str, state: Program) -> None:
         """Mark a REASONING program for pause. It will be paused on next request.
@@ -780,11 +846,15 @@ class MultiBackendRouter:
         backend = self.backends.get(state.backend_url)
         if not backend:
             return
-        
+
         state.marked_for_pause = True
-        backend.future_paused_tokens += state.total_tokens
-        
-        logger.info(f"Marked program {program_id} for pause (tokens={state.total_tokens}, future_paused={backend.future_paused_tokens})")
+        # Snapshot the pledge: total_tokens can change before the mark clears
+        # (authoritative usage, streaming), and the clear must subtract
+        # exactly what was added or phantom pledged capacity accumulates.
+        state.marked_tokens = state.total_tokens
+        backend.future_paused_tokens += state.marked_tokens
+
+        logger.info(f"Marked program {program_id} for pause (tokens={state.marked_tokens}, future_paused={backend.future_paused_tokens})")
 
     def _clear_mark_and_pause(self, program_id: str, state: Program) -> None:
         """Clear the mark from a program and pause it.
@@ -795,12 +865,13 @@ class MultiBackendRouter:
         if not backend:
             return
         
-        # Clear the mark and subtract from future_paused_tokens
+        # Clear the mark and subtract exactly the pledged snapshot
         state.marked_for_pause = False
-        backend.future_paused_tokens -= state.total_tokens
+        backend.future_paused_tokens -= state.marked_tokens
+        state.marked_tokens = 0
         if backend.future_paused_tokens < 0:
             backend.future_paused_tokens = 0
-        
+
         # Now actually pause the program
         self._pause_program(program_id, state)
 
@@ -984,146 +1055,160 @@ class MultiBackendRouter:
         if paused_count > 0:
             logger.info(f"Scheduler paused/marked {paused_count} programs on {backend.url}")
 
+    def _resume_capacity(self, backend: BackendState) -> float:
+        """Remaining capacity as the resume logic sees it (decayed if enabled)."""
+        return (backend.remaining_capacity_with_decay()
+                if backend.use_acting_token_decay
+                else backend.remaining_capacity())
+
+    def _healthy_backends(self) -> List[BackendState]:
+        return [b for b in self.backends.values() if b.healthy and b.cache_config]
+
     async def _greedy_resume(self):
-        """Resume waiting programs using Best Fit Decreasing (BFD) bin-packing.
+        """Promote request-ready paused programs, one at a time in priority order.
 
-        Algorithm:
-        1. Compute total backend capacity across all healthy backends.
-        2. Select programs in priority order whose cumulative required tokens
-           ≤ total capacity — the maximum set we can possibly resume.
-        3. Placement: sort selected programs descending by required tokens;
-           each goes to its origin backend if that backend still has room
-           (affinity-preserving, MORI-style — its KV may still be resident
-           there in HBM or an offloading layer), else to the backend with the
-           highest remaining capacity (BFD); re-sort after each placement.
-        4. Terminate when all selected programs are placed or the smallest
-           remaining program exceeds every backend's remaining capacity.
+        Only request-ready programs (status REASONING — a pending request
+        sets it before queueing) are promoted: resuming a paused ACTING
+        program places idle KV straight back under the demotion pass,
+        producing resume/pause churn with no request served. It is promoted
+        when its next request queues, or collected by the idle lease.
 
-        Only request-ready programs are promoted (status REASONING — a
-        pending request sets it before queueing): resuming a paused ACTING
-        program places idle KV straight back under the raw-capacity demotion
-        pass, producing resume/pause churn with no request served. It is
-        promoted when its next request queues, or collected by the idle lease.
+        Priority (MORI §4.3): CPU-tier ready > waiting-tier ready > new
+        programs; within each group, victim-policy order (least idle or
+        smallest first).
 
-        Priority order for selection:
-        1. REASONING programs (step > 1) - highest priority
-        2. NEW programs (step = 1) - lower priority
-        Within each group, sorted by the victim policy (tokens or idleness).
+        Placement per candidate: its origin backend when CPU-tier and the
+        origin has room (affinity — the KV plausibly still lives in that
+        node's DRAM), else the backend with the most remaining capacity.
+        Selection and placement are a single pass: a candidate that fits
+        nowhere is skipped without consuming any budget, so it can never
+        block later, smaller candidates (an aggregate preselection could).
+
+        Swap (demote-to-fit): a candidate that fits nowhere may displace
+        ACTING residents strictly more idle than itself. Without this, an
+        exactly-full backend never frees itself for ready work — demotion
+        alone only triggers on overflow.
+
+        Capacities are recomputed from live backend state per candidate, so
+        placements, swaps, and decay stay consistent within the pass.
         """
         from ..backend.state import BUFFER_PER_PROGRAM
-        
-        # --- Collect backend capacities ---
-        # Use decay-adjusted capacity when enabled (optimistic for resume)
-        backend_caps: list[tuple[BackendState, int]] = []
-        total_capacity = 0
-        for url, backend in self.backends.items():
-            if not backend.cache_config or not backend.healthy:
-                continue
-            remaining = (backend.remaining_capacity_with_decay()
-                         if backend.use_acting_token_decay
-                         else backend.remaining_capacity())
-            if remaining > BUFFER_PER_PROGRAM:
-                backend_caps.append((backend, remaining))
-                total_capacity += remaining
-        
-        if not backend_caps or total_capacity <= 0:
+
+        if not self._healthy_backends():
             return
-        
+
+        now = time.time()
         async with self.pause_resume_lock:
             paused_programs = self._get_paused_programs_sorted(ascending=True)
-            
             if not paused_programs:
                 return
-            
-            # --- Priority grouping (each group in victim-policy order) ---
-            # Programs with a pending request have status=REASONING (set
-            # before waiting); paused ACTING programs have none and are
-            # skipped (see docstring).
-            reasoning_group: list[Program] = []    # REASONING with step > 1 (highest priority)
-            new_program_group: list[Program] = []  # step = 1 (new programs)
 
+            cpu_ready: list[tuple[Program, PausedInfo]] = []
+            waiting_ready: list[tuple[Program, PausedInfo]] = []
+            new_group: list[tuple[Program, PausedInfo]] = []
             for pid, state, info in paused_programs:
                 if state.status != ProgramStatus.REASONING:
-                    continue
+                    continue  # no pending request; see docstring
                 if state.step_count == 1:
-                    new_program_group.append(state)
+                    new_group.append((state, info))
+                elif info.tier == "cpu":
+                    cpu_ready.append((state, info))
                 else:
-                    reasoning_group.append(state)
-
-            candidates_by_priority = reasoning_group + new_program_group
-            
-            # --- Step 1: Select max programs fitting within total capacity ---
-            # Walk through priority order; include a program if cumulative fits.
-            resumable_programs: list[Program] = []
-            cumulative_tokens = 0
-            for state in candidates_by_priority:
-                required_tokens = state.total_tokens + BUFFER_PER_PROGRAM
-                if cumulative_tokens + required_tokens <= total_capacity:
-                    resumable_programs.append(state)
-                    cumulative_tokens += required_tokens
-            
-            if not resumable_programs:
-                return
-            
-            # --- Step 2: placement (largest first; origin backend if it fits, else BFD) ---
-            resumable_programs.sort(key=lambda s: -s.total_tokens)  # descending by tokens
-            backend_caps.sort(key=lambda x: -x[1])                  # descending by capacity
+                    waiting_ready.append((state, info))
 
             resumed_count = 0
-            reasoning_resumed = new_resumed = 0
-            min_required_tokens = resumable_programs[-1].total_tokens + BUFFER_PER_PROGRAM
+            cpu_resumed = waiting_resumed = new_resumed = 0
+            for state, info in cpu_ready + waiting_ready + new_group:
+                required = state.total_tokens + BUFFER_PER_PROGRAM
+                target: Optional[BackendState] = None
 
-            for state in resumable_programs:
-                if not backend_caps:
-                    break
+                # Affinity first (CPU tier only): spilled and new programs
+                # have no resident KV anywhere, so most-free placement wins.
+                if info.tier == "cpu" and info.origin_backend is not None:
+                    origin = self.backends.get(info.origin_backend)
+                    if (origin is not None and origin.healthy and origin.cache_config
+                            and self._resume_capacity(origin) >= required):
+                        target = origin
+                if target is None:
+                    best = max(self._healthy_backends(), key=self._resume_capacity)
+                    if self._resume_capacity(best) >= required:
+                        target = best
+                if target is None:
+                    target = self._demote_to_fit(state, info, required, now)
+                if target is None:
+                    continue  # fits nowhere; never blocks later candidates
 
-                required_tokens = state.total_tokens + BUFFER_PER_PROGRAM
-                max_backend_capacity = backend_caps[0][1]
-
-                # Early termination: if even the smallest program
-                # can't fit the largest backend, nothing more can be placed.
-                if min_required_tokens > max_backend_capacity:
-                    break
-
-                # Current program too large for the largest backend — skip it,
-                # smaller programs following may still fit.
-                if required_tokens > max_backend_capacity:
-                    continue
-
-                # Affinity-preserving placement: the origin backend may still
-                # hold this program's KV (engine HBM LRU, or an offloading
-                # layer's DRAM underneath), so prefer it whenever it has room
-                # and migrate only when it genuinely lacks space.
-                target_idx = 0
-                if state.origin_backend is not None:
-                    for i, (candidate, cap) in enumerate(backend_caps):
-                        if candidate.url == state.origin_backend and cap >= required_tokens:
-                            target_idx = i
-                            break
-                target_backend, target_remaining = backend_caps[target_idx]
                 self.global_waiting_queue.pop(state.program_id, None)
-                self._resume_program(state, target_backend=target_backend)
+                self._resume_program(state, target_backend=target)
                 resumed_count += 1
-
-                # Track which priority group
                 if state.step_count == 1:
                     new_resumed += 1
+                elif info.tier == "cpu":
+                    cpu_resumed += 1
                 else:
-                    reasoning_resumed += 1
-
-                # Update capacity and re-sort backends
-                updated_remaining = target_remaining - required_tokens
-                if updated_remaining > BUFFER_PER_PROGRAM:
-                    backend_caps[target_idx] = (target_backend, updated_remaining)
-                    backend_caps.sort(key=lambda x: -x[1])  # re-sort after update
-                else:
-                    backend_caps.pop(target_idx)  # backend full, remove from candidates
+                    waiting_resumed += 1
 
             if resumed_count > 0:
                 logger.info(
                     f"Scheduler resumed {resumed_count} programs "
-                    f"(reasoning={reasoning_resumed}, new={new_resumed})"
+                    f"(cpu={cpu_resumed}, waiting={waiting_resumed}, new={new_resumed})"
                 )
+
+    def _demote_to_fit(
+        self, candidate: Program, info: PausedInfo, required_tokens: int, now: float,
+    ) -> Optional[BackendState]:
+        """MORI swap: make room for a request-ready candidate by pausing
+        ACTING residents strictly more idle than it (most idle first).
+
+        Strict inequality makes the swap thrash-free: a displaced program is
+        paused-ACTING, hence not request-ready, so it cannot turn around and
+        displace its displacer. Residents with a request still in flight are
+        never victims. Returns the backend that now fits the candidate, or
+        None (having demoted nothing) if no backend can free enough.
+        """
+        from ..backend.state import BUFFER_PER_PROGRAM
+
+        candidate_idleness = candidate.idleness(now)
+        backends = self._healthy_backends()
+        # Keep affinity when swapping too: try the CPU-tier origin first.
+        if info.tier == "cpu" and info.origin_backend is not None:
+            backends.sort(key=lambda b: b.url != info.origin_backend)
+
+        for backend in backends:
+            victims = [
+                (pid, s) for pid, s in self.programs.items()
+                if s.backend_url == backend.url
+                and s.status == ProgramStatus.ACTING
+                and s.in_flight == 0
+                and s.idleness(now) > candidate_idleness
+            ]
+            if not victims:
+                continue
+            victims.sort(key=lambda x: (-x[1].idleness(now), x[1].total_tokens))
+            # Feasibility check before touching anything, in the same units
+            # the resume capacity uses (a decayed victim frees less counted
+            # weight than its raw tokens), so we never demote without placing.
+            reclaimable = 0.0
+            for _, victim in victims:
+                weight = victim.total_tokens
+                if backend.use_acting_token_decay and victim.acting_since is not None:
+                    t = now - victim.acting_since
+                    weight *= 2.0 ** (-t / backend.acting_token_halflife)
+                reclaimable += weight + BUFFER_PER_PROGRAM
+            if self._resume_capacity(backend) + reclaimable < required_tokens:
+                continue
+            for pid, victim in victims:
+                if self._resume_capacity(backend) >= required_tokens:
+                    break
+                self._pause_program(pid, victim)
+                logger.info(
+                    f"Swapped out idle program {pid} (idleness="
+                    f"{victim.idleness(now):.3f}) for ready program "
+                    f"{candidate.program_id} (idleness={candidate_idleness:.3f})"
+                )
+            if self._resume_capacity(backend) >= required_tokens:
+                return backend
+        return None
 
     async def _wait_for_resume_or_release(self, program_id: str, state: Program) -> None:
         """Wait for resume; if the waiting client disconnects, release the program.

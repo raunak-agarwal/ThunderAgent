@@ -24,4 +24,11 @@ def make_router(num_backends: int = 1, capacity: int = 10_000, **kwargs) -> Mult
         backend.metrics_client.cache_config = VLLMCacheConfig(
             block_size=1, num_gpu_blocks=capacity
         )
+
+        # router.start() fetches cache config over HTTP; the fake backend
+        # URLs would hang on DNS in sandboxed runs. Capacity is injected
+        # above, so the fetch is a no-op here.
+        async def _no_network_fetch():
+            return True
+        backend.metrics_client.fetch_cache_config = _no_network_fetch
     return router

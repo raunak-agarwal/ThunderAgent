@@ -273,6 +273,7 @@ def _create_router() -> MultiBackendRouter:
         track_in_flight=config.track_in_flight,
         program_lease_seconds=config.program_lease_seconds,
         victim_policy=config.victim_policy,
+        cpu_cache_tokens=config.cpu_cache_tokens,
     )
 
 

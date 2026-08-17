@@ -34,7 +34,16 @@ class Config:
     # Count in-flight requests per program so programs with parallel LLM calls
     # (subagent fan-out sharing a program_id) only transition to ACTING when
     # the last request finishes. Off by default (first-response-wins).
+    # Fixes only the phase transition: capacity still tracks the largest
+    # branch (max, not the prefix+suffixes sum), so same-ID fan-out remains
+    # under-counted — subagents should use their own program_id.
     track_in_flight: bool = False
+    # Modeled per-backend CPU DRAM budget in tokens (mirror of LMCache's
+    # max_local_cpu_size). Demoted programs keep origin affinity and top
+    # resume priority while among the newest within this budget; older ones
+    # spill to the discarded waiting tier (most-free placement, re-prefill).
+    # 0 = unbounded tier (every demoted program keeps affinity).
+    cpu_cache_tokens: int = 0
     # Victim selection for pause/resume ordering:
     #   "size"     — smallest context first (ThunderAgent paper)
     #   "idleness" — most idle first on pause, least idle first on resume

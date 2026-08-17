@@ -49,6 +49,11 @@ class Program:
     profile: Optional["ProfileState"] = None  # Profile timing data (when profiling enabled)
     waiting_event: Optional[asyncio.Event] = field(default=None, repr=False)  # Event to wait on when paused
     marked_for_pause: bool = False  # Mark REASONING program to pause when it becomes ACTING
+    # Exact amount pledged to backend.future_paused_tokens when this program
+    # was marked. total_tokens can change before the mark clears (authoritative
+    # usage, streaming); subtracting the current value instead of this snapshot
+    # leaves phantom pledged capacity that suppresses future marking.
+    marked_tokens: int = 0
     acting_since: Optional[float] = None  # time.time() when status changed to ACTING
     # Last time this program showed signs of life: request arrival, response
     # completion, or streaming token progress. Used by the idle-lease GC.
