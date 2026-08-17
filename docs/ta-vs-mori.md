@@ -79,12 +79,27 @@ SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
 
 **Implemented (router-side MORI):** each program tracks its last 5 steps as
 (reasoning s, tool-call s) pairs — queue waits excluded, ongoing interval
-included — and scores idleness ι. With `--victim-policy idleness` (default in
-`mori_serve.py`), pause evicts the most idle program first and resume brings
-the least idle back first, size as tie-break. Dead programs drift to ι ≈ 1
-and sink, complementing the idle lease. Lazy demotion already existed as
-`marked_for_pause`. Sticky placement already existed (pause only on capacity
-violation). ι is exposed per program in `GET /programs`.
+included, window held at k = 5 (an ongoing reasoning interval displaces the
+oldest completed step) — and scores idleness ι. With `--victim-policy
+idleness` (default in `mori_serve.py`, which also defaults acting-token decay
+off, since MORI promotes on actual capacity), pause evicts the most idle
+program first and resume brings the least idle back first, size as tie-break.
+Dead programs drift to ι ≈ 1 and sink, complementing the idle lease. Lazy
+demotion already existed as `marked_for_pause`. Demotion is sticky (only on a
+capacity violation), and promotion is now both **request-ready-only** (only
+programs with a pending request are resumed; idle paused programs return when
+their next request queues or are lease-collected) and **affinity-preserving**
+(resume targets the origin backend whenever it has room, migrating only when
+it genuinely lacks space — MORI's replica-affinity behavior). ι is exposed
+per program in `GET /programs`.
+
+**Not implemented (router side):** MORI's per-replica CPU tier as a real
+queue with its own hard DRAM admission, and the CPU-resident vs.
+waiting-queue promotion distinction. Both need to know (or control) where a
+paused program's KV physically lives; on vLLM+LMCache the router has no such
+actuator — LMCache offloads on its own and vLLM evicts by LRU — so modeling a
+DRAM budget in the router would be bookkeeping fiction. This half lands
+together with the engine coupling below.
 
 **Future TODO (engine coupling):** MORI's other half — typed busy/idle labels
 on KV blocks steering engine eviction and DRAM retention — requires engine

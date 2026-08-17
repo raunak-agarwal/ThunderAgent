@@ -53,7 +53,7 @@ Where:
 - **reasoning_tokens**: Sum of `total_tokens` across all `REASONING` programs on the backend
 - **acting_tokens**: Sum of `total_tokens` across all `ACTING` programs on the backend
 - **acting_token_weight**: Configurable weight (default 1.0) for acting programs. Lower values assume acting programs' KV cache will be evicted before they return.
-- **shared_tokens**: Prefix cache savings (difference between program-tracked tokens and actual vLLM KV-cache usage)
+- **shared_tokens**: Prefix cache savings (difference between program-tracked tokens and actual vLLM KV-cache usage). Clamped at read time to the reasoning tokens currently tracked, so credit earned by programs that have since released or gone ACTING cannot admit unrelated work beyond physical capacity
 - **buffer**: `BUFFER_PER_PROGRAM (100)` tokens reserved per active program for decode headroom
 
 A backend is **over capacity** when `capacity_used > total_tokens_capacity`.
@@ -84,25 +84,24 @@ Within each group, ordering follows `--victim-policy`:
 - `size` (default): smallest tokens first, minimizing recompute cost
 - `idleness`: most idle first (MORI-style, see below), smallest tokens as tie-break
 
-Marking a REASONING program accounts for its tokens in `future_paused_tokens` so the scheduler doesn't over-pause.
+Marking a REASONING program accounts for its tokens in `future_paused_tokens`, and the pause loop's overflow test credits that projection — so one victim whose release covers the overflow is enough, instead of marking every REASONING program on the backend.
 
 ### Resume Logic (`_greedy_resume`)
 
-Paused programs are resumed using **Best Fit Decreasing (BFD)** bin-packing:
+Only **request-ready** programs are resumed — programs with a pending request (status REASONING, set before queueing). A scheduler-paused ACTING program has no request to serve; promoting it would place idle KV straight back under the raw-capacity demotion pass (resume/pause churn every tick). It comes back when its next request arrives, or the idle lease collects it.
 
 1. Compute remaining capacity across all healthy backends
 2. Select programs to resume in priority order:
-   - **REASONING programs** (step > 1) -- highest priority (have a pending request waiting)
-   - **New programs** (step = 1) -- medium priority
-   - **ACTING programs** -- lowest priority
+   - **REASONING programs** (step > 1) -- highest priority
+   - **New programs** (step = 1) -- lower priority
 
    Within each group, candidates are ordered smallest-first (`size` policy) or
    least-idle-first (`idleness` policy).
 3. Sort selected programs by token count (largest first)
-4. Place each program on the backend with the most remaining capacity
+4. Place each program on its **origin backend** if that backend still has room (affinity-preserving -- its KV may still be resident there in HBM or an offloading layer's DRAM); otherwise on the backend with the most remaining capacity (**Best Fit Decreasing**)
 5. Re-sort backends after each placement
 
-This maximizes the number of programs that can run concurrently while respecting capacity constraints.
+This maximizes the number of programs that can run concurrently while respecting capacity constraints, and migrates a program across backends only when its origin genuinely lacks space.
 
 ### Acting Token Decay
 
@@ -122,11 +121,11 @@ MORI-style scheduling ([arXiv:2606.00866](https://arxiv.org/abs/2606.00866), rou
 idleness = acting_time / (reasoning_time + acting_time)    # 0 = busy, 1 = idle
 ```
 
-including the ongoing interval, so a long-running tool call raises the score as it runs and abandoned programs drift toward 1. Under pressure the most idle program is paused first (instead of the smallest); on resume the least idle comes back first. Exposed per program as `idleness` in `GET /programs`. Launch with `mori_serve.py`, or pass `--victim-policy idleness` to any launcher.
+including the ongoing interval, so a long-running tool call raises the score as it runs and abandoned programs drift toward 1. The window stays k = 5 steps wide: an ongoing reasoning interval displaces the oldest completed step rather than extending the window. Under pressure the most idle program is paused first (instead of the smallest); on resume the least idle comes back first. Exposed per program as `idleness` in `GET /programs`. Launch with `mori_serve.py` (which also defaults acting-token decay off — MORI promotes on actual capacity), or pass `--victim-policy idleness` to any launcher.
 
 ## Idle Lease
 
-Programs with no request, response, or streaming activity for `--program-lease-seconds` (default 1800s, `0` disables) are auto-released each tick. Programs with a request in flight or queued waiting for resume are exempt, so a slow non-streaming generation is never reaped mid-request. This replaces the need for clients to call `/programs/release`; a returning client transparently recreates its program at the cost of one re-prefill. In `--router default` mode (no scheduler tick) a dedicated GC loop runs the lease on the same interval.
+Programs with no request, response, or streaming activity for `--program-lease-seconds` are auto-released each tick. The default is `0` (disabled): programs persist until released, so a legitimate long tool or human wait is never deleted. `thunderagent_serve.py` opts in at 1800s because its clients never call `/programs/release`. Exemption is keyed on a live client coroutine — a request in flight or a waiter blocked on resume — so a slow non-streaming generation is never reaped mid-request, while a dead program the scheduler demoted to the paused pool (which has a `waiting_event` but no waiters) remains collectable. A returning client transparently recreates its program at the cost of one re-prefill. In `--router default` mode (no scheduler tick) a dedicated GC loop runs the lease on the same interval.
 
 ## Token Estimation
 
@@ -135,6 +134,8 @@ ThunderAgent estimates token counts from payload character length using a global
 - Initial value: 5.0 (1 token per 5 characters)
 - Updated after each request with momentum: `ratio = 0.2 * sample + 0.8 * old_ratio`
 - Used for capacity checks before the backend returns actual token counts
+
+When a response arrives, the backend-reported usage is authoritative and replaces the estimate (in both directions) — unless sibling requests of the same program are still live (in flight or queued), in which case the reservation only grows, folding in the largest actual usage across concurrent branches once the last one finishes.
 
 ## Pause/Resume Coordination
 
