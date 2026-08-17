@@ -30,7 +30,14 @@ def main() -> int:
     parser.add_argument("--acting-token-weight", type=float, default=1.0,
                         help="Weight for acting tokens in capacity calculation (default: 1.0)")
     parser.add_argument("--use-acting-token-decay", action="store_true",
-                        help="Use 2^(-t) decay for acting tokens in resume capacity calculation")
+                        help="Use exponential decay for acting tokens in resume capacity calculation")
+    parser.add_argument("--acting-token-halflife", type=float, default=None,
+                        help="Half-life in seconds for acting-token decay, weight=2^(-t/halflife) "
+                             "(default: one scheduler tick; 1.0 reproduces the old 2^-t)")
+    parser.add_argument("--no-in-flight-tracking", dest="track_in_flight",
+                        action="store_false", default=True,
+                        help="Transition programs to ACTING on the first finished response even "
+                             "if other requests with the same program_id are still running")
     parser.add_argument("--program-lease-seconds", type=float, default=1800.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release "
@@ -52,6 +59,8 @@ def main() -> int:
         scheduler_interval=args.scheduler_interval,
         acting_token_weight=args.acting_token_weight,
         use_acting_token_decay=args.use_acting_token_decay,
+        acting_token_halflife=args.acting_token_halflife,
+        track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
     )
     set_config(config)

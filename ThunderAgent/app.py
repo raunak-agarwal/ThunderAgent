@@ -74,7 +74,8 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
 
         # Update state: check capacity, may pause and wait (max 30 min, then force resume)
         await ta_router.update_program_before_request(program_id, program_state, payload)
-        program_state.in_flight += 1
+        if _get_config().track_in_flight:
+            program_state.in_flight += 1
 
         # Profile: record request start AFTER pause (captures pause_time)
         if program_state.profile:
@@ -260,6 +261,7 @@ def _create_router() -> MultiBackendRouter:
         backend_type=config.backend_type,
         acting_token_weight=config.acting_token_weight,
         use_acting_token_decay=config.use_acting_token_decay,
+        acting_token_halflife=config.acting_token_halflife,
         program_lease_seconds=config.program_lease_seconds,
     )
 

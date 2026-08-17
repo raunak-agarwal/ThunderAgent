@@ -66,15 +66,22 @@ class MultiBackendRouter:
         backend_type: str = "vllm",
         acting_token_weight: float = 1.0,
         use_acting_token_decay: bool = False,
+        acting_token_halflife: Optional[float] = None,
         program_lease_seconds: float = 1800.0,
     ) -> None:
         # Support single URL string or list of URLs
         if isinstance(backend_urls, str):
             backend_urls = [url.strip() for url in backend_urls.split(",") if url.strip()]
-        
+
         # Weight for acting tokens in capacity calculation
         self.acting_token_weight = acting_token_weight
-        
+
+        # Half-life (seconds) for acting-token decay; defaults to one
+        # scheduler tick, matching the paper's per-tick decay f(k) = 2^-k.
+        if acting_token_halflife is None or acting_token_halflife <= 0:
+            acting_token_halflife = scheduler_interval
+        self.acting_token_halflife = acting_token_halflife
+
         # All backends (pass acting_token_weight as tool_coefficient)
         self.backends: Dict[str, BackendState] = {}
         for url in backend_urls:
@@ -84,6 +91,7 @@ class MultiBackendRouter:
                 tool_coefficient=acting_token_weight,
                 metrics_client=metrics_client,
                 use_acting_token_decay=use_acting_token_decay,
+                acting_token_halflife=acting_token_halflife,
             )
         
         # All programs (single source of truth)

@@ -1,6 +1,6 @@
 """ThunderAgent configuration."""
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 
 @dataclass
@@ -26,7 +26,15 @@ class Config:
     # Scheduler configuration
     scheduler_interval: float = 5.0  # seconds between scheduler checks
     acting_token_weight: float = 1.0  # weight for acting tokens in capacity calculation
-    use_acting_token_decay: bool = False  # use 2^(-t) decay for acting tokens in resume logic
+    use_acting_token_decay: bool = False  # use exponential decay for acting tokens in resume logic
+    # Half-life in seconds for acting-token decay: weight = 2^(-t/halflife).
+    # None means one scheduler tick (the paper's per-tick decay). 1.0
+    # reproduces the old hardcoded 2^-t behavior.
+    acting_token_halflife: Optional[float] = None
+    # Count in-flight requests per program so programs with parallel LLM calls
+    # (subagent fan-out sharing a program_id) only transition to ACTING when
+    # the last request finishes. Disable to restore first-response-wins.
+    track_in_flight: bool = True
     # Auto-release programs after this many seconds without any request/response
     # activity (idle lease). Covers clients that never call /programs/release.
     # 0 disables lease-based release.

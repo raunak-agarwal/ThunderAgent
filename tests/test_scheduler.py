@@ -145,6 +145,42 @@ def test_decay_discounts_idle_acting_tokens():
     run(body())
 
 
+def test_decay_halflife_configurable():
+    async def body():
+        router = make_router(acting_token_halflife=60.0)
+        backend = router.backends["http://backend0"]
+        add_program(router, "idle", tokens=5_000, status=ProgramStatus.ACTING,
+                    backend_url="http://backend0", acting_age=60.0)
+
+        # Exactly one half-life elapsed: ~2500 of 5000 tokens still counted.
+        r = backend.remaining_capacity_with_decay()
+        assert 7_395 <= r <= 7_405  # 10000 - (~2500 + 100 buffer)
+        await router.client.aclose()
+    run(body())
+
+
+def test_shared_id_subagent_request_replaces_parent_token_weight():
+    """A sub-agent reusing the parent's program_id with a fresh small context:
+    the parent's big finished context must NOT stay reserved — the program's
+    weight tracks the live request's payload, in-flight tracking or not."""
+    async def body():
+        router = make_router(capacity=200_000)
+        state = add_program(router, "parent", tokens=0, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+        state.context_len = 500_000  # parent's last payload was huge
+        router.update_program_after_request("parent", state,
+                                            total_tokens=100_000, prompt_tokens=99_000)
+        assert state.status == ProgramStatus.ACTING
+        assert state.total_tokens == 100_000
+
+        small_payload = {"messages": [{"role": "user", "content": "subtask"}]}
+        assert await router.update_program_before_request("parent", state, small_payload)
+        assert state.status == ProgramStatus.REASONING
+        assert state.total_tokens < 1_000  # parent's 100k no longer counted
+        await router.client.aclose()
+    run(body())
+
+
 # -----------------------------------------------------------------------------
 # Prefix-cache savings (shared_tokens)
 # -----------------------------------------------------------------------------

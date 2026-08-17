@@ -35,10 +35,12 @@ class BackendState:
         tool_coefficient: float = DEFAULT_TOOL_COEFFICIENT,
         metrics_client: Optional[MetricsClient] = None,
         use_acting_token_decay: bool = False,
+        acting_token_halflife: float = 5.0,
     ):
         self.url = url
         self.tool_coefficient = tool_coefficient
         self.use_acting_token_decay = use_acting_token_decay
+        self.acting_token_halflife = acting_token_halflife
         
         # Metrics client (handles backend communication and parsing)
         if metrics_client is None:
@@ -196,9 +198,11 @@ class BackendState:
     def remaining_capacity_with_decay(self) -> int:
         """Remaining capacity with exponential decay on acting tokens.
 
-        Each ACTING program's tokens are weighted by 2^(-t), where t is
-        seconds since entering ACTING. Used by resume logic to optimistically
-        estimate available capacity.
+        Each ACTING program's tokens are weighted by 2^(-t/halflife), where t
+        is seconds since entering ACTING. The paper (Fig. 6b) measures decay
+        per scheduler tick, so the half-life defaults to the scheduler
+        interval; the old hardcoded 2^-t behavior corresponds to halflife=1.
+        Used by resume logic to optimistically estimate available capacity.
         """
         if not self.cache_config:
             return float('inf')
@@ -207,7 +211,7 @@ class BackendState:
         for p in self._programs.values():
             if p.status == ProgramStatus.ACTING and p.acting_since is not None:
                 t = now - p.acting_since
-                acting_decayed += p.total_tokens * (2.0 ** -t)
+                acting_decayed += p.total_tokens * (2.0 ** (-t / self.acting_token_halflife))
         effective_tokens = int(self.reasoning_program_tokens + acting_decayed)
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
         used = effective_tokens - self.shared_tokens + buffer
