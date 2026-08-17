@@ -1,0 +1,121 @@
+"""ThunderAgent launcher.
+
+The stock CLI silently discards --backends, --router, --profile and --use-acting-token-decay:
+ThunderAgent/__init__.py imports .app, which builds the router from the default config at import
+time, before __main__ calls set_config(). This builds the router explicitly instead.
+"""
+import argparse
+import asyncio
+import contextlib
+import sys
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ThunderAgent launcher")
+    ap.add_argument("--backends", default="http://127.0.0.1:8001")
+    ap.add_argument("--backend-type", default="vllm", choices=["vllm", "sglang", "skyrl"])
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--log-level", default="info")
+    ap.add_argument("--router", default="tr", choices=["default", "tr"])
+    ap.add_argument("--scheduler-interval", type=float, default=5.0)
+    ap.add_argument("--acting-token-weight", type=float, default=1.0)
+    ap.add_argument("--use-acting-token-decay", dest="decay", action="store_true", default=True)
+    ap.add_argument("--no-acting-token-decay", dest="decay", action="store_false")
+    ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
+                    help="Auto-release programs idle for this long (0 disables)")
+    ap.add_argument("--metrics", action="store_true", default=True)
+    ap.add_argument("--metrics-interval", type=float, default=5.0)
+    ap.add_argument("--profile", action="store_true", default=True)
+    ap.add_argument("--profile-dir", default="/data/local/ai/ta-profiles")
+    ap.add_argument("--no-require-capacity", dest="require_capacity",
+                    action="store_false", default=True)
+    args = ap.parse_args()
+
+    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    if not backends:
+        print("error: --backends resolved to nothing", file=sys.stderr)
+        return 2
+
+    # Clients here never call /programs/release. Decay drops finished programs from the
+    # resume math within seconds; the idle lease hard-releases them after quiet time.
+    # With both off, acting tokens exceed the KV pool permanently and the run stalls.
+    if args.router == "tr" and not args.decay and args.program_lease_seconds <= 0:
+        print("WARNING: tr without acting-token decay or a program lease; acting tokens "
+              "will exceed the KV pool permanently and stall the run.",
+              file=sys.stderr, flush=True)
+
+    from ThunderAgent.config import Config, set_config
+
+    cfg = Config(
+        backends=backends,
+        router_mode=args.router,
+        backend_type=args.backend_type,
+        profile_enabled=args.profile,
+        profile_dir=args.profile_dir,
+        metrics_enabled=args.metrics,
+        metrics_interval=args.metrics_interval,
+        scheduler_interval=args.scheduler_interval,
+        acting_token_weight=args.acting_token_weight,
+        use_acting_token_decay=args.decay,
+        program_lease_seconds=args.program_lease_seconds,
+    )
+    set_config(cfg)
+
+    from ThunderAgent.scheduler import MultiBackendRouter
+    from ThunderAgent.app import register_routes
+    from fastapi import FastAPI
+    import uvicorn
+
+    router = MultiBackendRouter(
+        backends,
+        profile_enabled=args.profile,
+        scheduling_enabled=(args.router == "tr"),
+        scheduler_interval=args.scheduler_interval,
+        backend_type=args.backend_type,
+        acting_token_weight=args.acting_token_weight,
+        use_acting_token_decay=args.decay,
+        program_lease_seconds=args.program_lease_seconds,
+    )
+
+    def caps():
+        return {u: (b.cache_config.total_tokens_capacity if b.cache_config else 0)
+                for u, b in router.backends.items()}
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # ThunderAgent fetches cache config once at start() and never retries.
+        for attempt in range(30):
+            await asyncio.gather(*(b.fetch_cache_config() for b in router.backends.values()))
+            if all(c > 0 for c in caps().values()):
+                break
+            if attempt == 0:
+                print(f"waiting for backend KV capacity... {caps()}", flush=True)
+            await asyncio.sleep(2.0)
+
+        if args.router == "tr" and args.require_capacity and not all(c > 0 for c in caps().values()):
+            raise RuntimeError(
+                f"tr mode requires a KV capacity per backend, read {caps()}. Without it "
+                f"remaining_capacity() is inf and tr does no admission control."
+            )
+
+        await router.start()
+        for url, cap in caps().items():
+            print(f"backend {url}: kv capacity {cap:,} tokens", flush=True)
+        print(f"router={args.router} decay={args.decay} "
+              f"lease={args.program_lease_seconds:.0f}s "
+              f"acting_token_weight={args.acting_token_weight} profile={args.profile}", flush=True)
+        try:
+            yield
+        finally:
+            await router.stop()
+
+    app = FastAPI(title="ThunderAgent", lifespan=lifespan)
+    register_routes(app, router, cfg)
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
