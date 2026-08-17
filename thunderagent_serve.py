@@ -34,7 +34,10 @@ def main() -> int:
                     help="'size' = smallest context first (paper), 'idleness' = MORI-style "
                          "most-idle-first pause / least-idle-first resume")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
-                    help="Auto-release programs idle for this long (0 disables)")
+                    help="Auto-release programs idle for this long (0 disables). "
+                         "Deliberately ON here (the stock CLI defaults to 0): our "
+                         "clients never call /programs/release. Tool or human waits "
+                         "longer than the lease cost one re-prefill on return")
     ap.add_argument("--metrics", action="store_true", default=True)
     ap.add_argument("--metrics-interval", type=float, default=5.0)
     ap.add_argument("--profile", action="store_true", default=True)

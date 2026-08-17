@@ -97,6 +97,28 @@ def test_cancelled_queued_request_releases_program():
     run(body())
 
 
+def test_release_while_queued_refuses_request():
+    """/programs/release on a queued new program wakes its waiter; the
+    request must then be refused (503 at the route), not proxied to the
+    default backend outside scheduler accounting."""
+    async def body():
+        router = make_router(capacity=1_000)
+        add_program(router, "big", tokens=950, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+
+        p2 = router.get_or_create_program("p2")
+        task = asyncio.create_task(router.update_program_before_request("p2", p2, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert "p2" in router.global_waiting_queue
+
+        assert await router.release_program("p2")
+        ok = await asyncio.wait_for(task, timeout=2.0)
+        assert ok is False
+        assert "p2" not in router.programs
+        await router.client.aclose()
+    run(body())
+
+
 # -----------------------------------------------------------------------------
 # Pause under memory pressure
 # -----------------------------------------------------------------------------
@@ -120,6 +142,26 @@ def test_pause_prefers_smallest_acting_then_marks_reasoning():
         assert "a_small" in router.global_waiting_queue
         assert r1.state == ProgramState.ACTIVE
         assert r1.marked_for_pause
+        await router.client.aclose()
+    run(body())
+
+
+def test_marking_stops_once_projected_release_covers_overflow():
+    """Marking a REASONING victim frees nothing until its next boundary, so
+    the pause loop must credit future_paused_tokens — or one overflow marks
+    every REASONING program on the backend."""
+    async def body():
+        router = make_router(capacity=1_000)
+        url = "http://backend0"
+        for i in range(3):
+            add_program(router, f"r{i}", tokens=300, status=ProgramStatus.REASONING,
+                        backend_url=url)
+
+        # 900 tokens + 300 buffer = 1200 > 1000: one 300-token victim suffices.
+        await router._pause_until_safe(router.backends[url])
+
+        marked = [p for p in router.programs.values() if p.marked_for_pause]
+        assert len(marked) == 1
         await router.client.aclose()
     run(body())
 
@@ -212,6 +254,46 @@ def test_idleness_excludes_ongoing_queue_wait():
     assert p.idleness(now=90.0) < 0.11  # genuine ongoing reasoning counts
 
 
+def test_idleness_window_stays_five_steps_during_reasoning():
+    """The ongoing reasoning interval replaces the oldest completed step, not
+    extends the window to k+1 — otherwise a stale entry (one long-gone tool
+    gap) keeps dominating the score and inverts the victim ranking."""
+    from ThunderAgent.program.state import Program
+
+    p = Program(program_id="x", status=ProgramStatus.REASONING)
+    p.step_windows.append([1.0, 1000.0])  # stale long tool gap, 6 steps ago
+    for _ in range(4):
+        p.step_windows.append([10.0, 0.0])  # four busy steps since
+    p.reasoning_since = 0.0
+
+    # Ongoing reasoning: the [1, 1000] entry has left the last-5 window.
+    assert p.idleness(now=10.0) == 0.0
+    # Between steps (no ongoing interval) all 5 completed entries count.
+    p.reasoning_since = None
+    assert p.idleness() > 0.9
+
+
+def test_resume_stamps_reasoning_since_before_waking_waiter():
+    """_resume_program clears waiting_event synchronously but the waiter only
+    re-stamps reasoning_since when its coroutine runs; idleness() calls in
+    between (same scheduler tick) must not see the queue wait as reasoning."""
+    async def body():
+        router = make_router()
+        state = add_paused_program(router, "p", tokens=100, step_count=3,
+                                   status=ProgramStatus.REASONING)
+        state.reasoning_since = time.time() - 90.0  # request arrival, 90s queued
+        state.step_windows.append([1.0, 9.0])       # historically 90% idle
+
+        router.global_waiting_queue.pop("p", None)
+        router._resume_program(state, target_backend=router.backends["http://backend0"])
+
+        assert state.waiting_event is None
+        assert time.time() - state.reasoning_since < 1.0
+        assert state.idleness() > 0.8  # still ranked idle, not "busy for 90s"
+        await router.client.aclose()
+    run(body())
+
+
 def test_idleness_policy_pauses_most_idle_first():
     async def body():
         router = make_router(capacity=500, victim_policy="idleness")
@@ -233,24 +315,80 @@ def test_idleness_policy_pauses_most_idle_first():
     run(body())
 
 
-def test_idleness_policy_resumes_least_idle_first_and_sinks_dead_programs():
+def test_idleness_policy_resumes_least_idle_request_ready_first():
     async def body():
         router = make_router(capacity=700, victim_policy="idleness")
-        fresh = add_paused_program(router, "fresh", tokens=500, step_count=3,
-                                   status=ProgramStatus.ACTING)
-        fresh.acting_since = time.time() - 1.0
-        fresh.step_windows.append([10.0, 1.0])
-        dead = add_paused_program(router, "dead", tokens=100, step_count=3,
-                                  status=ProgramStatus.ACTING)
-        dead.acting_since = time.time() - 300.0
-        dead.step_windows.append([1.0, 10.0])
+        # Both have a pending request (status REASONING, set before queueing);
+        # only one fits.
+        busy = add_paused_program(router, "busy", tokens=500, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        busy.step_windows.append([10.0, 1.0])
+        idle = add_paused_program(router, "idle", tokens=100, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        idle.step_windows.append([1.0, 10.0])
 
         await router._greedy_resume()
 
-        # Size policy would resume dead (100 tokens) first; idleness resumes
-        # the busy program and leaves the long-gone one parked.
-        assert fresh.state == ProgramState.ACTIVE
-        assert dead.state == ProgramState.PAUSED
+        # Size policy would resume idle (100 tokens) first; idleness resumes
+        # the historically busy program even though it is 5x larger.
+        assert busy.state == ProgramState.ACTIVE
+        assert idle.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_paused_acting_program_not_resumed_without_pending_request():
+    """A scheduler-paused ACTING program has no request to serve: promoting
+    it just places idle KV back under the raw-capacity demotion pass (resume
+    then immediate pause, every tick). It must wait for its next request."""
+    async def body():
+        router = make_router(capacity=10_000)
+        parked = add_paused_program(router, "parked", tokens=100, step_count=3,
+                                    status=ProgramStatus.ACTING)
+        parked.acting_since = time.time() - 60.0
+
+        await router._greedy_resume()
+
+        assert parked.state == ProgramState.PAUSED
+        assert "parked" in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+def test_resume_prefers_origin_backend_when_it_fits():
+    """MORI-style affinity: the origin backend may still hold the program's
+    KV (HBM LRU or an offloading layer), so resume goes there when it has
+    room even if another backend has more."""
+    async def body():
+        router = make_router(num_backends=2, capacity=10_000)
+        # backend1 has strictly more room; plain BFD would pick it.
+        add_program(router, "resident", tokens=2_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        p = add_paused_program(router, "p", tokens=500, step_count=3,
+                               status=ProgramStatus.REASONING)
+        p.origin_backend = "http://backend0"
+
+        await router._greedy_resume()
+
+        assert p.state == ProgramState.ACTIVE
+        assert p.backend_url == "http://backend0"
+        await router.client.aclose()
+    run(body())
+
+
+def test_resume_migrates_when_origin_backend_lacks_capacity():
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000)
+        add_program(router, "hog", tokens=900, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        p = add_paused_program(router, "p", tokens=500, step_count=3,
+                               status=ProgramStatus.REASONING)
+        p.origin_backend = "http://backend0"
+
+        await router._greedy_resume()
+
+        assert p.state == ProgramState.ACTIVE
+        assert p.backend_url == "http://backend1"
         await router.client.aclose()
     run(body())
 
@@ -330,6 +468,23 @@ def test_concurrent_finalize_stays_reasoning_until_last_request():
     run(body())
 
 
+def test_actual_usage_corrects_estimate_for_last_request():
+    """With no concurrent branches, the backend-reported usage is
+    authoritative — it must be able to lower a char-ratio overestimate, or
+    the error persists for the whole tool gap and can pause other programs
+    unnecessarily."""
+    async def body():
+        router = make_router()
+        state = add_program(router, "p", tokens=33, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+
+        router.update_program_after_request("p", state, total_tokens=25, prompt_tokens=20)
+        assert state.total_tokens == 25  # exact, not max(33, 25)
+        assert state.status == ProgramStatus.ACTING
+        await router.client.aclose()
+    run(body())
+
+
 def test_shared_tokens_not_recomputed_from_stale_metrics():
     """A failed metrics fetch must not pair fresh program tokens with an old
     usage sample — that reports phantom savings that grow with every arriving
@@ -366,6 +521,32 @@ def test_shared_tokens_not_recomputed_from_stale_metrics():
     run(body())
 
 
+def test_shared_tokens_credit_dies_with_contributing_programs():
+    """The cached savings credit was earned by specific reasoning programs;
+    once they release, capacity must not keep subtracting it — or unrelated
+    work is admitted beyond physical capacity until the next metrics fetch."""
+    async def body():
+        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
+
+        router = make_router()  # capacity 10_000
+        backend = router.backends["http://backend0"]
+        add_program(router, "old", tokens=9_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        backend.metrics_client.metrics_history.append(
+            VLLMMetrics(kv_cache_usage_perc=0.1, timestamp=time.time()))
+        backend.update_shared_tokens()
+        assert backend.shared_tokens == 8_000  # 9000 tracked - 1000 resident
+
+        await router.release_program("old")
+
+        # Credit clamped to tracked reasoning tokens (now 0): a 14,809-token
+        # request must see only the physical 10,000, not 18,000.
+        assert backend.remaining_capacity() == 10_000
+        assert router._select_backend_for_new_program(14_809) is None
+        await router.client.aclose()
+    run(body())
+
+
 def test_concurrent_arrival_never_lowers_live_reservation():
     """A small request arriving while a sibling branch of the same program is
     still decoding must not shrink the tracked reservation."""
@@ -388,6 +569,29 @@ def test_concurrent_arrival_never_lowers_live_reservation():
         state.in_flight = 0
         assert await router.update_program_before_request("p", state, small)
         assert state.total_tokens < 1_000
+        await router.client.aclose()
+    run(body())
+
+
+def test_queued_sibling_reservation_survives_small_arrival():
+    """in_flight only increments after the queue wait completes, so a big
+    request that is still queued protects its reservation via the waiters
+    count — a small sibling arriving meanwhile must not shrink it to the
+    point both get resumed into a backend that fits neither."""
+    async def body():
+        router = make_router(capacity=200_000)
+        state = add_program(router, "p", tokens=0, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+        big = {"messages": [{"role": "user", "content": "x" * 50_000}]}
+        small = {"messages": [{"role": "user", "content": "sub"}]}
+
+        assert await router.update_program_before_request("p", state, big)
+        big_reservation = state.total_tokens
+        assert big_reservation > 5_000
+
+        state.waiters = 1  # the big request is queued, not yet in flight
+        assert await router.update_program_before_request("p", state, small)
+        assert state.total_tokens == big_reservation
         await router.client.aclose()
     run(body())
 
@@ -485,10 +689,12 @@ def test_lease_releases_idle_program_and_spares_live_ones():
         fresh = add_program(router, "fresh", tokens=50, status=ProgramStatus.ACTING,
                             backend_url=url, acting_age=1.0)
 
-        # A program blocked waiting for resume is exempt even when stale.
+        # A program with a client coroutine blocked waiting for resume is
+        # exempt even when stale.
         waiting = router.get_or_create_program("waiting")
         waiting.last_activity = time.time() - 500.0
         waiting.waiting_event = asyncio.Event()
+        waiting.waiters = 1
 
         await router._scheduled_check()
 
@@ -529,6 +735,27 @@ def test_lease_spares_program_with_request_in_flight():
         live.in_flight = 0
         await router._release_expired_programs()
         assert "live" not in router.programs
+        await router.client.aclose()
+    run(body())
+
+
+def test_lease_collects_scheduler_paused_program_without_waiters():
+    """_pause_program creates a waiting_event even when no request is queued;
+    the lease exemption is keyed on live client coroutines (waiters), so a
+    dead program the scheduler demoted must still be collectable — otherwise
+    it survives in the paused pool forever."""
+    async def body():
+        router = make_router(program_lease_seconds=100.0)
+        url = "http://backend0"
+        idle = add_program(router, "idle", tokens=300, status=ProgramStatus.ACTING,
+                           backend_url=url, acting_age=500.0)
+        router._pause_program("idle", idle)  # scheduler demotion, no waiter
+        idle.last_activity = time.time() - 500.0
+
+        await router._release_expired_programs()
+
+        assert "idle" not in router.programs
+        assert "idle" not in router.global_waiting_queue
         await router.client.aclose()
     run(body())
 

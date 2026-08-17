@@ -64,6 +64,12 @@ class Program:
     # the last one — releasing sets the shared waiting_event, which would
     # otherwise wake sibling waiters into a torn-down program.
     waiters: int = 0
+    # Largest backend-reported usage among concurrent branches of the current
+    # step. While siblings are live the reservation only max-folds; when the
+    # last one finishes, total_tokens is assigned max(actual, this peak) so a
+    # purely sequential request gets the exact backend value (which corrects
+    # the char-ratio estimate) without a small branch erasing a big one.
+    branch_peak_tokens: int = 0
     # Idleness tracking (MORI-style): completed [reasoning_s, acting_s] pairs
     # for the last IDLENESS_WINDOW_STEPS steps, plus the start of the current
     # reasoning interval (set when a request is forwarded, after any pause
@@ -86,13 +92,23 @@ class Program:
         """
         if now is None:
             now = time.time()
-        reasoning = sum(w[0] for w in self.step_windows)
-        acting = sum(w[1] for w in self.step_windows)
+        windows = self.step_windows
+        ongoing_reasoning = ongoing_acting = 0.0
         if self.status == ProgramStatus.ACTING and self.acting_since is not None:
-            acting += max(0.0, now - self.acting_since)
+            # The ongoing tool call is the acting half of the newest window
+            # (filled in at the next arrival), not a new step.
+            ongoing_acting = max(0.0, now - self.acting_since)
         elif (self.status == ProgramStatus.REASONING
                 and self.reasoning_since is not None
                 and self.waiting_event is None):
-            reasoning += max(0.0, now - self.reasoning_since)
+            ongoing_reasoning = max(0.0, now - self.reasoning_since)
+            if len(windows) == IDLENESS_WINDOW_STEPS:
+                # The ongoing step becomes a new entry on completion, pushing
+                # out the oldest. Drop that oldest now too, or the window is
+                # k+1 steps wide during reasoning and a stale entry (e.g. one
+                # long-gone tool gap) can invert the victim ranking.
+                windows = list(windows)[1:]
+        reasoning = sum(w[0] for w in windows) + ongoing_reasoning
+        acting = sum(w[1] for w in windows) + ongoing_acting
         total = reasoning + acting
         return acting / total if total > 0 else 0.0

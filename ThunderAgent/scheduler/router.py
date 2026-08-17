@@ -68,7 +68,7 @@ class MultiBackendRouter:
         use_acting_token_decay: bool = False,
         acting_token_halflife: Optional[float] = None,
         track_in_flight: bool = False,
-        program_lease_seconds: float = 1800.0,
+        program_lease_seconds: float = 0.0,
         victim_policy: str = "size",
     ) -> None:
         if victim_policy not in ("size", "idleness"):
@@ -119,7 +119,9 @@ class MultiBackendRouter:
         self.scheduling_enabled = scheduling_enabled
 
         # Idle lease: auto-release programs with no activity for this long.
-        # Backstop for clients that never call /programs/release. 0 disables.
+        # Backstop for clients that never call /programs/release. 0 (default)
+        # disables: programs persist until released, as on main. Production
+        # launchers opt in explicitly.
         self.program_lease_seconds = program_lease_seconds
 
         # When True, a program stays REASONING until its last concurrent
@@ -427,10 +429,12 @@ class MultiBackendRouter:
         # Update context_len and estimate total_tokens using char_to_token_ratio
         state.context_len = len(json.dumps(payload, ensure_ascii=False))
         estimated_tokens = int(state.context_len / self.char_to_token_ratio)
-        if state.in_flight > 0:
-            # Concurrent request on the same program_id: a sibling branch is
-            # still decoding, so never lower the live reservation (a small
-            # sub-request must not shrink the parent's). Still an
+        if state.in_flight > 0 or state.waiters > 0:
+            # A sibling request on the same program_id is still live — either
+            # decoding (in_flight) or queued for resume (waiters; it counted
+            # its tokens before blocking, and in_flight only increments after
+            # the queue wait completes) — so never lower the live reservation
+            # (a small sub-request must not shrink the parent's). Still an
             # underestimate — concurrent branches' unique suffixes are
             # additive in the KV cache while max() keeps only the largest.
             state.total_tokens = max(state.total_tokens, estimated_tokens)
@@ -466,6 +470,12 @@ class MultiBackendRouter:
             state.status = ProgramStatus.REASONING
             state.acting_since = None
             await self._wait_for_resume_or_release(program_id, state)
+            if self.programs.get(program_id) is not state:
+                # Released while queued (explicit /programs/release): the
+                # release set the shared waiting_event, waking us into a
+                # torn-down program. Refuse rather than proxying outside
+                # scheduler accounting; a retry recreates the program.
+                return False
             # After _wait_for_resume returns, _resume_program has been called which:
             # - Registered program with target backend
             # - Set state.state = ACTIVE
@@ -493,6 +503,10 @@ class MultiBackendRouter:
                 self._add_to_global_waiting_queue_sync(program_id, state, backend=None)
                 logger.debug(f"Queued new program {program_id} (tokens={state.total_tokens})")
                 await self._wait_for_resume_or_release(program_id, state)
+                if self.programs.get(program_id) is not state:
+                    # Released while queued: refuse instead of proxying
+                    # outside scheduler accounting (see Step 1).
+                    return False
                 # After resume: program registered with backend by _resume_program
                 return True
         
@@ -538,14 +552,28 @@ class MultiBackendRouter:
                 logger.debug(f"Updated char_to_token_ratio={self.char_to_token_ratio:.2f} (sample={current_ratio:.2f})")
         
         # Update total_tokens - token stats are computed from program state.
-        # Concurrent branches share a prefix so their totals are not additive;
-        # keep the largest. The next request's estimate resets this anyway.
-        state.total_tokens = max(state.total_tokens, total_tokens)
+        if state.in_flight > 0 or state.waiters > 0:
+            # Sibling requests are still live (decoding or queued): never
+            # lower the reservation out from under them. Branches share a
+            # prefix so totals are not additive; remember the largest actual
+            # usage for the final, authoritative assignment below.
+            state.branch_peak_tokens = max(state.branch_peak_tokens, total_tokens)
+            state.total_tokens = max(state.total_tokens, total_tokens)
+        else:
+            # Last live request of this step: the backend-reported usage is
+            # authoritative — it corrects the char-ratio estimate for the
+            # whole tool gap — folded with the peak actual usage of any
+            # concurrent branches that finished earlier.
+            state.total_tokens = max(total_tokens, state.branch_peak_tokens)
+            state.branch_peak_tokens = 0
 
-        if self.track_in_flight and state.in_flight > 0:
-            # Parallel requests from this program (subagents / tool fan-out
-            # sharing a program_id) are still decoding on the GPU: stay
-            # REASONING until the last one finishes.
+        if state.waiters > 0 or (self.track_in_flight and state.in_flight > 0):
+            # More requests are live. With tracking on, parallel requests
+            # (subagents / tool fan-out sharing a program_id) keep the
+            # program REASONING until the last one finishes. A queued sibling
+            # (waiters) set status REASONING before blocking, and
+            # _greedy_resume only promotes request-ready programs — flipping
+            # to ACTING here would strand it until the wait timeout.
             return
 
         # Record the completed reasoning interval for idleness tracking; its
@@ -806,6 +834,13 @@ class MultiBackendRouter:
         
         # Signal waiting event and clear it (resume completes the pause-resume cycle)
         if state.waiting_event:
+            # Re-stamp reasoning start before clearing the event: between the
+            # clear and the waiter coroutine actually running, idleness()
+            # would otherwise see (REASONING, no event) with reasoning_since
+            # still at request arrival and count the whole queue wait as
+            # reasoning — enough to invert victim ranking within this tick.
+            # The waiter re-stamps again when it wakes; both exclude the wait.
+            state.reasoning_since = time.time()
             state.waiting_event.set()
             state.waiting_event = None
         
@@ -887,18 +922,19 @@ class MultiBackendRouter:
         Nothing forces clients to call /programs/release, so finished programs
         would otherwise stay tracked forever. Any request arrival, response
         completion, or streaming token progress refreshes last_activity.
-        Programs with a request in flight (in_flight > 0) or blocked waiting
-        for resume (waiting_event set) still have a live client coroutine, so
-        they are exempt — a slow non-streaming generation has no heartbeat
-        between arrival and completion and must not be reaped mid-request.
-        If a released client comes back later, get_or_create_program
-        transparently recreates the program; the cost is at most one
-        re-prefill.
+        Exemption is keyed on a live client coroutine: a request in flight
+        (in_flight > 0) or blocked waiting for resume (waiters > 0) — a slow
+        non-streaming generation has no heartbeat between arrival and
+        completion and must not be reaped mid-request. A scheduler-paused
+        idle program also has a waiting_event but no waiters; it stays
+        eligible, or dead paused programs would survive forever. If a
+        released client comes back later, get_or_create_program transparently
+        recreates the program; the cost is at most one re-prefill.
         """
         now = time.time()
         expired = [
             pid for pid, state in self.programs.items()
-            if state.waiting_event is None
+            if state.waiters == 0
             and state.in_flight == 0
             and now - state.last_activity > self.program_lease_seconds
         ]
@@ -911,12 +947,17 @@ class MultiBackendRouter:
 
     async def _pause_until_safe(self, backend: BackendState):
         """Pause programs until backend is within capacity.
-        
+
         Priority: ACTING first (smallest tokens), then REASONING (smallest tokens).
+
+        The loop condition credits future_paused_tokens: marking a REASONING
+        victim frees nothing yet, so testing raw remaining_capacity() would
+        keep marking until every REASONING program is a victim even when one
+        release covers the overflow.
         """
         paused_count = 0
-        
-        while backend.remaining_capacity() < 0:
+
+        while backend.capacity_overflow(include_future_release=True) > 0:
             # Priority 1: Pause ACTING programs (smallest first)
             acting_programs = self._get_acting_programs_sorted(backend.url, ascending=True)
             if acting_programs:
@@ -945,22 +986,29 @@ class MultiBackendRouter:
 
     async def _greedy_resume(self):
         """Resume waiting programs using Best Fit Decreasing (BFD) bin-packing.
-        
+
         Algorithm:
         1. Compute total backend capacity across all healthy backends.
         2. Select programs in priority order whose cumulative required tokens
            ≤ total capacity — the maximum set we can possibly resume.
-        3. BFD placement: sort selected programs descending by required tokens,
-           place the largest on the backend with the highest remaining capacity,
-           re-sort backends after each placement.
+        3. Placement: sort selected programs descending by required tokens;
+           each goes to its origin backend if that backend still has room
+           (affinity-preserving, MORI-style — its KV may still be resident
+           there in HBM or an offloading layer), else to the backend with the
+           highest remaining capacity (BFD); re-sort after each placement.
         4. Terminate when all selected programs are placed or the smallest
            remaining program exceeds every backend's remaining capacity.
-        
+
+        Only request-ready programs are promoted (status REASONING — a
+        pending request sets it before queueing): resuming a paused ACTING
+        program places idle KV straight back under the raw-capacity demotion
+        pass, producing resume/pause churn with no request served. It is
+        promoted when its next request queues, or collected by the idle lease.
+
         Priority order for selection:
         1. REASONING programs (step > 1) - highest priority
-        2. NEW programs (step = 1) - medium priority
-        3. ACTING programs - lowest priority
-        Within each group, sorted by token count ascending.
+        2. NEW programs (step = 1) - lower priority
+        Within each group, sorted by the victim policy (tokens or idleness).
         """
         from ..backend.state import BUFFER_PER_PROGRAM
         
@@ -987,22 +1035,22 @@ class MultiBackendRouter:
             if not paused_programs:
                 return
             
-            # --- Priority grouping (each group ascending by tokens) ---
-            # Programs with a pending request have status=REASONING (set before waiting).
-            # Programs paused without a pending request have status=ACTING.
-            reasoning_group: list[Program] = []   # REASONING with step > 1 (highest priority)
+            # --- Priority grouping (each group in victim-policy order) ---
+            # Programs with a pending request have status=REASONING (set
+            # before waiting); paused ACTING programs have none and are
+            # skipped (see docstring).
+            reasoning_group: list[Program] = []    # REASONING with step > 1 (highest priority)
             new_program_group: list[Program] = []  # step = 1 (new programs)
-            acting_group: list[Program] = []       # ACTING (lowest priority)
-            
+
             for pid, state, info in paused_programs:
+                if state.status != ProgramStatus.REASONING:
+                    continue
                 if state.step_count == 1:
                     new_program_group.append(state)
-                elif state.status == ProgramStatus.REASONING:
-                    reasoning_group.append(state)
                 else:
-                    acting_group.append(state)
-            
-            candidates_by_priority = reasoning_group + new_program_group + acting_group
+                    reasoning_group.append(state)
+
+            candidates_by_priority = reasoning_group + new_program_group
             
             # --- Step 1: Select max programs fitting within total capacity ---
             # Walk through priority order; include a program if cumulative fits.
@@ -1017,57 +1065,64 @@ class MultiBackendRouter:
             if not resumable_programs:
                 return
             
-            # --- Step 2: BFD placement (largest first → highest capacity backend) ---
+            # --- Step 2: placement (largest first; origin backend if it fits, else BFD) ---
             resumable_programs.sort(key=lambda s: -s.total_tokens)  # descending by tokens
             backend_caps.sort(key=lambda x: -x[1])                  # descending by capacity
-            
+
             resumed_count = 0
-            reasoning_resumed = new_resumed = acting_resumed = 0
+            reasoning_resumed = new_resumed = 0
             min_required_tokens = resumable_programs[-1].total_tokens + BUFFER_PER_PROGRAM
-            
+
             for state in resumable_programs:
                 if not backend_caps:
                     break
-                
+
                 required_tokens = state.total_tokens + BUFFER_PER_PROGRAM
                 max_backend_capacity = backend_caps[0][1]
-                
+
                 # Early termination: if even the smallest program
                 # can't fit the largest backend, nothing more can be placed.
                 if min_required_tokens > max_backend_capacity:
                     break
-                
+
                 # Current program too large for the largest backend — skip it,
                 # smaller programs following may still fit.
                 if required_tokens > max_backend_capacity:
                     continue
-                
-                # Place on the backend with the most remaining capacity
-                target_backend, target_remaining = backend_caps[0]
+
+                # Affinity-preserving placement: the origin backend may still
+                # hold this program's KV (engine HBM LRU, or an offloading
+                # layer's DRAM underneath), so prefer it whenever it has room
+                # and migrate only when it genuinely lacks space.
+                target_idx = 0
+                if state.origin_backend is not None:
+                    for i, (candidate, cap) in enumerate(backend_caps):
+                        if candidate.url == state.origin_backend and cap >= required_tokens:
+                            target_idx = i
+                            break
+                target_backend, target_remaining = backend_caps[target_idx]
                 self.global_waiting_queue.pop(state.program_id, None)
                 self._resume_program(state, target_backend=target_backend)
                 resumed_count += 1
-                
+
                 # Track which priority group
                 if state.step_count == 1:
                     new_resumed += 1
-                elif state.status == ProgramStatus.REASONING:
-                    reasoning_resumed += 1
                 else:
-                    acting_resumed += 1
-                
+                    reasoning_resumed += 1
+
                 # Update capacity and re-sort backends
                 updated_remaining = target_remaining - required_tokens
                 if updated_remaining > BUFFER_PER_PROGRAM:
-                    backend_caps[0] = (target_backend, updated_remaining)
+                    backend_caps[target_idx] = (target_backend, updated_remaining)
                     backend_caps.sort(key=lambda x: -x[1])  # re-sort after update
                 else:
-                    backend_caps.pop(0)  # backend full, remove from candidates
-            
+                    backend_caps.pop(target_idx)  # backend full, remove from candidates
+
             if resumed_count > 0:
                 logger.info(
                     f"Scheduler resumed {resumed_count} programs "
-                    f"(reasoning={reasoning_resumed}, new={new_resumed}, acting={acting_resumed})"
+                    f"(reasoning={reasoning_resumed}, new={new_resumed})"
                 )
 
     async def _wait_for_resume_or_release(self, program_id: str, state: Program) -> None:

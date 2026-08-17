@@ -42,8 +42,11 @@ class Config:
     victim_policy: str = "size"
     # Auto-release programs after this many seconds without any request/response
     # activity (idle lease). Covers clients that never call /programs/release.
-    # 0 disables lease-based release.
-    program_lease_seconds: float = 1800.0
+    # 0 (default) disables: programs persist until released, so legitimate
+    # long tool or human waits are never deleted. Production launchers that
+    # accept the re-prefill cost opt in explicitly (thunderagent_serve.py
+    # uses 1800).
+    program_lease_seconds: float = 0.0
 
 
 # Global config instance (set by __main__.py before app starts)

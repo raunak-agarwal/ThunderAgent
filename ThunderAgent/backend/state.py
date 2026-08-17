@@ -130,13 +130,26 @@ class BackendState:
     
     def update_shared_tokens(self) -> None:
         """Update shared_tokens from latest vLLM metrics.
-        
+
         Call this during thrashing check to get fresh prefix cache savings.
         """
         self.shared_tokens = self.metrics_client.calculate_shared_tokens(
             self.reasoning_program_tokens
         )
-    
+
+    @property
+    def effective_shared_tokens(self) -> int:
+        """Prefix-savings credit, bounded by what is still tracked.
+
+        shared_tokens was computed against the reasoning programs present at
+        the last successful metrics fetch. Once those programs release or
+        transition to ACTING, their cached credit must not keep admitting
+        unrelated work beyond physical capacity — the savings can never
+        exceed the reasoning tokens currently tracked. Errs toward
+        under-admission between refreshes.
+        """
+        return min(self.shared_tokens, self.reasoning_program_tokens)
+
     @property
     def active_program_tokens_ratio(self) -> float:
         """Ratio of active program tokens to total capacity."""
@@ -161,7 +174,7 @@ class BackendState:
         tokens = self.active_program_tokens + extra_tokens
         count = self.active_program_count + extra_count
         buffer = count * BUFFER_PER_PROGRAM
-        required = tokens - self.shared_tokens + buffer
+        required = tokens - self.effective_shared_tokens + buffer
         return required <= self.cache_config.total_tokens_capacity
     
     def capacity_overflow(self, include_future_release: bool = False) -> int:
@@ -178,7 +191,7 @@ class BackendState:
         if not self.cache_config:
             return 0
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        required = self.active_program_tokens - self.shared_tokens + buffer
+        required = self.active_program_tokens - self.effective_shared_tokens + buffer
         if include_future_release:
             required -= self.future_paused_tokens
         overflow = required - self.cache_config.total_tokens_capacity
@@ -192,7 +205,7 @@ class BackendState:
         if not self.cache_config:
             return float('inf')
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        used = self.active_program_tokens - self.shared_tokens + buffer
+        used = self.active_program_tokens - self.effective_shared_tokens + buffer
         return self.cache_config.total_tokens_capacity - used
 
     def remaining_capacity_with_decay(self) -> int:
@@ -214,7 +227,7 @@ class BackendState:
                 acting_decayed += p.total_tokens * (2.0 ** (-t / self.acting_token_halflife))
         effective_tokens = int(self.reasoning_program_tokens + acting_decayed)
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        used = effective_tokens - self.shared_tokens + buffer
+        used = effective_tokens - self.effective_shared_tokens + buffer
         return self.cache_config.total_tokens_capacity - used
 
     # -------------------------------------------------------------------------
@@ -272,6 +285,7 @@ class BackendState:
             "paused_program_count": paused_program_count,
             "future_paused_tokens": self.future_paused_tokens,
             "shared_tokens": self.shared_tokens,
+            "effective_shared_tokens": self.effective_shared_tokens,
             "buffer_per_program": BUFFER_PER_PROGRAM,
             "capacity_overflow": self.capacity_overflow(),
         }

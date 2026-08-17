@@ -43,10 +43,12 @@ def main() -> int:
                         help="Pause/resume ordering: 'size' = smallest context first "
                              "(ThunderAgent paper), 'idleness' = most idle first on pause, "
                              "least idle first on resume (MORI-style)")
-    parser.add_argument("--program-lease-seconds", type=float, default=1800.0,
+    parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
-                             "activity, for clients that never call /programs/release "
-                             "(default: 1800, 0 disables)")
+                             "activity, for clients that never call /programs/release. "
+                             "Costs one re-prefill if the client returns; long tool or "
+                             "human waits beyond the lease are lost (default: 0 = "
+                             "disabled, programs persist until released)")
     args = parser.parse_args()
 
     # Set config BEFORE importing app
