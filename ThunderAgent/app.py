@@ -1,4 +1,5 @@
 """ThunderAgent FastAPI application entry point."""
+import asyncio
 import logging
 from typing import Any, Dict, Mapping, Optional
 
@@ -81,9 +82,12 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         # Resolve backend after any pause/resume to honor migrations.
         backend = ta_router.get_backend_for_program(program_id)
 
-        # Callback to update state after response
+        # Callback to update state after response. total_tokens is None when
+        # the response carried no usage (backend error, client disconnect);
+        # fall back to the current estimate so the program still transitions
+        # to ACTING and can be reached by decay and the idle lease.
         async def on_usage(
-            total_tokens: int,
+            total_tokens: int | None,
             prompt_tokens: int | None,
             completion_tokens: int | None,
             cached_tokens: int | None,
@@ -91,7 +95,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             ta_router.update_program_after_request(
                 program_id,
                 program_state,
-                total_tokens,
+                total_tokens if total_tokens is not None else program_state.total_tokens,
                 prompt_tokens or 0,
             )
             # Profile: record request end with KV cache info
@@ -108,13 +112,23 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
 
         # Forward to vLLM (sticky unless rescheduled from the global paused pool)
         # Pass profile callbacks for token timing
-        return await ta_router.proxy_request(
-            backend, payload,
-            on_usage=on_usage,
-            on_first_token=program_state.profile.on_first_token if program_state.profile else None,
-            on_token=program_state.profile.on_token if program_state.profile else None,
-            on_token_progress=on_token_progress,
-        )
+        try:
+            return await ta_router.proxy_request(
+                backend, payload,
+                on_usage=on_usage,
+                on_first_token=program_state.profile.on_first_token if program_state.profile else None,
+                on_token=program_state.profile.on_token if program_state.profile else None,
+                on_token_progress=on_token_progress,
+            )
+        except asyncio.CancelledError:
+            # Client disconnected mid-request: finalize so the program leaves
+            # REASONING (which never decays) instead of leaking capacity.
+            await on_usage(None, None, None, None)
+            raise
+        except Exception as exc:
+            # Transport failure reaching the backend (connect error, timeout).
+            await on_usage(None, None, None, None)
+            raise HTTPException(status_code=502, detail=f"backend request failed: {exc}") from exc
 
     @app.get("/programs")
     async def list_programs():
@@ -244,6 +258,7 @@ def _create_router() -> MultiBackendRouter:
         backend_type=config.backend_type,
         acting_token_weight=config.acting_token_weight,
         use_acting_token_decay=config.use_acting_token_decay,
+        program_lease_seconds=config.program_lease_seconds,
     )
 
 

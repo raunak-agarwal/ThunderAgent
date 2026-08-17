@@ -103,7 +103,7 @@ async def forward_streaming_request(
     url: str,
     payload: Dict[str, Any],
     *,
-    on_usage: Callable[[int, Optional[int], Optional[int], Optional[int]], Awaitable[None]] | None = None,
+    on_usage: Callable[[Optional[int], Optional[int], Optional[int], Optional[int]], Awaitable[None]] | None = None,
     on_first_token: Callable[[], None] | None = None,
     on_token: Callable[[], None] | None = None,
     on_token_progress: Callable[[int], None] | None = None,
@@ -204,9 +204,11 @@ async def forward_streaming_request(
                 yield chunk
         finally:
             await resp_cm.__aexit__(None, None, None)
-            # We assume successful vLLM/SGLang responses include usage.total_tokens
-            # when include_usage is requested; otherwise this step is not finalized.
-            if total_tokens is not None and on_usage is not None:
+            # Always finalize the step, even when the stream ends without usage
+            # (client disconnect, backend error): total_tokens=None tells the
+            # caller to fall back to its own estimate so the program still
+            # leaves REASONING instead of holding full capacity weight forever.
+            if on_usage is not None:
                 await on_usage(total_tokens, prompt_tokens, completion_tokens, cached_tokens)
 
     return StreamingResponse(
@@ -222,7 +224,7 @@ async def forward_non_streaming_request(
     url: str,
     payload: Dict[str, Any],
     *,
-    on_usage: Callable[[int, Optional[int], Optional[int], Optional[int]], Awaitable[None]] | None = None,
+    on_usage: Callable[[Optional[int], Optional[int], Optional[int], Optional[int]], Awaitable[None]] | None = None,
 ) -> Response:
     """Forward a non-streaming request to vLLM and return a Response.
     
@@ -256,9 +258,10 @@ async def forward_non_streaming_request(
         completion_tokens = comp_t
         cached_tokens = ct
     
-    # Call usage callback
-    # We assume successful vLLM/SGLang responses include usage.total_tokens.
-    if total_tokens is not None and on_usage is not None:
+    # Always finalize the step: error responses (4xx/5xx) carry no usage, and
+    # total_tokens=None tells the caller to fall back to its own estimate so
+    # the program still leaves REASONING.
+    if on_usage is not None:
         await on_usage(total_tokens, prompt_tokens, completion_tokens, cached_tokens)
     
     return Response(
