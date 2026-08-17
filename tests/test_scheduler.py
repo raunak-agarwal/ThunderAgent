@@ -197,6 +197,21 @@ def test_idleness_metric():
     assert abs(p.idleness(now=110.0) - 19.0 / 20.0) < 1e-9
 
 
+def test_idleness_excludes_ongoing_queue_wait():
+    """Time queued for resume is scheduler-imposed, not program behavior: it
+    must not count as reasoning, or historically idle programs would rank as
+    'least idle' precisely because they have been waiting the longest."""
+    from ThunderAgent.program.state import Program
+
+    p = Program(program_id="x", status=ProgramStatus.REASONING)
+    p.step_windows.append([1.0, 9.0])   # historically 90% idle
+    p.reasoning_since = 0.0
+    p.waiting_event = asyncio.Event()   # queued, waiting for resume
+    assert abs(p.idleness(now=90.0) - 0.9) < 1e-9  # wait counted for neither side
+    p.waiting_event = None              # actually forwarded / decoding
+    assert p.idleness(now=90.0) < 0.11  # genuine ongoing reasoning counts
+
+
 def test_idleness_policy_pauses_most_idle_first():
     async def body():
         router = make_router(capacity=500, victim_policy="idleness")
@@ -274,6 +289,10 @@ def test_shared_tokens_refreshed_by_scheduler_and_expands_capacity():
         backend.metrics_client.metrics_history.append(
             VLLMMetrics(kv_cache_usage_perc=0.2, timestamp=time.time()))
 
+        async def fetch_ok():
+            return True
+        backend.metrics_client.fetch_metrics = fetch_ok  # savings refresh on success
+
         assert backend.shared_tokens == 0
         before = backend.remaining_capacity()
 
@@ -291,7 +310,7 @@ def test_shared_tokens_refreshed_by_scheduler_and_expands_capacity():
 
 def test_concurrent_finalize_stays_reasoning_until_last_request():
     async def body():
-        router = make_router()
+        router = make_router(track_in_flight=True)
         state = add_program(router, "p", tokens=10, status=ProgramStatus.REASONING,
                             backend_url="http://backend0")
         state.in_flight = 2
@@ -307,6 +326,100 @@ def test_concurrent_finalize_stays_reasoning_until_last_request():
         router.update_program_after_request("p", state, total_tokens=300, prompt_tokens=0)
         assert state.status == ProgramStatus.ACTING
         assert state.total_tokens == 500  # max across branches, not last-writer
+        await router.client.aclose()
+    run(body())
+
+
+def test_shared_tokens_not_recomputed_from_stale_metrics():
+    """A failed metrics fetch must not pair fresh program tokens with an old
+    usage sample — that reports phantom savings that grow with every arriving
+    token and can mask real capacity pressure."""
+    async def body():
+        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
+
+        router = make_router()
+        backend = router.backends["http://backend0"]
+        add_program(router, "r1", tokens=2_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        backend.metrics_client.metrics_history.append(
+            VLLMMetrics(kv_cache_usage_perc=0.1, timestamp=time.time()))
+
+        async def fetch_ok():
+            return True
+
+        async def fetch_fail():
+            return False
+
+        backend.metrics_client.fetch_metrics = fetch_ok
+        await router._scheduled_check()
+        assert backend.shared_tokens == 1_000  # 2000 tracked - 1000 resident
+
+        # 18k new reasoning tokens arrive, then the backend stops answering.
+        # Recomputing against the stale 10%-usage sample would report ~19k of
+        # phantom savings; the previous value must be kept instead.
+        add_program(router, "r2", tokens=18_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        backend.metrics_client.fetch_metrics = fetch_fail
+        await router._scheduled_check()
+        assert backend.shared_tokens == 1_000
+        await router.client.aclose()
+    run(body())
+
+
+def test_concurrent_arrival_never_lowers_live_reservation():
+    """A small request arriving while a sibling branch of the same program is
+    still decoding must not shrink the tracked reservation."""
+    async def body():
+        router = make_router(capacity=200_000)
+        state = add_program(router, "p", tokens=0, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+        big = {"messages": [{"role": "user", "content": "x" * 50_000}]}
+        small = {"messages": [{"role": "user", "content": "sub"}]}
+
+        assert await router.update_program_before_request("p", state, big)
+        state.in_flight = 1  # the route increments after before_request returns
+        big_reservation = state.total_tokens
+        assert big_reservation > 5_000
+
+        assert await router.update_program_before_request("p", state, small)
+        assert state.total_tokens == big_reservation  # max-fold, not overwrite
+
+        # With nothing in flight the estimate tracks the new payload again.
+        state.in_flight = 0
+        assert await router.update_program_before_request("p", state, small)
+        assert state.total_tokens < 1_000
+        await router.client.aclose()
+    run(body())
+
+
+def test_cancelled_sibling_waiter_does_not_release_program():
+    """Two requests queued on one paused program: one client disconnecting
+    must not tear the program down under the other (release sets the shared
+    waiting_event, which would wake the sibling into a released program)."""
+    async def body():
+        router = make_router(capacity=1_000)
+        add_program(router, "big", tokens=950, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+
+        p = router.get_or_create_program("p")
+        t1 = asyncio.create_task(router.update_program_before_request("p", p, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert "p" in router.global_waiting_queue
+        t2 = asyncio.create_task(router.update_program_before_request("p", p, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert p.waiters == 2
+
+        t1.cancel()
+        await asyncio.gather(t1, return_exceptions=True)
+        assert "p" in router.programs          # survived the sibling's cancel
+        assert "p" in router.global_waiting_queue
+        assert p.state == ProgramState.PAUSED
+
+        # Capacity frees up; the surviving request resumes normally.
+        await router.release_program("big")
+        await router._greedy_resume()
+        assert await asyncio.wait_for(t2, timeout=2.0)
+        assert p.state == ProgramState.ACTIVE
         await router.client.aclose()
     run(body())
 
@@ -397,6 +510,48 @@ def test_lease_disabled_when_zero():
         await router._scheduled_check()
         assert "dead" in router.programs
         await router.client.aclose()
+    run(body())
+
+
+def test_lease_spares_program_with_request_in_flight():
+    """A slow non-streaming request has no activity heartbeat between arrival
+    and completion; the lease must not reap the program mid-request."""
+    async def body():
+        router = make_router(program_lease_seconds=100.0)
+        live = add_program(router, "live", tokens=50, status=ProgramStatus.REASONING,
+                           backend_url="http://backend0")
+        live.last_activity = time.time() - 200.0
+        live.in_flight = 1
+
+        await router._release_expired_programs()
+        assert "live" in router.programs
+
+        live.in_flight = 0
+        await router._release_expired_programs()
+        assert "live" not in router.programs
+        await router.client.aclose()
+    run(body())
+
+
+def test_lease_gc_runs_in_default_router_mode():
+    """--router default has no scheduler tick; the idle lease needs its own
+    heartbeat or programs accumulate forever."""
+    async def body():
+        router = make_router(scheduling_enabled=False, program_lease_seconds=0.05,
+                             scheduler_interval=0.05)
+        dead = add_program(router, "dead", tokens=50, status=ProgramStatus.ACTING,
+                           backend_url="http://backend0", acting_age=10.0)
+        dead.last_activity = time.time() - 10.0
+
+        await router.start()
+        try:
+            for _ in range(40):  # up to ~2s for the GC loop to fire
+                if "dead" not in router.programs:
+                    break
+                await asyncio.sleep(0.05)
+            assert "dead" not in router.programs
+        finally:
+            await router.stop()
     run(body())
 
 

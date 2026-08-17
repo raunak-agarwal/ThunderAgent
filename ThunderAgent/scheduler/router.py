@@ -67,6 +67,7 @@ class MultiBackendRouter:
         acting_token_weight: float = 1.0,
         use_acting_token_decay: bool = False,
         acting_token_halflife: Optional[float] = None,
+        track_in_flight: bool = False,
         program_lease_seconds: float = 1800.0,
         victim_policy: str = "size",
     ) -> None:
@@ -121,6 +122,11 @@ class MultiBackendRouter:
         # Backstop for clients that never call /programs/release. 0 disables.
         self.program_lease_seconds = program_lease_seconds
 
+        # When True, a program stays REASONING until its last concurrent
+        # request finishes (in_flight is always counted regardless; this flag
+        # only gates the phase-transition behavior).
+        self.track_in_flight = track_in_flight
+
         self.client = httpx.AsyncClient(
             timeout=900.0,
             limits=httpx.Limits(max_connections=None, max_keepalive_connections=None),
@@ -164,6 +170,12 @@ class MultiBackendRouter:
             self._scheduler_stop = False
             self._scheduler_task = asyncio.create_task(self._scheduler_loop())
             logger.info(f"Started scheduler loop (interval={self._scheduler_interval}s)")
+        elif self.program_lease_seconds > 0:
+            # Default (pure-proxy) mode has no scheduler tick, but the idle
+            # lease still needs a heartbeat or programs accumulate forever.
+            self._scheduler_stop = False
+            self._scheduler_task = asyncio.create_task(self._lease_loop())
+            logger.info(f"Started lease GC loop (interval={self._scheduler_interval}s)")
 
     async def stop(self):
         """Stop the router."""
@@ -414,7 +426,16 @@ class MultiBackendRouter:
         
         # Update context_len and estimate total_tokens using char_to_token_ratio
         state.context_len = len(json.dumps(payload, ensure_ascii=False))
-        state.total_tokens = int(state.context_len / self.char_to_token_ratio)
+        estimated_tokens = int(state.context_len / self.char_to_token_ratio)
+        if state.in_flight > 0:
+            # Concurrent request on the same program_id: a sibling branch is
+            # still decoding, so never lower the live reservation (a small
+            # sub-request must not shrink the parent's). Still an
+            # underestimate — concurrent branches' unique suffixes are
+            # additive in the KV cache while max() keeps only the largest.
+            state.total_tokens = max(state.total_tokens, estimated_tokens)
+        else:
+            state.total_tokens = estimated_tokens
         
         # ---------------------------------------------------------------------
         # Default mode: pure proxy, no scheduling
@@ -521,7 +542,7 @@ class MultiBackendRouter:
         # keep the largest. The next request's estimate resets this anyway.
         state.total_tokens = max(state.total_tokens, total_tokens)
 
-        if state.in_flight > 0:
+        if self.track_in_flight and state.in_flight > 0:
             # Parallel requests from this program (subagents / tool fan-out
             # sharing a program_id) are still decoding on the GPU: stay
             # REASONING until the last one finishes.
@@ -822,6 +843,17 @@ class MultiBackendRouter:
             except Exception as e:
                 logger.error(f"Scheduler error: {e}", exc_info=True)
 
+    async def _lease_loop(self):
+        """Idle-lease GC heartbeat for default (non-scheduling) router mode."""
+        while not self._scheduler_stop:
+            try:
+                await asyncio.sleep(self._scheduler_interval)
+                await self._release_expired_programs()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Lease GC error: {e}", exc_info=True)
+
     async def _scheduled_check(self):
         """Periodic check: resume waiting programs, enforce capacity, update metrics."""
         # Step 1: Fetch fresh metrics and refresh prefix-cache savings.
@@ -829,9 +861,13 @@ class MultiBackendRouter:
         # stores a prefix shared by N programs once, while our per-program sum
         # counts it N times. Without this refresh it stays 0 and the router
         # systematically under-admits.
+        # Recompute only on a successful fetch: pairing current program tokens
+        # with a stale usage sample inflates the savings as new tokens arrive,
+        # masking real capacity pressure. On failure the previous value is
+        # kept, which errs toward under-admission.
         for backend in self.backends.values():
-            await backend.fetch_metrics()
-            backend.update_shared_tokens()
+            if await backend.fetch_metrics():
+                backend.update_shared_tokens()
 
         # Step 2: Release programs whose idle lease has expired
         if self.program_lease_seconds > 0:
@@ -850,18 +886,20 @@ class MultiBackendRouter:
 
         Nothing forces clients to call /programs/release, so finished programs
         would otherwise stay tracked forever. Any request arrival, response
-        completion, or streaming token progress refreshes last_activity, and
-        in-flight non-streaming requests are bounded by the HTTP client
-        timeout, so an expired lease means the program is genuinely idle.
-        Programs blocked waiting for resume (waiting_event set) still have a
-        live client coroutine, so they are exempt. If a released client comes
-        back later, get_or_create_program transparently recreates the program;
-        the cost is at most one re-prefill.
+        completion, or streaming token progress refreshes last_activity.
+        Programs with a request in flight (in_flight > 0) or blocked waiting
+        for resume (waiting_event set) still have a live client coroutine, so
+        they are exempt — a slow non-streaming generation has no heartbeat
+        between arrival and completion and must not be reaped mid-request.
+        If a released client comes back later, get_or_create_program
+        transparently recreates the program; the cost is at most one
+        re-prefill.
         """
         now = time.time()
         expired = [
             pid for pid, state in self.programs.items()
             if state.waiting_event is None
+            and state.in_flight == 0
             and now - state.last_activity > self.program_lease_seconds
         ]
         for pid in expired:
@@ -1035,20 +1073,29 @@ class MultiBackendRouter:
     async def _wait_for_resume_or_release(self, program_id: str, state: Program) -> None:
         """Wait for resume; if the waiting client disconnects, release the program.
 
-        A cancelled wait means no request will ever consume the resume.
-        Leaving the program queued would let the scheduler later resume it as
-        a zombie that occupies capacity but never sends a request.
+        A cancelled wait with no other live request means nobody will ever
+        consume the resume: leaving the program queued would let the scheduler
+        later resume it as a zombie that occupies capacity but never sends a
+        request. But release_program sets the shared waiting_event, so with
+        sibling requests still waiting (or proxying), releasing here would
+        tear the program down under them — only the last one out releases.
         """
+        state.waiters += 1
         try:
             await self._wait_for_resume(program_id, state)
-            state.last_activity = time.time()
-            # Reasoning starts now, not at arrival: queue wait is excluded
-            # from the idleness signal.
-            state.reasoning_since = state.last_activity
         except asyncio.CancelledError:
-            logger.info(f"Client for queued program {program_id} disconnected; releasing")
-            await self.release_program(program_id)
+            # waiters still includes this coroutine (the finally below
+            # decrements after this block): 1 means we are the last waiter.
+            if state.waiters == 1 and state.in_flight == 0:
+                logger.info(f"Client for queued program {program_id} disconnected; releasing")
+                await self.release_program(program_id)
             raise
+        finally:
+            state.waiters -= 1
+        state.last_activity = time.time()
+        # Reasoning starts now, not at arrival: queue wait is excluded
+        # from the idleness signal.
+        state.reasoning_since = state.last_activity
 
     async def _wait_for_resume(self, program_id: str, state: Program, timeout: float = 1800.0) -> None:
         """Wait for a paused program to be resumed.

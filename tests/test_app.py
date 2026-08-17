@@ -1,5 +1,8 @@
 """End-to-end tests through the FastAPI routes with a mocked vLLM backend."""
 import asyncio
+import subprocess
+import sys
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
@@ -33,10 +36,13 @@ def test_get_program_id_resolution_order():
 # -----------------------------------------------------------------------------
 
 def make_app(backend_handler, config=None):
-    router = make_router()
+    cfg = config if config is not None else Config()
+    # Mirror production wiring (_create_router): the transition gate lives on
+    # the router, not in the routes.
+    router = make_router(track_in_flight=cfg.track_in_flight)
     router.client = httpx.AsyncClient(transport=httpx.MockTransport(backend_handler))
     app = FastAPI()
-    register_routes(app, router, config if config is not None else Config())
+    register_routes(app, router, cfg)
     return app, router
 
 
@@ -211,7 +217,9 @@ def test_in_flight_tracking_disabled_restores_first_response_wins():
             t2 = asyncio.create_task(client.post("/v1/chat/completions", json=payload))
             await asyncio.sleep(0.05)
             state = router.programs["p1"]
-            assert state.in_flight == 0  # never incremented when disabled
+            # The counter is always maintained (lease/accounting rely on it);
+            # the flag only gates the phase transition below.
+            assert state.in_flight == 2
 
             await gate.put({"total_tokens": 500, "prompt_tokens": 400, "completion_tokens": 100})
             done, pending = await asyncio.wait({t1, t2}, timeout=2.0,
@@ -223,6 +231,54 @@ def test_in_flight_tracking_disabled_restores_first_response_wins():
             await asyncio.wait_for(list(pending)[0], timeout=2.0)
         await router.client.aclose()
     run(body())
+
+
+def test_request_for_torn_down_program_returns_503():
+    """A request holding a stale Program object (released while it was being
+    handled) must be refused, not silently proxied outside accounting."""
+    async def body():
+        def handler(request):
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "done"}}],
+                "usage": {"total_tokens": 30, "prompt_tokens": 20, "completion_tokens": 10},
+            })
+
+        app, router = make_app(handler)
+        state = router.get_or_create_program("p1")
+        state.step_count = 1  # not new on next request, and no backend assigned
+        resp = await post_chat(app, {"program_id": "p1",
+                                     "messages": [{"role": "user", "content": "hi"}]})
+        assert resp.status_code == 503
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Stock CLI configuration path
+# -----------------------------------------------------------------------------
+
+def test_cli_import_order_honors_set_config():
+    """Regression: ThunderAgent.app used to build its router at import time,
+    so `python -m ThunderAgent` (which imports the package before main() calls
+    set_config) silently discarded every CLI flag. The router/app singletons
+    must be built lazily, on first attribute access."""
+    code = (
+        "import ThunderAgent\n"  # package import precedes set_config, as in the CLI
+        "from ThunderAgent.config import Config, set_config\n"
+        "set_config(Config(backends=['http://flagged:9'], router_mode='default',\n"
+        "                  program_lease_seconds=42.0, victim_policy='idleness',\n"
+        "                  track_in_flight=True))\n"
+        "from ThunderAgent.app import router\n"
+        "assert list(router.backends) == ['http://flagged:9'], list(router.backends)\n"
+        "assert router.scheduling_enabled is False\n"
+        "assert router.program_lease_seconds == 42.0\n"
+        "assert router.victim_policy == 'idleness'\n"
+        "assert router.track_in_flight is True\n"
+    )
+    repo_root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run([sys.executable, "-c", code], cwd=repo_root,
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_release_endpoint_removes_program():

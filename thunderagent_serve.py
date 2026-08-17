@@ -1,8 +1,9 @@
 """ThunderAgent launcher.
 
-The stock CLI silently discards --backends, --router, --profile and --use-acting-token-decay:
-ThunderAgent/__init__.py imports .app, which builds the router from the default config at import
-time, before __main__ calls set_config(). This builds the router explicitly instead.
+Builds the router explicitly (rather than through ThunderAgent.app's
+config-driven singleton) and adds deployment niceties the stock CLI lacks:
+waits for the backend to report KV capacity before starting, refuses to run
+tr mode without a capacity reading, and defaults metrics/profiling/decay on.
 """
 import argparse
 import asyncio
@@ -89,6 +90,7 @@ def main() -> int:
         acting_token_weight=args.acting_token_weight,
         use_acting_token_decay=args.decay,
         acting_token_halflife=args.acting_token_halflife,
+        track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
     )

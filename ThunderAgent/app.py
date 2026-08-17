@@ -73,9 +73,16 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             program_state.profile.on_request_arrive()
 
         # Update state: check capacity, may pause and wait (max 30 min, then force resume)
-        await ta_router.update_program_before_request(program_id, program_state, payload)
-        if _get_config().track_in_flight:
-            program_state.in_flight += 1
+        ok = await ta_router.update_program_before_request(program_id, program_state, payload)
+        if not ok:
+            # The program was torn down while this request was queued
+            # (released or lease-expired). Refuse rather than silently
+            # proxying outside scheduler accounting; a retry recreates it.
+            raise HTTPException(status_code=503,
+                                detail=f"program {program_id} was released; retry")
+        # Always counted (the idle lease and concurrent-arrival accounting rely
+        # on it); track_in_flight only gates the ACTING-transition behavior.
+        program_state.in_flight += 1
 
         # Profile: record request start AFTER pause (captures pause_time)
         if program_state.profile:
@@ -263,28 +270,45 @@ def _create_router() -> MultiBackendRouter:
         acting_token_weight=config.acting_token_weight,
         use_acting_token_decay=config.use_acting_token_decay,
         acting_token_halflife=config.acting_token_halflife,
+        track_in_flight=config.track_in_flight,
         program_lease_seconds=config.program_lease_seconds,
         victim_policy=config.victim_policy,
     )
 
 
-router = _create_router()
-app = FastAPI(title="ThunderAgent - Program State Tracking Proxy")
+def _build_standalone() -> None:
+    """Build the module-level `router` and `app` singletons from the current config."""
+    if "app" in globals():
+        return
+    ta_router = _create_router()
+    ta_app = FastAPI(title="ThunderAgent - Program State Tracking Proxy")
+
+    @ta_app.on_event("startup")
+    async def startup_event():
+        await ta_router.start()
+
+    @ta_app.on_event("shutdown")
+    async def shutdown_event():
+        await ta_router.stop()
+
+    register_routes(ta_app, ta_router)
+    globals()["router"] = ta_router
+    globals()["app"] = ta_app
 
 
-@app.on_event("startup")
-async def startup_event():
-    await router.start()
-
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    await router.stop()
-
-
-register_routes(app, router)
+def __getattr__(name: str):
+    # `router` and `app` are built on first access, not at import time:
+    # `python -m ThunderAgent` (and the `thunderagent` console script) import
+    # this module via the package __init__ BEFORE main() calls set_config(),
+    # so an import-time build would freeze the default config and silently
+    # discard every CLI flag.
+    if name in ("router", "app"):
+        _build_standalone()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8300, log_level="info")
+    _build_standalone()
+    uvicorn.run(globals()["app"], host="0.0.0.0", port=8300, log_level="info")

@@ -55,8 +55,15 @@ class Program:
     last_activity: float = field(default_factory=time.time)
     # Number of requests currently in flight for this program. Programs whose
     # clients issue parallel LLM calls (subagents / tool fan-out sharing a
-    # program_id) only transition to ACTING when this reaches 0.
+    # program_id) only transition to ACTING when this reaches 0 (when the
+    # router's track_in_flight is on; the counter itself is always maintained
+    # and also guards the idle lease and concurrent-arrival accounting).
     in_flight: int = 0
+    # Number of request coroutines currently blocked in _wait_for_resume for
+    # this program. A cancelled waiter only releases the program when it is
+    # the last one — releasing sets the shared waiting_event, which would
+    # otherwise wake sibling waiters into a torn-down program.
+    waiters: int = 0
     # Idleness tracking (MORI-style): completed [reasoning_s, acting_s] pairs
     # for the last IDLENESS_WINDOW_STEPS steps, plus the start of the current
     # reasoning interval (set when a request is forwarded, after any pause
@@ -71,7 +78,11 @@ class Program:
         0 = busy (mostly on-GPU reasoning), 1 = idle (mostly waiting on
         tools). The ongoing interval is included, so a long-running tool call
         raises the score as it runs and a dead program drifts toward 1.
-        Programs with no history score 0 (treated as busy).
+        Time spent queued waiting for resume (waiting_event set) counts
+        toward neither side — it is scheduler-imposed, not program behavior,
+        and counting it as reasoning would make queued programs look busier
+        the longer they wait. Programs with no history score 0 (treated as
+        busy).
         """
         if now is None:
             now = time.time()
@@ -79,7 +90,9 @@ class Program:
         acting = sum(w[1] for w in self.step_windows)
         if self.status == ProgramStatus.ACTING and self.acting_since is not None:
             acting += max(0.0, now - self.acting_since)
-        elif self.status == ProgramStatus.REASONING and self.reasoning_since is not None:
+        elif (self.status == ProgramStatus.REASONING
+                and self.reasoning_since is not None
+                and self.waiting_event is None):
             reasoning += max(0.0, now - self.reasoning_since)
         total = reasoning + acting
         return acting / total if total > 0 else 0.0
