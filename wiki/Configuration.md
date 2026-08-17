@@ -21,8 +21,8 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 | `--use-acting-token-decay` | disabled | Exponential decay on acting tokens in resume capacity |
 | `--acting-token-halflife` | scheduler interval | Decay half-life in seconds: weight = `2^(-t/halflife)`. `1.0` reproduces the old `2^(-t)` |
 | `--victim-policy` | `size` | Pause/resume ordering: `size` (smallest context first) or `idleness` (MORI-style, see [Scheduler](Scheduler.md)) |
-| `--program-lease-seconds` | `1800` | Auto-release programs after this much inactivity (`0` disables) |
-| `--in-flight-tracking` | disabled | Transition to ACTING only when a program's last concurrent request finishes |
+| `--program-lease-seconds` | `1800` | Auto-release programs after this much inactivity (`0` disables). Works in both router modes; never fires while a request is in flight |
+| `--in-flight-tracking` | disabled | Transition to ACTING only when a program's last concurrent request finishes (the in-flight counter itself is always maintained) |
 
 ## Router Modes
 
@@ -53,7 +53,7 @@ When `--use-acting-token-decay` is enabled, the resume logic uses exponential de
 
 ## Program Lifecycle Cleanup
 
-Clients are not required to call `POST /programs/release`. A program with no request, response, or streaming activity for `--program-lease-seconds` (default 30 min) is auto-released; if its client returns later, it is transparently recreated at the cost of one re-prefill. Error responses and client disconnects also finalize program state, so failed sessions never hold capacity.
+Clients are not required to call `POST /programs/release`. A program with no request, response, or streaming activity for `--program-lease-seconds` (default 30 min) is auto-released; if its client returns later, it is transparently recreated at the cost of one re-prefill. Programs with a request in flight are exempt, and the lease runs in both `tr` and `default` router modes. Error responses and client disconnects also finalize program state, so failed sessions never hold capacity.
 
 ## Config Dataclass
 

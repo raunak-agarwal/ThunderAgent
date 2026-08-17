@@ -64,7 +64,9 @@ The scheduler runs a background loop every `--scheduler-interval` seconds (defau
 
 ```
 _scheduled_check():
-  1. Fetch fresh metrics and refresh shared_tokens on all backends
+  1. Fetch fresh metrics; on success refresh shared_tokens (a failed fetch
+     keeps the previous value — recomputing against a stale usage sample
+     would report phantom savings)
   2. Release programs whose idle lease expired (_release_expired_programs)
   3. Resume waiting programs (_greedy_resume)
   4. Check each backend for capacity overflow (_pause_until_safe)
@@ -124,7 +126,7 @@ including the ongoing interval, so a long-running tool call raises the score as 
 
 ## Idle Lease
 
-Programs with no request, response, or streaming activity for `--program-lease-seconds` (default 1800s, `0` disables) are auto-released each tick. This replaces the need for clients to call `/programs/release`; a returning client transparently recreates its program at the cost of one re-prefill.
+Programs with no request, response, or streaming activity for `--program-lease-seconds` (default 1800s, `0` disables) are auto-released each tick. Programs with a request in flight or queued waiting for resume are exempt, so a slow non-streaming generation is never reaped mid-request. This replaces the need for clients to call `/programs/release`; a returning client transparently recreates its program at the cost of one re-prefill. In `--router default` mode (no scheduler tick) a dedicated GC loop runs the lease on the same interval.
 
 ## Token Estimation
 
