@@ -66,6 +66,7 @@ class MultiBackendRouter:
         backend_type: str = "vllm",
         acting_token_weight: float = 1.0,
         use_acting_token_decay: bool = False,
+        program_lease_seconds: float = 1800.0,
     ) -> None:
         # Support single URL string or list of URLs
         if isinstance(backend_urls, str):
@@ -100,6 +101,10 @@ class MultiBackendRouter:
         
         # Scheduling mode: True = "tr" (capacity scheduling), False = "default" (pure proxy)
         self.scheduling_enabled = scheduling_enabled
+
+        # Idle lease: auto-release programs with no activity for this long.
+        # Backstop for clients that never call /programs/release. 0 disables.
+        self.program_lease_seconds = program_lease_seconds
 
         self.client = httpx.AsyncClient(
             timeout=900.0,
@@ -381,6 +386,7 @@ class MultiBackendRouter:
             logger.debug(f"Program {program_id} waiting for weight sync to complete")
             await self._weight_sync_event.wait()
 
+        state.last_activity = time.time()
         state.step_count += 1
         is_new_program = state.step_count == 1
         
@@ -416,7 +422,7 @@ class MultiBackendRouter:
         if state.waiting_event is not None:
             state.status = ProgramStatus.REASONING
             state.acting_since = None
-            await self._wait_for_resume(program_id, state)
+            await self._wait_for_resume_or_release(program_id, state)
             # After _wait_for_resume returns, _resume_program has been called which:
             # - Registered program with target backend
             # - Set state.state = ACTIVE
@@ -443,7 +449,7 @@ class MultiBackendRouter:
                 state.state = ProgramState.PAUSED
                 self._add_to_global_waiting_queue_sync(program_id, state, backend=None)
                 logger.debug(f"Queued new program {program_id} (tokens={state.total_tokens})")
-                await self._wait_for_resume(program_id, state)
+                await self._wait_for_resume_or_release(program_id, state)
                 # After resume: program registered with backend by _resume_program
                 return True
         
@@ -475,6 +481,7 @@ class MultiBackendRouter:
         # Transition to ACTING
         state.status = ProgramStatus.ACTING
         state.acting_since = time.time()
+        state.last_activity = state.acting_since
         
         # Update global char_to_token_ratio based on actual prefill
         # ratio = context_len / prompt_tokens (chars per token)
@@ -510,6 +517,9 @@ class MultiBackendRouter:
         """
         # Just update program's total_tokens - backend stats are computed from program state
         state.total_tokens += delta_tokens
+        # Streaming progress is the liveness heartbeat for long decodes, so the
+        # idle lease never releases a program that is actively generating.
+        state.last_activity = time.time()
 
     async def release_program(self, program_id: str) -> bool:
         """Stop a program and release its resources.
@@ -761,14 +771,44 @@ class MultiBackendRouter:
         # Step 1: Fetch fresh metrics
         for backend in self.backends.values():
             await backend.fetch_metrics()
-        
-        # Step 2: Resume waiting programs (uses decay-adjusted capacity if enabled)
+
+        # Step 2: Release programs whose idle lease has expired
+        if self.program_lease_seconds > 0:
+            await self._release_expired_programs()
+
+        # Step 3: Resume waiting programs (uses decay-adjusted capacity if enabled)
         await self._greedy_resume()
-        
-        # Step 3: Check thrashing and pause if needed (uses original capacity, no decay)
+
+        # Step 4: Check thrashing and pause if needed (uses original capacity, no decay)
         for url, backend in self.backends.items():
             if backend.cache_config and backend.remaining_capacity() < 0:
                 await self._pause_until_safe(backend)
+
+    async def _release_expired_programs(self):
+        """Release programs with no activity for program_lease_seconds.
+
+        Nothing forces clients to call /programs/release, so finished programs
+        would otherwise stay tracked forever. Any request arrival, response
+        completion, or streaming token progress refreshes last_activity, and
+        in-flight non-streaming requests are bounded by the HTTP client
+        timeout, so an expired lease means the program is genuinely idle.
+        Programs blocked waiting for resume (waiting_event set) still have a
+        live client coroutine, so they are exempt. If a released client comes
+        back later, get_or_create_program transparently recreates the program;
+        the cost is at most one re-prefill.
+        """
+        now = time.time()
+        expired = [
+            pid for pid, state in self.programs.items()
+            if state.waiting_event is None
+            and now - state.last_activity > self.program_lease_seconds
+        ]
+        for pid in expired:
+            logger.info(
+                f"Program {pid} idle for over {self.program_lease_seconds:.0f}s; "
+                f"lease expired, releasing"
+            )
+            await self.release_program(pid)
 
     async def _pause_until_safe(self, backend: BackendState):
         """Pause programs until backend is within capacity.
@@ -931,6 +971,21 @@ class MultiBackendRouter:
                     f"(reasoning={reasoning_resumed}, new={new_resumed}, acting={acting_resumed})"
                 )
 
+    async def _wait_for_resume_or_release(self, program_id: str, state: Program) -> None:
+        """Wait for resume; if the waiting client disconnects, release the program.
+
+        A cancelled wait means no request will ever consume the resume.
+        Leaving the program queued would let the scheduler later resume it as
+        a zombie that occupies capacity but never sends a request.
+        """
+        try:
+            await self._wait_for_resume(program_id, state)
+            state.last_activity = time.time()
+        except asyncio.CancelledError:
+            logger.info(f"Client for queued program {program_id} disconnected; releasing")
+            await self.release_program(program_id)
+            raise
+
     async def _wait_for_resume(self, program_id: str, state: Program, timeout: float = 1800.0) -> None:
         """Wait for a paused program to be resumed.
         
@@ -1008,7 +1063,7 @@ class MultiBackendRouter:
         backend: BackendState,
         payload: Dict[str, Any],
         *,
-        on_usage: Callable[[int, Optional[int], Optional[int], Optional[int]], Awaitable[None]] | None = None,
+        on_usage: Callable[[Optional[int], Optional[int], Optional[int], Optional[int]], Awaitable[None]] | None = None,
         on_first_token: Callable[[], None] | None = None,
         on_token: Callable[[], None] | None = None,
         on_token_progress: Callable[[int], None] | None = None,

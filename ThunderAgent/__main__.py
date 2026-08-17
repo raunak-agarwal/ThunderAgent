@@ -31,6 +31,10 @@ def main() -> int:
                         help="Weight for acting tokens in capacity calculation (default: 1.0)")
     parser.add_argument("--use-acting-token-decay", action="store_true",
                         help="Use 2^(-t) decay for acting tokens in resume capacity calculation")
+    parser.add_argument("--program-lease-seconds", type=float, default=1800.0,
+                        help="Auto-release programs after this many seconds without "
+                             "activity, for clients that never call /programs/release "
+                             "(default: 1800, 0 disables)")
     args = parser.parse_args()
 
     # Set config BEFORE importing app
@@ -48,6 +52,7 @@ def main() -> int:
         scheduler_interval=args.scheduler_interval,
         acting_token_weight=args.acting_token_weight,
         use_acting_token_decay=args.use_acting_token_decay,
+        program_lease_seconds=args.program_lease_seconds,
     )
     set_config(config)
     
