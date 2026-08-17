@@ -75,15 +75,39 @@ SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
 | Dead programs      | decay + lease / explicit release      | ι → 1, sinks out naturally                |
 | Headline result    | 1.5–3.6× over vLLM/Continuum          | +20–71% throughput, −18–43% TTFT over ThunderAgent+uncoordinated offloading at 80 concurrent programs (replayed Claude Code traces on SWE-bench Pro) |
 
-## Notes for this deployment
+## Status in this repo
 
-- MORI has **no public code**; adopting its ideas means reimplementing them.
-- The router-side half (rank pause victims by idleness instead of smallest
-  context) needs no engine changes; the engine-label half — where the rest
-  of the win lives, especially under DRAM pressure — has no vLLM
-  equivalent yet (open RFCs vllm-project/vllm#37003, #48501). MORI's own
-  "TA+Offloading" baseline is exactly a ThunderAgent + uncoordinated
-  offloading stack like this deployment's vLLM+LMCache setup.
+**Implemented (router-side MORI):** each program tracks its last 5 steps as
+(reasoning s, tool-call s) pairs — queue waits excluded, ongoing interval
+included — and scores idleness ι. With `--victim-policy idleness` (default in
+`mori_serve.py`), pause evicts the most idle program first and resume brings
+the least idle back first, size as tie-break. Dead programs drift to ι ≈ 1
+and sink, complementing the idle lease. Lazy demotion already existed as
+`marked_for_pause`. Sticky placement already existed (pause only on capacity
+violation). ι is exposed per program in `GET /programs`.
+
+**Future TODO (engine coupling):** MORI's other half — typed busy/idle labels
+on KV blocks steering engine eviction and DRAM retention — requires engine
+support. vLLM has none yet (open RFCs vllm-project/vllm#37003, #48501), so it
+is out of scope while this deployment is vLLM+LMCache; note that vLLM+LMCache
+under our router is exactly MORI's "TA+Offloading" baseline. When SGLang is
+adopted: SGLang ≥0.5.11 ships `--radix-eviction-policy priority`
+(request-supplied priority, settable via the `x-override-priority` header
+since v0.5.16, steers both HBM eviction and DRAM retention with LRU
+tie-break) and v0.5.17 adds a session-aware radix cache — mapping ι to that
+priority header would approximate MORI's engine half with zero engine
+patches. Remaining gaps there: no reversed per-tier ordering (MORI retains
+*idle* blocks in DRAM preferentially) and priorities are only raised at
+insert, never re-stamped on phase change.
+
+## Notes
+
+- MORI has **no public code** (checked Aug 2026: paper, authors' GitHub,
+  ThunderAgent org, SGLang PRs); adopting its ideas means reimplementing.
+- Sub-agents should use their **own `program_id`**: `program_id` never
+  reaches the engine (prefix-cache matching is content-based), so sharing the
+  parent's ID buys no KV reuse — it only merges two programs with different
+  phases into one accounting blob, which blurs the idleness signal.
 - SGLang, however, already ships adjacent primitives:
   `--radix-eviction-policy priority` (v0.5.11+; a request-supplied
   `priority` — settable via the `x-override-priority` header since v0.5.16 —

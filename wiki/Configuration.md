@@ -18,7 +18,11 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 | `--metrics-interval` | `5.0` | Interval in seconds between metrics fetches |
 | `--scheduler-interval` | `5.0` | Interval in seconds between scheduler checks |
 | `--acting-token-weight` | `1.0` | Weight for acting tokens in capacity calculation |
-| `--use-acting-token-decay` | disabled | Use `2^(-t)` decay for acting tokens in resume capacity |
+| `--use-acting-token-decay` | disabled | Exponential decay on acting tokens in resume capacity |
+| `--acting-token-halflife` | scheduler interval | Decay half-life in seconds: weight = `2^(-t/halflife)`. `1.0` reproduces the old `2^(-t)` |
+| `--victim-policy` | `size` | Pause/resume ordering: `size` (smallest context first) or `idleness` (MORI-style, see [Scheduler](Scheduler.md)) |
+| `--program-lease-seconds` | `1800` | Auto-release programs after this much inactivity (`0` disables) |
+| `--in-flight-tracking` | disabled | Transition to ACTING only when a program's last concurrent request finishes |
 
 ## Router Modes
 
@@ -45,7 +49,11 @@ The `--acting-token-weight` controls how acting (tool-executing) programs are we
 
 ## Acting Token Decay
 
-When `--use-acting-token-decay` is enabled, the resume logic uses exponential decay (`2^(-t)`) on acting token weights, where `t` is the number of seconds a program has been in ACTING state. This provides an optimistic estimate of available capacity for resuming paused programs.
+When `--use-acting-token-decay` is enabled, the resume logic uses exponential decay `2^(-t/halflife)` on acting token weights, where `t` is the number of seconds a program has been in ACTING state. The half-life defaults to one scheduler tick (the paper's per-tick decay); `--acting-token-halflife 1.0` reproduces the old hardcoded `2^(-t)`. This provides an optimistic estimate of available capacity for resuming paused programs.
+
+## Program Lifecycle Cleanup
+
+Clients are not required to call `POST /programs/release`. A program with no request, response, or streaming activity for `--program-lease-seconds` (default 30 min) is auto-released; if its client returns later, it is transparently recreated at the cost of one re-prefill. Error responses and client disconnects also finalize program state, so failed sessions never hold capacity.
 
 ## Config Dataclass
 
@@ -64,6 +72,10 @@ class Config:
     scheduler_interval: float        # Scheduler check interval (seconds)
     acting_token_weight: float       # Weight for acting tokens
     use_acting_token_decay: bool     # Exponential decay on acting tokens
+    acting_token_halflife: float     # Decay half-life in seconds (None = one tick)
+    victim_policy: str               # "size" or "idleness"
+    program_lease_seconds: float     # Idle lease before auto-release (0 disables)
+    track_in_flight: bool            # Count concurrent requests per program
 ```
 
 The config is set once at startup (in `__main__.py`) and accessed globally via `get_config()`.
