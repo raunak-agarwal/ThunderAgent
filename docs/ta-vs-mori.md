@@ -1,0 +1,96 @@
+# ThunderAgent vs. MORI
+
+MORI: *"Idleness is Relative: Exploiting Tool-Call Idle Windows for Offloading in
+Agentic Systems with MORI"* — [arXiv:2606.00866](https://arxiv.org/abs/2606.00866)
+(May 2026). Implemented on top of ThunderAgent (+3,300 LoC in the router) and
+SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
+
+## ThunderAgent algorithm (this repo)
+
+- **Unit**: a *program* — all requests sharing a `program_id` — with phase
+  REASONING (request on GPU) / ACTING (tool call, no request in flight),
+  flipped at request boundaries.
+- **Tick** (every Δt, default 5 s): demand = Σ reasoning tokens
+  + w·Σ acting tokens − `shared_tokens` (prefix-dedup correction)
+  + per-program buffer, compared against the backend's KV pool size.
+- **Over capacity → pause**: victims are ACTING programs first, then
+  REASONING; within each, **smallest context first** (minimizes Σc²
+  recompute cost). REASONING victims are only *marked* and pause at their
+  next request boundary. Pausing = holding the program's next HTTP request
+  in the router; KV is never touched — the engine's own LRU evicts it while
+  the program stays quiet.
+- **Under capacity → resume** from a global queue: priority
+  pending-REASONING > new > ACTING; Best-Fit-Decreasing across backends.
+  Capacity is estimated optimistically by decaying each acting program's
+  tokens: weight = 2^(−t/halflife), halflife defaulting to one tick.
+  Exponential is the only memoryless form (paper Thm. F.1); the decay
+  affects *when* pressure registers, never *which* victim is chosen.
+- **Memory model is binary**: a program's KV is either on the GPU (counted)
+  or discarded (full re-prefill on resume). Any offloading layer (LMCache,
+  HiCache) runs underneath, uncoordinated.
+- **Lifecycle**: explicit `POST /programs/release`; this repo adds an idle
+  lease (auto-release after `--program-lease-seconds`) and error-path
+  finalization.
+
+## MORI algorithm
+
+- Same program abstraction, plus a **windowed idleness score**
+  ι = T_acting / (T_acting + T_reasoning) over the program's **last k = 5
+  steps** (scheduler-imposed queueing excluded). ι≈0 = busy phase (bursts of
+  sub-second tool calls), ι≈1 = idle phase (one long call: tests, human
+  input, sub-agents). No decay function and no duration prediction — a
+  running long tool call raises ι by itself as its elapsed time grows.
+- **Three tiers per replica**: GPU queue (KV in HBM), CPU queue (KV
+  offloaded to DRAM, requests gated until promotion), waiting queue (KV
+  discarded). **Admission control on both tiers** — DRAM is bounded too, so
+  offloaded programs cannot thrash each other.
+- **Sticky rebalancing** each tick: demote only on a capacity violation —
+  ACTING before REASONING, **highest ι first**, with *lazy demotion* for
+  reasoning victims (finish the current step, move at the boundary);
+  promote when space opens — CPU-resident ready programs > returning
+  waiting-queue programs > new arrivals (smallest first), **lowest ι
+  first**.
+- **Engine coupling** (+500 LoC in SGLang HiCache): the router stamps
+  busy/idle/inactive labels onto each program's radix-tree KV blocks; the
+  engine evicts label-priority-first with LRU as tie-break, order reversed
+  per tier (HBM retains busy-labeled blocks, DRAM retains idle-labeled),
+  and labels also prioritize batch admission.
+- **Multi-replica**: offloaded KV lives in one node's DRAM, so promotions
+  preserve replica affinity (0.3–2.9% of programs switch replicas vs.
+  7.6–13% for ThunderAgent).
+- **Sub-agents**: each gets its own `program_id`; the parent's wait is one
+  long tool call that raises the parent's ι.
+- **Lifecycle**: nothing explicit needed — a dead program's ι → 1 and it
+  sinks to DRAM, then out.
+
+## Differences at a glance
+
+|                    | ThunderAgent                          | MORI                                      |
+| ------------------ | ------------------------------------- | ----------------------------------------- |
+| Decides            | *who* may run (admission control)     | who runs **and where each KV cache lives** |
+| Memory tiers       | GPU or discarded                      | GPU / CPU DRAM / discarded, both bounded  |
+| Eviction key       | phase, then smallest context          | phase, then highest idleness              |
+| Tool-time signal   | exponential decay of counted weight   | ranked idleness ratio over last 5 steps   |
+| Engine changes     | none (plain OpenAI-compatible proxy)  | +500 LoC typed-label eviction in HiCache  |
+| Dead programs      | decay + lease / explicit release      | ι → 1, sinks out naturally                |
+| Headline result    | 1.5–3.6× over vLLM/Continuum          | +20–71% throughput, −18–43% TTFT over ThunderAgent+uncoordinated offloading at 80 concurrent programs (replayed Claude Code traces on SWE-bench Pro) |
+
+## Notes for this deployment
+
+- MORI has **no public code**; adopting its ideas means reimplementing them.
+- The router-side half (rank pause victims by idleness instead of smallest
+  context) needs no engine changes; the engine-label half — where the rest
+  of the win lives, especially under DRAM pressure — has no vLLM
+  equivalent yet (open RFCs vllm-project/vllm#37003, #48501). MORI's own
+  "TA+Offloading" baseline is exactly a ThunderAgent + uncoordinated
+  offloading stack like this deployment's vLLM+LMCache setup.
+- SGLang, however, already ships adjacent primitives:
+  `--radix-eviction-policy priority` (v0.5.11+; a request-supplied
+  `priority` — settable via the `x-override-priority` header since v0.5.16 —
+  steers both HBM eviction and DRAM retention, with LRU tie-break) and a
+  session-aware radix cache (v0.5.17, soft-protects a session's blocks on
+  device and host). Gaps vs. MORI: no reversed per-tier ordering (MORI keeps
+  *idle* blocks in DRAM preferentially), and priorities are only ever raised
+  at insert, never re-stamped when a program changes phase. A router that
+  maps idleness to that priority header would approximate MORI's engine
+  coupling on SGLang with zero engine patches.
