@@ -13,6 +13,11 @@ dependencies = [
     "uvicorn",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
 [project.scripts]
 thunderagent = "ThunderAgent.__main__:main"
 

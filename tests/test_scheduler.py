@@ -1,0 +1,251 @@
+"""Scheduler behavior: admission, pause/resume, decay, release, idle lease."""
+import asyncio
+import time
+
+from conftest import make_router
+
+from ThunderAgent.program import ProgramState, ProgramStatus
+
+
+PAYLOAD = {"messages": [{"role": "user", "content": "hello world"}]}
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def add_program(router, program_id, *, tokens, status, backend_url=None, acting_age=0.0):
+    """Register a program directly on a backend, bypassing the HTTP path."""
+    state = router.get_or_create_program(program_id)
+    state.total_tokens = tokens
+    state.status = status
+    if status == ProgramStatus.ACTING:
+        state.acting_since = time.time() - acting_age
+    if backend_url is not None:
+        state.backend_url = backend_url
+        router.backends[backend_url].register_program(program_id, state)
+    return state
+
+
+def add_paused_program(router, program_id, *, tokens, step_count, status):
+    """Place a program in the global waiting queue as the router would."""
+    state = router.get_or_create_program(program_id)
+    state.total_tokens = tokens
+    state.step_count = step_count
+    state.status = status
+    state.state = ProgramState.PAUSED
+    state.waiting_event = asyncio.Event()
+    router._add_to_global_waiting_queue_sync(program_id, state, backend=None)
+    return state
+
+
+# -----------------------------------------------------------------------------
+# Admission
+# -----------------------------------------------------------------------------
+
+def test_new_program_admitted_with_capacity():
+    async def body():
+        router = make_router()
+        state = router.get_or_create_program("p1")
+        ok = await router.update_program_before_request("p1", state, PAYLOAD)
+        assert ok
+        assert state.backend_url == "http://backend0"
+        assert state.status == ProgramStatus.REASONING
+        assert "p1" in router.backends["http://backend0"]._programs
+        await router.client.aclose()
+    run(body())
+
+
+def test_new_program_queued_when_full_then_resumed():
+    async def body():
+        router = make_router(capacity=1_000)
+        add_program(router, "big", tokens=950, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+
+        p2 = router.get_or_create_program("p2")
+        task = asyncio.create_task(router.update_program_before_request("p2", p2, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert "p2" in router.global_waiting_queue
+        assert p2.state == ProgramState.PAUSED
+
+        await router.release_program("big")
+        await router._greedy_resume()
+        assert await asyncio.wait_for(task, timeout=2.0)
+        assert p2.state == ProgramState.ACTIVE
+        assert p2.backend_url == "http://backend0"
+        await router.client.aclose()
+    run(body())
+
+
+def test_cancelled_queued_request_releases_program():
+    async def body():
+        router = make_router(capacity=1_000)
+        add_program(router, "big", tokens=950, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+
+        p2 = router.get_or_create_program("p2")
+        task = asyncio.create_task(router.update_program_before_request("p2", p2, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert "p2" in router.global_waiting_queue
+
+        # Simulate the client disconnecting while queued.
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert "p2" not in router.programs
+        assert "p2" not in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Pause under memory pressure
+# -----------------------------------------------------------------------------
+
+def test_pause_prefers_smallest_acting_then_marks_reasoning():
+    async def body():
+        router = make_router(capacity=500)
+        url = "http://backend0"
+        a_small = add_program(router, "a_small", tokens=200, status=ProgramStatus.ACTING,
+                              backend_url=url)
+        a_large = add_program(router, "a_large", tokens=400, status=ProgramStatus.ACTING,
+                              backend_url=url)
+        r1 = add_program(router, "r1", tokens=600, status=ProgramStatus.REASONING,
+                         backend_url=url)
+
+        await router._pause_until_safe(router.backends[url])
+
+        # ACTING programs are paused smallest-first; REASONING is only marked.
+        assert a_small.state == ProgramState.PAUSED
+        assert a_large.state == ProgramState.PAUSED
+        assert "a_small" in router.global_waiting_queue
+        assert r1.state == ProgramState.ACTIVE
+        assert r1.marked_for_pause
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Decay
+# -----------------------------------------------------------------------------
+
+def test_decay_discounts_idle_acting_tokens():
+    async def body():
+        router = make_router()
+        backend = router.backends["http://backend0"]
+        add_program(router, "idle", tokens=5_000, status=ProgramStatus.ACTING,
+                    backend_url="http://backend0", acting_age=60.0)
+
+        raw = backend.remaining_capacity()
+        decayed = backend.remaining_capacity_with_decay()
+        # Raw counts the full 5000 tokens; decay makes a 60s-idle program ~free.
+        assert raw == 10_000 - (5_000 + 100)
+        assert decayed > raw
+        assert decayed >= 10_000 - 200
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Resume priority
+# -----------------------------------------------------------------------------
+
+def test_greedy_resume_prioritizes_pending_reasoning():
+    async def body():
+        router = make_router(capacity=700)
+        pa = add_paused_program(router, "pa", tokens=500, step_count=3,
+                                status=ProgramStatus.REASONING)
+        pb = add_paused_program(router, "pb", tokens=100, step_count=1,
+                                status=ProgramStatus.REASONING)
+
+        await router._greedy_resume()
+
+        # Only pa fits (500+100 buffer <= 700); it outranks the new program.
+        assert pa.state == ProgramState.ACTIVE
+        assert pb.state == ProgramState.PAUSED
+        assert "pb" in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Release
+# -----------------------------------------------------------------------------
+
+def test_release_active_and_paused_programs():
+    async def body():
+        router = make_router()
+        url = "http://backend0"
+        add_program(router, "active", tokens=100, status=ProgramStatus.ACTING,
+                    backend_url=url)
+        paused = add_paused_program(router, "paused", tokens=100, step_count=2,
+                                    status=ProgramStatus.REASONING)
+
+        assert await router.release_program("active")
+        assert "active" not in router.programs
+        assert "active" not in router.backends[url]._programs
+
+        assert await router.release_program("paused")
+        assert "paused" not in router.programs
+        assert "paused" not in router.global_waiting_queue
+        assert paused.waiting_event.is_set()  # any waiting coroutine is unblocked
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Idle lease
+# -----------------------------------------------------------------------------
+
+def test_lease_releases_idle_program_and_spares_live_ones():
+    async def body():
+        router = make_router(program_lease_seconds=100.0)
+        url = "http://backend0"
+        dead = add_program(router, "dead", tokens=50, status=ProgramStatus.ACTING,
+                           backend_url=url, acting_age=200.0)
+        dead.last_activity = time.time() - 200.0
+        fresh = add_program(router, "fresh", tokens=50, status=ProgramStatus.ACTING,
+                            backend_url=url, acting_age=1.0)
+
+        # A program blocked waiting for resume is exempt even when stale.
+        waiting = router.get_or_create_program("waiting")
+        waiting.last_activity = time.time() - 500.0
+        waiting.waiting_event = asyncio.Event()
+
+        await router._scheduled_check()
+
+        assert "dead" not in router.programs
+        assert "dead" not in router.backends[url]._programs
+        assert "fresh" in router.programs
+        assert "waiting" in router.programs
+        await router.client.aclose()
+    run(body())
+
+
+def test_lease_disabled_when_zero():
+    async def body():
+        router = make_router(program_lease_seconds=0.0)
+        dead = add_program(router, "dead", tokens=50, status=ProgramStatus.ACTING,
+                           backend_url="http://backend0", acting_age=10_000.0)
+        dead.last_activity = time.time() - 10_000.0
+
+        await router._scheduled_check()
+        assert "dead" in router.programs
+        await router.client.aclose()
+    run(body())
+
+
+def test_released_program_is_recreated_on_next_request():
+    async def body():
+        router = make_router()
+        state = router.get_or_create_program("p1")
+        await router.update_program_before_request("p1", state, PAYLOAD)
+        await router.release_program("p1")
+
+        # Client comes back after GC: transparently treated as a new program.
+        revived = router.get_or_create_program("p1")
+        assert revived is not state
+        ok = await router.update_program_before_request("p1", revived, PAYLOAD)
+        assert ok
+        assert revived.backend_url == "http://backend0"
+        await router.client.aclose()
+    run(body())
