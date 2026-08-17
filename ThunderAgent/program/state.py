@@ -1,12 +1,16 @@
 """Program state management."""
 import asyncio
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, TYPE_CHECKING
+from typing import Deque, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..profile.state import ProfileState
+
+# Number of recent steps in the idleness window (MORI uses k=5).
+IDLENESS_WINDOW_STEPS = 5
 
 
 class ProgramStatus(Enum):
@@ -53,3 +57,29 @@ class Program:
     # clients issue parallel LLM calls (subagents / tool fan-out sharing a
     # program_id) only transition to ACTING when this reaches 0.
     in_flight: int = 0
+    # Idleness tracking (MORI-style): completed [reasoning_s, acting_s] pairs
+    # for the last IDLENESS_WINDOW_STEPS steps, plus the start of the current
+    # reasoning interval (set when a request is forwarded, after any pause
+    # wait, so scheduler-imposed queueing is excluded from completed windows).
+    reasoning_since: Optional[float] = None
+    step_windows: Deque[List[float]] = field(
+        default_factory=lambda: deque(maxlen=IDLENESS_WINDOW_STEPS), repr=False)
+
+    def idleness(self, now: Optional[float] = None) -> float:
+        """Fraction of recent wall-clock time spent in tool calls (MORI's ι).
+
+        0 = busy (mostly on-GPU reasoning), 1 = idle (mostly waiting on
+        tools). The ongoing interval is included, so a long-running tool call
+        raises the score as it runs and a dead program drifts toward 1.
+        Programs with no history score 0 (treated as busy).
+        """
+        if now is None:
+            now = time.time()
+        reasoning = sum(w[0] for w in self.step_windows)
+        acting = sum(w[1] for w in self.step_windows)
+        if self.status == ProgramStatus.ACTING and self.acting_since is not None:
+            acting += max(0.0, now - self.acting_since)
+        elif self.status == ProgramStatus.REASONING and self.reasoning_since is not None:
+            reasoning += max(0.0, now - self.reasoning_since)
+        total = reasoning + acting
+        return acting / total if total > 0 else 0.0

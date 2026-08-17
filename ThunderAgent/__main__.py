@@ -34,10 +34,15 @@ def main() -> int:
     parser.add_argument("--acting-token-halflife", type=float, default=None,
                         help="Half-life in seconds for acting-token decay, weight=2^(-t/halflife) "
                              "(default: one scheduler tick; 1.0 reproduces the old 2^-t)")
-    parser.add_argument("--no-in-flight-tracking", dest="track_in_flight",
-                        action="store_false", default=True,
-                        help="Transition programs to ACTING on the first finished response even "
-                             "if other requests with the same program_id are still running")
+    parser.add_argument("--in-flight-tracking", dest="track_in_flight",
+                        action="store_true", default=False,
+                        help="Only transition a program to ACTING when its last in-flight "
+                             "request finishes (for clients making parallel calls under one "
+                             "program_id); off by default")
+    parser.add_argument("--victim-policy", default="size", choices=["size", "idleness"],
+                        help="Pause/resume ordering: 'size' = smallest context first "
+                             "(ThunderAgent paper), 'idleness' = most idle first on pause, "
+                             "least idle first on resume (MORI-style)")
     parser.add_argument("--program-lease-seconds", type=float, default=1800.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release "
@@ -62,6 +67,7 @@ def main() -> int:
         acting_token_halflife=args.acting_token_halflife,
         track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
+        victim_policy=args.victim_policy,
     )
     set_config(config)
     

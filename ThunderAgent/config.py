@@ -33,8 +33,13 @@ class Config:
     acting_token_halflife: Optional[float] = None
     # Count in-flight requests per program so programs with parallel LLM calls
     # (subagent fan-out sharing a program_id) only transition to ACTING when
-    # the last request finishes. Disable to restore first-response-wins.
-    track_in_flight: bool = True
+    # the last request finishes. Off by default (first-response-wins).
+    track_in_flight: bool = False
+    # Victim selection for pause/resume ordering:
+    #   "size"     — smallest context first (ThunderAgent paper)
+    #   "idleness" — most idle first on pause, least idle first on resume
+    #                (MORI-style, arXiv:2606.00866; router-side half only)
+    victim_policy: str = "size"
     # Auto-release programs after this many seconds without any request/response
     # activity (idle lease). Covers clients that never call /programs/release.
     # 0 disables lease-based release.

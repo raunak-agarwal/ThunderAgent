@@ -68,7 +68,14 @@ class MultiBackendRouter:
         use_acting_token_decay: bool = False,
         acting_token_halflife: Optional[float] = None,
         program_lease_seconds: float = 1800.0,
+        victim_policy: str = "size",
     ) -> None:
+        if victim_policy not in ("size", "idleness"):
+            raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
+        # "size": smallest-context-first (ThunderAgent paper). "idleness":
+        # MORI-style — pause the most idle, resume the least idle, with
+        # context size as tie-break.
+        self.victim_policy = victim_policy
         # Support single URL string or list of URLs
         if isinstance(backend_urls, str):
             backend_urls = [url.strip() for url in backend_urls.split(",") if url.strip()]
@@ -394,7 +401,14 @@ class MultiBackendRouter:
             logger.debug(f"Program {program_id} waiting for weight sync to complete")
             await self._weight_sync_event.wait()
 
-        state.last_activity = time.time()
+        arrival = time.time()
+        # Close the previous step's acting interval (tool-call duration) for
+        # idleness tracking; the wait below (if any) counts toward neither side.
+        if (state.status == ProgramStatus.ACTING and state.acting_since is not None
+                and state.step_windows):
+            state.step_windows[-1][1] = arrival - state.acting_since
+        state.reasoning_since = arrival  # re-set after any pause wait
+        state.last_activity = arrival
         state.step_count += 1
         is_new_program = state.step_count == 1
         
@@ -513,6 +527,12 @@ class MultiBackendRouter:
             # REASONING until the last one finishes.
             return
 
+        # Record the completed reasoning interval for idleness tracking; its
+        # acting half is filled in when the next request arrives.
+        if state.reasoning_since is not None:
+            state.step_windows.append([time.time() - state.reasoning_since, 0.0])
+            state.reasoning_since = None
+
         # Transition to ACTING
         state.status = ProgramStatus.ACTING
         state.acting_since = time.time()
@@ -615,6 +635,11 @@ class MultiBackendRouter:
             if not state:
                 continue
             programs.append((pid, state, info))
+        if self.victim_policy == "idleness":
+            # Least idle first: busy programs regain the GPU before ones stuck
+            # in long tool calls; dead programs (idleness -> 1) sink to the end.
+            now = time.time()
+            return sorted(programs, key=lambda x: (x[1].idleness(now), x[2].total_tokens))
         return sorted(programs, key=lambda x: x[2].total_tokens, reverse=not ascending)
 
     def get_paused_counts_by_backend(self) -> Dict[str, int]:
@@ -639,7 +664,7 @@ class MultiBackendRouter:
             (pid, state) for pid, state in self.programs.items()
             if state.backend_url == backend_url and state.status == ProgramStatus.ACTING
         ]
-        return sorted(programs, key=lambda x: x[1].total_tokens, reverse=not ascending)
+        return self._sort_pause_victims(programs, ascending)
 
     def _get_reasoning_programs_sorted(self, backend_url: str, ascending: bool = True) -> List[Tuple[str, Program]]:
         """Get REASONING programs on a backend, sorted by total_tokens.
@@ -649,10 +674,24 @@ class MultiBackendRouter:
         """
         programs = [
             (pid, state) for pid, state in self.programs.items()
-            if state.backend_url == backend_url 
+            if state.backend_url == backend_url
             and state.status == ProgramStatus.REASONING
             and not state.marked_for_pause  # Exclude already marked
         ]
+        return self._sort_pause_victims(programs, ascending)
+
+    def _sort_pause_victims(
+        self, programs: List[Tuple[str, Program]], ascending: bool = True
+    ) -> List[Tuple[str, Program]]:
+        """Order pause candidates according to the victim policy.
+
+        "size": smallest context first (minimizes recompute cost, paper §4.3).
+        "idleness": most idle first (MORI-style) — evict the program most
+        likely to stay in its tool call; among equally idle, smallest first.
+        """
+        if self.victim_policy == "idleness":
+            now = time.time()
+            return sorted(programs, key=lambda x: (-x[1].idleness(now), x[1].total_tokens))
         return sorted(programs, key=lambda x: x[1].total_tokens, reverse=not ascending)
 
     def _pause_program(self, program_id: str, state: Program) -> None:
@@ -1003,6 +1042,9 @@ class MultiBackendRouter:
         try:
             await self._wait_for_resume(program_id, state)
             state.last_activity = time.time()
+            # Reasoning starts now, not at arrival: queue wait is excluded
+            # from the idleness signal.
+            state.reasoning_since = state.last_activity
         except asyncio.CancelledError:
             logger.info(f"Client for queued program {program_id} disconnected; releasing")
             await self.release_program(program_id)

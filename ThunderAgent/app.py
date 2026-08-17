@@ -145,6 +145,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
                 "step_count": state.step_count,
                 "status": state.status.value,
                 "state": state.state.value,
+                "idleness": round(state.idleness(), 4),
             }
             # Include profile data if available
             if state.profile:
@@ -263,6 +264,7 @@ def _create_router() -> MultiBackendRouter:
         use_acting_token_decay=config.use_acting_token_decay,
         acting_token_halflife=config.acting_token_halflife,
         program_lease_seconds=config.program_lease_seconds,
+        victim_policy=config.victim_policy,
     )
 
 

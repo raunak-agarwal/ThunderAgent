@@ -25,10 +25,13 @@ def main() -> int:
     ap.add_argument("--acting-token-halflife", type=float, default=None,
                     help="Decay half-life in seconds, weight=2^(-t/halflife) "
                          "(default: one scheduler tick; 1.0 = old 2^-t behavior)")
-    ap.add_argument("--no-in-flight-tracking", dest="track_in_flight",
-                    action="store_false", default=True,
-                    help="First finished response flips a program to ACTING even with "
-                         "concurrent same-program requests still running")
+    ap.add_argument("--in-flight-tracking", dest="track_in_flight",
+                    action="store_true", default=False,
+                    help="Transition to ACTING only when the last in-flight request of a "
+                         "program finishes (for parallel calls under one program_id)")
+    ap.add_argument("--victim-policy", default="size", choices=["size", "idleness"],
+                    help="'size' = smallest context first (paper), 'idleness' = MORI-style "
+                         "most-idle-first pause / least-idle-first resume")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
                     help="Auto-release programs idle for this long (0 disables)")
     ap.add_argument("--metrics", action="store_true", default=True)
@@ -68,6 +71,7 @@ def main() -> int:
         acting_token_halflife=args.acting_token_halflife,
         track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
+        victim_policy=args.victim_policy,
     )
     set_config(cfg)
 
@@ -86,6 +90,7 @@ def main() -> int:
         use_acting_token_decay=args.decay,
         acting_token_halflife=args.acting_token_halflife,
         program_lease_seconds=args.program_lease_seconds,
+        victim_policy=args.victim_policy,
     )
 
     def caps():
@@ -112,7 +117,7 @@ def main() -> int:
         await router.start()
         for url, cap in caps().items():
             print(f"backend {url}: kv capacity {cap:,} tokens", flush=True)
-        print(f"router={args.router} decay={args.decay} "
+        print(f"router={args.router} victim_policy={args.victim_policy} decay={args.decay} "
               f"halflife={router.acting_token_halflife:.1f}s "
               f"lease={args.program_lease_seconds:.0f}s "
               f"in_flight_tracking={args.track_in_flight} "

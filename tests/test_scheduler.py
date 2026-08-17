@@ -182,6 +182,82 @@ def test_shared_id_subagent_request_replaces_parent_token_weight():
 
 
 # -----------------------------------------------------------------------------
+# Idleness metric and MORI-style victim policy
+# -----------------------------------------------------------------------------
+
+def test_idleness_metric():
+    from ThunderAgent.program.state import Program
+
+    p = Program(program_id="x")           # default status ACTING, no history
+    assert p.idleness(now=1.0) == 0.0     # no history = busy
+    p.step_windows.append([1.0, 9.0])     # 1s reasoning, 9s tool call
+    assert abs(p.idleness(now=1.0) - 0.9) < 1e-9
+    # An ongoing tool call keeps raising the score as it runs.
+    p.acting_since = 100.0
+    assert abs(p.idleness(now=110.0) - 19.0 / 20.0) < 1e-9
+
+
+def test_idleness_policy_pauses_most_idle_first():
+    async def body():
+        router = make_router(capacity=500, victim_policy="idleness")
+        url = "http://backend0"
+        busy = add_program(router, "busy", tokens=100, status=ProgramStatus.ACTING,
+                           backend_url=url, acting_age=0.5)
+        busy.step_windows.append([5.0, 0.5])
+        idle = add_program(router, "idle", tokens=400, status=ProgramStatus.ACTING,
+                           backend_url=url, acting_age=60.0)
+        idle.step_windows.append([1.0, 30.0])
+
+        await router._pause_until_safe(router.backends[url])
+
+        # Size policy would evict busy (smaller); idleness evicts idle even
+        # though it is 4x larger.
+        assert idle.state == ProgramState.PAUSED
+        assert busy.state == ProgramState.ACTIVE
+        await router.client.aclose()
+    run(body())
+
+
+def test_idleness_policy_resumes_least_idle_first_and_sinks_dead_programs():
+    async def body():
+        router = make_router(capacity=700, victim_policy="idleness")
+        fresh = add_paused_program(router, "fresh", tokens=500, step_count=3,
+                                   status=ProgramStatus.ACTING)
+        fresh.acting_since = time.time() - 1.0
+        fresh.step_windows.append([10.0, 1.0])
+        dead = add_paused_program(router, "dead", tokens=100, step_count=3,
+                                  status=ProgramStatus.ACTING)
+        dead.acting_since = time.time() - 300.0
+        dead.step_windows.append([1.0, 10.0])
+
+        await router._greedy_resume()
+
+        # Size policy would resume dead (100 tokens) first; idleness resumes
+        # the busy program and leaves the long-gone one parked.
+        assert fresh.state == ProgramState.ACTIVE
+        assert dead.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_step_windows_recorded_across_request_cycle():
+    async def body():
+        router = make_router()
+        state = router.get_or_create_program("p")
+        await router.update_program_before_request("p", state, PAYLOAD)
+        router.update_program_after_request("p", state, total_tokens=50, prompt_tokens=40)
+        assert len(state.step_windows) == 1
+        assert state.step_windows[0][1] == 0.0  # acting half not filled yet
+
+        await asyncio.sleep(0.05)  # simulated tool call
+        await router.update_program_before_request("p", state, PAYLOAD)
+        assert state.step_windows[0][1] >= 0.04  # filled at next arrival
+        assert state.step_windows[0][0] >= 0.0
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
 # Prefix-cache savings (shared_tokens)
 # -----------------------------------------------------------------------------
 
