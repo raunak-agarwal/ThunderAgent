@@ -146,6 +146,60 @@ def test_decay_discounts_idle_acting_tokens():
 
 
 # -----------------------------------------------------------------------------
+# Prefix-cache savings (shared_tokens)
+# -----------------------------------------------------------------------------
+
+def test_shared_tokens_refreshed_by_scheduler_and_expands_capacity():
+    async def body():
+        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
+
+        router = make_router()
+        backend = router.backends["http://backend0"]
+        add_program(router, "r1", tokens=5_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        # vLLM reports only 20% of the 10k pool actually resident (prefix
+        # dedup): 2000 tokens vs the 5000 we track for this program.
+        backend.metrics_client.metrics_history.append(
+            VLLMMetrics(kv_cache_usage_perc=0.2, timestamp=time.time()))
+
+        assert backend.shared_tokens == 0
+        before = backend.remaining_capacity()
+
+        await router._scheduled_check()
+
+        assert backend.shared_tokens == 3_000  # 5000 tracked - 2000 resident
+        assert backend.remaining_capacity() == before + 3_000
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# In-flight request counter
+# -----------------------------------------------------------------------------
+
+def test_concurrent_finalize_stays_reasoning_until_last_request():
+    async def body():
+        router = make_router()
+        state = add_program(router, "p", tokens=10, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+        state.in_flight = 2
+
+        # First of two concurrent requests finishes (app decrements first).
+        state.in_flight -= 1
+        router.update_program_after_request("p", state, total_tokens=500, prompt_tokens=0)
+        assert state.status == ProgramStatus.REASONING
+        assert state.total_tokens == 500
+
+        # Last one finishes: now the program leaves the GPU.
+        state.in_flight -= 1
+        router.update_program_after_request("p", state, total_tokens=300, prompt_tokens=0)
+        assert state.status == ProgramStatus.ACTING
+        assert state.total_tokens == 500  # max across branches, not last-writer
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
 # Resume priority
 # -----------------------------------------------------------------------------
 

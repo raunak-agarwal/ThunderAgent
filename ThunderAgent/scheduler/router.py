@@ -478,11 +478,8 @@ class MultiBackendRouter:
             total_tokens: Total tokens from vLLM response (prompt + completion)
             prompt_tokens: Prompt/prefill tokens from vLLM response
         """
-        # Transition to ACTING
-        state.status = ProgramStatus.ACTING
-        state.acting_since = time.time()
-        state.last_activity = state.acting_since
-        
+        state.last_activity = time.time()
+
         # Update global char_to_token_ratio based on actual prefill
         # ratio = context_len / prompt_tokens (chars per token)
         if prompt_tokens > 0 and state.context_len > 0:
@@ -497,9 +494,21 @@ class MultiBackendRouter:
                 self.char_to_token_ratio = 0.2 * current_ratio + 0.8 * self.char_to_token_ratio
                 logger.debug(f"Updated char_to_token_ratio={self.char_to_token_ratio:.2f} (sample={current_ratio:.2f})")
         
-        # Update total_tokens - token stats are computed from program state
-        state.total_tokens = total_tokens
-        
+        # Update total_tokens - token stats are computed from program state.
+        # Concurrent branches share a prefix so their totals are not additive;
+        # keep the largest. The next request's estimate resets this anyway.
+        state.total_tokens = max(state.total_tokens, total_tokens)
+
+        if state.in_flight > 0:
+            # Parallel requests from this program (subagents / tool fan-out
+            # sharing a program_id) are still decoding on the GPU: stay
+            # REASONING until the last one finishes.
+            return
+
+        # Transition to ACTING
+        state.status = ProgramStatus.ACTING
+        state.acting_since = time.time()
+
         # If marked for pause, pause now (while in ACTING state)
         if state.marked_for_pause:
             self._clear_mark_and_pause(program_id, state)
@@ -768,9 +777,14 @@ class MultiBackendRouter:
 
     async def _scheduled_check(self):
         """Periodic check: resume waiting programs, enforce capacity, update metrics."""
-        # Step 1: Fetch fresh metrics
+        # Step 1: Fetch fresh metrics and refresh prefix-cache savings.
+        # shared_tokens corrects the capacity model for prefix dedup: vLLM
+        # stores a prefix shared by N programs once, while our per-program sum
+        # counts it N times. Without this refresh it stays 0 and the router
+        # systematically under-admits.
         for backend in self.backends.values():
             await backend.fetch_metrics()
+            backend.update_shared_tokens()
 
         # Step 2: Release programs whose idle lease has expired
         if self.program_lease_seconds > 0:

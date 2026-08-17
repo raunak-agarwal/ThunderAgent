@@ -49,3 +49,7 @@ class Program:
     # Last time this program showed signs of life: request arrival, response
     # completion, or streaming token progress. Used by the idle-lease GC.
     last_activity: float = field(default_factory=time.time)
+    # Number of requests currently in flight for this program. Programs whose
+    # clients issue parallel LLM calls (subagents / tool fan-out sharing a
+    # program_id) only transition to ACTING when this reaches 0.
+    in_flight: int = 0

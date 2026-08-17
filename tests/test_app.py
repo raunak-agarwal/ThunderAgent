@@ -102,6 +102,45 @@ def test_transport_failure_returns_502_and_finalizes_program():
     run(body())
 
 
+def test_parallel_requests_transition_only_after_all_complete():
+    """Two concurrent requests under one program_id (subagent fan-out): the
+    program must stay REASONING until the last response finishes."""
+    async def body():
+        gate: asyncio.Queue = asyncio.Queue()
+
+        async def handler(request):
+            usage = await gate.get()
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": usage,
+            })
+
+        app, router = make_app(handler)
+        transport = httpx.ASGITransport(app=app)
+        payload = {"program_id": "p1", "messages": [{"role": "user", "content": "hi"}]}
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            t1 = asyncio.create_task(client.post("/v1/chat/completions", json=payload))
+            t2 = asyncio.create_task(client.post("/v1/chat/completions", json=payload))
+            await asyncio.sleep(0.05)
+            state = router.programs["p1"]
+            assert state.in_flight == 2
+
+            await gate.put({"total_tokens": 500, "prompt_tokens": 400, "completion_tokens": 100})
+            done, pending = await asyncio.wait({t1, t2}, timeout=2.0,
+                                               return_when=asyncio.FIRST_COMPLETED)
+            assert done and pending
+            assert state.status == ProgramStatus.REASONING  # one still decoding
+            assert state.in_flight == 1
+
+            await gate.put({"total_tokens": 300, "prompt_tokens": 250, "completion_tokens": 50})
+            await asyncio.wait_for(list(pending)[0], timeout=2.0)
+            assert state.status == ProgramStatus.ACTING
+            assert state.in_flight == 0
+            assert state.total_tokens == 500  # max across branches
+        await router.client.aclose()
+    run(body())
+
+
 def test_release_endpoint_removes_program():
     async def body():
         def handler(request):

@@ -72,8 +72,9 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         if program_state.profile:
             program_state.profile.on_request_arrive()
 
-        # Update state: check capacity, may pause and wait (max 20 min, then force resume)
+        # Update state: check capacity, may pause and wait (max 30 min, then force resume)
         await ta_router.update_program_before_request(program_id, program_state, payload)
+        program_state.in_flight += 1
 
         # Profile: record request start AFTER pause (captures pause_time)
         if program_state.profile:
@@ -92,6 +93,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             completion_tokens: int | None,
             cached_tokens: int | None,
         ) -> None:
+            program_state.in_flight = max(0, program_state.in_flight - 1)
             ta_router.update_program_after_request(
                 program_id,
                 program_state,
