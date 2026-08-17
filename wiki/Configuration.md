@@ -22,7 +22,8 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 | `--acting-token-halflife` | scheduler interval | Decay half-life in seconds: weight = `2^(-t/halflife)`. `1.0` reproduces the old `2^(-t)` |
 | `--victim-policy` | `size` | Pause/resume ordering: `size` (smallest context first) or `idleness` (MORI-style, see [Scheduler](Scheduler.md)) |
 | `--program-lease-seconds` | `0` (disabled) | Auto-release programs after this much inactivity. Off by default -- programs persist until released, so long tool/human waits are safe; `thunderagent_serve.py` opts in at 1800s. Works in both router modes; never fires while a request is in flight or queued |
-| `--in-flight-tracking` | disabled | Transition to ACTING only when a program's last concurrent request finishes (the in-flight counter itself is always maintained) |
+| `--in-flight-tracking` | disabled | Transition to ACTING only when a program's last concurrent request finishes (the in-flight counter itself is always maintained). Fixes only the phase transition -- capacity still tracks the largest branch, not the prefix+suffixes sum, so subagents should use their own `program_id` |
+| `--cpu-cache-tokens` | `0` (unbounded) | Modeled per-backend CPU DRAM budget in tokens (set to LMCache's `max_local_cpu_size`). Demoted programs keep origin affinity and top resume priority while among the newest within budget; older entries spill to the discarded waiting tier (most-free placement, re-prefill). `0` keeps affinity for every demoted program |
 
 ## Router Modes
 
@@ -76,6 +77,7 @@ class Config:
     victim_policy: str               # "size" or "idleness"
     program_lease_seconds: float     # Idle lease before auto-release (0 disables)
     track_in_flight: bool            # Count concurrent requests per program
+    cpu_cache_tokens: int            # Modeled CPU DRAM budget per backend (0 = unbounded)
 ```
 
 The config is set once at startup (in `__main__.py`) and accessed globally via `get_config()`.

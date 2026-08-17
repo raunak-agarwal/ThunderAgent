@@ -53,7 +53,7 @@ Where:
 - **reasoning_tokens**: Sum of `total_tokens` across all `REASONING` programs on the backend
 - **acting_tokens**: Sum of `total_tokens` across all `ACTING` programs on the backend
 - **acting_token_weight**: Configurable weight (default 1.0) for acting programs. Lower values assume acting programs' KV cache will be evicted before they return.
-- **shared_tokens**: Prefix cache savings (difference between program-tracked tokens and actual vLLM KV-cache usage). Clamped at read time to the reasoning tokens currently tracked, so credit earned by programs that have since released or gone ACTING cannot admit unrelated work beyond physical capacity
+- **shared_tokens**: Prefix cache savings (difference between program-tracked tokens and actual vLLM KV-cache usage). Clamped at read time to the still-reasoning tokens of the specific programs it was computed against, so the credit deflates as its contributors release or go ACTING — and unrelated later arrivals cannot resurrect it
 - **buffer**: `BUFFER_PER_PROGRAM (100)` tokens reserved per active program for decode headroom
 
 A backend is **over capacity** when `capacity_used > total_tokens_capacity`.
@@ -84,24 +84,30 @@ Within each group, ordering follows `--victim-policy`:
 - `size` (default): smallest tokens first, minimizing recompute cost
 - `idleness`: most idle first (MORI-style, see below), smallest tokens as tie-break
 
-Marking a REASONING program accounts for its tokens in `future_paused_tokens`, and the pause loop's overflow test credits that projection — so one victim whose release covers the overflow is enough, instead of marking every REASONING program on the backend.
+Marking a REASONING program pledges a snapshot of its tokens to `future_paused_tokens` (the snapshot is what gets subtracted back when the mark clears, even if the program's total has since changed), and the pause loop's overflow test credits that projection plus the per-program buffer each victim will free — so one victim whose release covers the overflow is enough, instead of marking every REASONING program on the backend.
+
+### Paused-Pool Tiers (MORI-style)
+
+Every paused-pool entry carries a tier, mirroring where its KV plausibly lives:
+
+- **`cpu`** -- demoted from a backend; its KV plausibly still sits in that node's DRAM (LMCache). Keeps origin affinity and top promotion priority.
+- **`waiting`** -- discarded: new programs that were never admitted, plus `cpu` entries spilled past the DRAM budget. No affinity (the KV is gone), full re-prefill on resume.
+
+`--cpu-cache-tokens` bounds the modeled per-backend DRAM (set it to LMCache's `max_local_cpu_size`). The router cannot direct where KV lives; it mirrors LMCache's own bounded LRU -- the newest demotions up to the budget count as CPU-resident, and each demotion past it spills the oldest entry to `waiting`. `0` (default) leaves the tier unbounded: every demoted program keeps affinity.
 
 ### Resume Logic (`_greedy_resume`)
 
 Only **request-ready** programs are resumed — programs with a pending request (status REASONING, set before queueing). A scheduler-paused ACTING program has no request to serve; promoting it would place idle KV straight back under the raw-capacity demotion pass (resume/pause churn every tick). It comes back when its next request arrives, or the idle lease collects it.
 
-1. Compute remaining capacity across all healthy backends
-2. Select programs to resume in priority order:
-   - **REASONING programs** (step > 1) -- highest priority
-   - **New programs** (step = 1) -- lower priority
+Candidates are promoted one at a time, in priority order:
 
-   Within each group, candidates are ordered smallest-first (`size` policy) or
-   least-idle-first (`idleness` policy).
-3. Sort selected programs by token count (largest first)
-4. Place each program on its **origin backend** if that backend still has room (affinity-preserving -- its KV may still be resident there in HBM or an offloading layer's DRAM); otherwise on the backend with the most remaining capacity (**Best Fit Decreasing**)
-5. Re-sort backends after each placement
+1. **CPU-tier request-ready** -- KV still warm on the origin node
+2. **Waiting-tier request-ready** -- returning discarded programs
+3. **New programs** (step = 1)
 
-This maximizes the number of programs that can run concurrently while respecting capacity constraints, and migrates a program across backends only when its origin genuinely lacks space.
+Within each group, candidates are ordered smallest-first (`size` policy) or least-idle-first (`idleness` policy). Placement per candidate: the **origin backend** when the candidate is CPU-tier and the origin has room; otherwise the backend with the **most remaining capacity**. Selection and placement are a single pass — a candidate that fits nowhere is skipped without consuming any budget, so it can never starve later, smaller candidates.
+
+**Swap (demote-to-fit):** a request-ready candidate that fits nowhere may displace ACTING residents that are *strictly more idle* than itself (most idle first; residents with a request in flight are never victims). Without this, an exactly-full backend never frees itself for ready work — demotion alone only triggers on overflow. Strictness makes the swap thrash-free: the displaced program is paused-ACTING, hence not request-ready, so it cannot displace its displacer.
 
 ### Acting Token Decay
 
@@ -136,6 +142,8 @@ ThunderAgent estimates token counts from payload character length using a global
 - Used for capacity checks before the backend returns actual token counts
 
 When a response arrives, the backend-reported usage is authoritative and replaces the estimate (in both directions) — unless sibling requests of the same program are still live (in flight or queued), in which case the reservation only grows, folding in the largest actual usage across concurrent branches once the last one finishes.
+
+**Same-ID fan-out caveat**: concurrent branches sharing one `program_id` physically occupy prefix + suffix₁ + suffix₂ in the KV cache, while the router tracks only the largest branch (a sum would double-count the shared prefix, and the router cannot decompose the two without tokenizing). `--in-flight-tracking` fixes only the phase transition, not this accounting — subagents should use their **own `program_id`** (see `docs/ta-vs-mori.md`).
 
 ## Pause/Resume Coordination
 

@@ -85,21 +85,30 @@ idleness` (default in `mori_serve.py`, which also defaults acting-token decay
 off, since MORI promotes on actual capacity), pause evicts the most idle
 program first and resume brings the least idle back first, size as tie-break.
 Dead programs drift to ι ≈ 1 and sink, complementing the idle lease. Lazy
-demotion already existed as `marked_for_pause`. Demotion is sticky (only on a
-capacity violation), and promotion is now both **request-ready-only** (only
-programs with a pending request are resumed; idle paused programs return when
-their next request queues or are lease-collected) and **affinity-preserving**
-(resume targets the origin backend whenever it has room, migrating only when
-it genuinely lacks space — MORI's replica-affinity behavior). ι is exposed
-per program in `GET /programs`.
+demotion already existed as `marked_for_pause`; demotion is sticky (only on
+a capacity violation). ι is exposed per program in `GET /programs`.
 
-**Not implemented (router side):** MORI's per-replica CPU tier as a real
-queue with its own hard DRAM admission, and the CPU-resident vs.
-waiting-queue promotion distinction. Both need to know (or control) where a
-paused program's KV physically lives; on vLLM+LMCache the router has no such
-actuator — LMCache offloads on its own and vLLM evicts by LRU — so modeling a
-DRAM budget in the router would be bookkeeping fiction. This half lands
-together with the engine coupling below.
+The paused pool is **tiered**: demoted programs enter their origin backend's
+**CPU tier** (their KV plausibly lands in that node's DRAM via LMCache),
+bounded by `--cpu-cache-tokens` — set it to LMCache's `max_local_cpu_size`
+and the router mirrors LMCache's own bounded LRU: each demotion past the
+budget spills the oldest entry to the discarded **waiting tier**. The router
+does not pretend to control where KV lives; it models what the offloading
+layer actually does. Promotion is **request-ready-only** (only programs with
+a pending request; idle paused programs return when their next request
+queues or are lease-collected), ordered **CPU-resident > returning waiting >
+new** with ι order inside each group, and **affinity-preserving for the CPU
+tier only** (spilled and new programs have no resident KV, so most-free
+placement wins). Selection and placement are a single pass, so an
+unplaceable program never starves placeable ones. A ready program that fits
+nowhere can **swap**: ACTING residents strictly more idle than it are
+demoted, most idle first, until it fits — MORI's displacement, made
+thrash-free by the strict inequality.
+
+**Not implemented (router side):** distinguishing "returning from waiting
+after its KV was engine-evicted" from "CPU-resident" beyond the modeled
+budget — exact residency needs the engine coupling below. DRAM admission is
+modeled (spill past budget), not enforced against LMCache's real occupancy.
 
 **Future TODO (engine coupling):** MORI's other half — typed busy/idle labels
 on KV blocks steering engine eviction and DRAM retention — requires engine
