@@ -82,7 +82,10 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
                                 detail=f"program {program_id} was released; retry")
         # Always counted (the idle lease and concurrent-arrival accounting rely
         # on it); track_in_flight only gates the ACTING-transition behavior.
+        # The router-global counter moves in lockstep but outlives program
+        # deletion (release while in flight) — the quiescence poll reads it.
         program_state.in_flight += 1
+        ta_router.requests_in_flight += 1
 
         # Profile: record request start AFTER pause (captures pause_time)
         if program_state.profile:
@@ -95,13 +98,21 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         # the response carried no usage (backend error, client disconnect);
         # fall back to the current estimate so the program still transitions
         # to ACTING and can be reached by decay and the idle lease.
+        finalized = False
+
         async def on_usage(
             total_tokens: int | None,
             prompt_tokens: int | None,
             completion_tokens: int | None,
             cached_tokens: int | None,
         ) -> None:
-            program_state.in_flight = max(0, program_state.in_flight - 1)
+            # Decrement exactly once per request, however many finalization
+            # paths fire (stream teardown + cancellation can both land here).
+            nonlocal finalized
+            if not finalized:
+                finalized = True
+                program_state.in_flight = max(0, program_state.in_flight - 1)
+                ta_router.requests_in_flight = max(0, ta_router.requests_in_flight - 1)
             ta_router.update_program_after_request(
                 program_id,
                 program_state,
@@ -254,9 +265,11 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         backend quiescence re-POSTs to poll requests_in_flight down to 0.
         """
         await ta_router.begin_weight_sync()
-        in_flight = sum(p.in_flight for p in ta_router.programs.values())
+        # Router-global counter, not a sum over programs: a released
+        # program's request can still be running, and it must keep counting
+        # until it finishes or the poll lies about quiescence.
         return JSONResponse({"status": "ok", "weight_sync_active": True,
-                             "requests_in_flight": in_flight})
+                             "requests_in_flight": ta_router.requests_in_flight})
 
     @app.post("/weight_sync/end")
     async def weight_sync_end():

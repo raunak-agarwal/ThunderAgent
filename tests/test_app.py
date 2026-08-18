@@ -136,6 +136,7 @@ def test_backend_error_does_not_leak_reasoning_program():
         state = router.programs["p1"]
         assert state.status == ProgramStatus.ACTING
         assert state.acting_since is not None
+        assert router.requests_in_flight == 0  # decremented exactly once
         await router.client.aclose()
     run(body())
 
@@ -152,6 +153,7 @@ def test_transport_failure_returns_502_and_finalizes_program():
 
         state = router.programs["p1"]
         assert state.status == ProgramStatus.ACTING
+        assert router.requests_in_flight == 0  # decremented exactly once
         await router.client.aclose()
     run(body())
 
@@ -372,12 +374,55 @@ def test_weight_sync_begin_reports_in_flight_and_is_pollable():
             assert resp.json()["requests_in_flight"] == 0
 
             # Idempotent re-POST recomputes the count (the poll path).
-            router.programs["p1"] = router.get_or_create_program("p1")
-            router.programs["p1"].in_flight = 2
+            router.requests_in_flight = 2
             resp = await client.post("/weight_sync/begin")
             assert resp.json()["requests_in_flight"] == 2
+            router.requests_in_flight = 0
 
             resp = await client.post("/weight_sync/end")
             assert resp.json() == {"status": "ok", "weight_sync_active": False}
+        await router.client.aclose()
+    run(body())
+
+
+def test_requests_in_flight_survives_release():
+    """Round-13 repro: /programs/release deletes the program while its
+    request is still running against the backend. The quiescence poll must
+    keep counting that request until it actually finishes — a per-program
+    sum reports zero and makes 'poll to zero, then touch weights' unsafe."""
+    async def body():
+        gate = asyncio.Event()
+
+        async def handler(request):
+            await gate.wait()
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "done"}}],
+                "usage": {"total_tokens": 30, "prompt_tokens": 20, "completion_tokens": 10},
+            })
+
+        app, router = make_app(handler)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            req = asyncio.create_task(client.post("/v1/chat/completions", json={
+                "program_id": "p1",
+                "messages": [{"role": "user", "content": "hi"}]}))
+            await asyncio.sleep(0.05)  # admitted, blocked inside the backend
+
+            resp = await client.post("/weight_sync/begin")
+            assert resp.json()["requests_in_flight"] == 1
+
+            resp = await client.post("/programs/release", json={"program_id": "p1"})
+            assert resp.json()["released"] is True
+            assert "p1" not in router.programs
+
+            resp = await client.post("/weight_sync/begin")  # poll
+            assert resp.json()["requests_in_flight"] == 1  # still running
+
+            gate.set()
+            assert (await req).status_code == 200
+            resp = await client.post("/weight_sync/begin")
+            assert resp.json()["requests_in_flight"] == 0
+
+            await client.post("/weight_sync/end")
         await router.client.aclose()
     run(body())

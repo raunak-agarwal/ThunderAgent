@@ -163,6 +163,15 @@ class MultiBackendRouter:
         self._scheduler_interval = scheduler_interval
         # Event-driven wake-up for the scheduler loop (see kick_scheduler)
         self._scheduler_wake = asyncio.Event()
+
+        # Router-global count of data-plane requests currently proxying.
+        # Deliberately NOT a sum over programs: /programs/release deletes a
+        # program while its request may still be running against the backend,
+        # and the weight-sync quiescence poll must keep counting that request
+        # until it actually finishes. Incremented at admission and
+        # decremented exactly once per request (completion, error, or
+        # cancellation) in the app layer.
+        self.requests_in_flight: int = 0
         
         # Global char-to-token ratio for token estimation
         # Initial value is 5.0 (1 token ≈ 5 chars), updated with momentum after each request
@@ -259,7 +268,9 @@ class MultiBackendRouter:
         a warning and returns without resetting the watchdog.
         """
         if self._weight_sync_active:
-            logger.warning("begin_weight_sync called while already in weight sync mode")
+            # Debug, not warning: re-POSTing /weight_sync/begin is the
+            # documented way to poll requests_in_flight down to zero.
+            logger.debug("begin_weight_sync called while already in weight sync mode")
             return
         self._weight_sync_active = True
         self._weight_sync_event.clear()
