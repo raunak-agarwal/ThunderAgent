@@ -20,7 +20,6 @@ class MetricsClient(ABC):
     async def stop_monitoring(self) -> None
     async def fetch_metrics(self) -> bool
     async def fetch_cache_config(self) -> bool
-    def calculate_shared_tokens(self, reasoning_program_tokens: int) -> int
     def to_dict(self) -> dict
 ```
 
@@ -51,13 +50,9 @@ Extracted from `vllm:cache_config_info` labels:
 - `num_gpu_blocks`: Total GPU blocks allocated
 - `total_tokens_capacity = block_size * num_gpu_blocks`
 
-### Shared Tokens Calculation
+### Shared Tokens (prefix-dedup credit)
 
-```
-shared_tokens = reasoning_program_tokens - (kv_cache_usage_perc * total_tokens_capacity)
-```
-
-This captures prefix cache savings -- tokens shared across programs that don't consume additional KV cache.
+Not derived from the usage gauge — `tracked − resident` cannot distinguish deduplication from not-yet-prefilled lag. Instead, each program records the `cached_tokens` the backend reports on its *first* request (which has no self-history to hit, so those tokens are attributably other programs' resident KV); `BackendState.shared_tokens` sums that over resident REASONING programs. See [Scheduler](Scheduler.md).
 
 ## SGLang Backend
 
@@ -123,6 +118,6 @@ When `--metrics` is enabled, each backend starts a background monitoring loop:
 4. Update `healthy` status based on successful fetches
 
 Metrics are used by:
-- The scheduler for capacity calculations (`shared_tokens`, `kv_cache_usage`)
+- The scheduler as a backend health signal (capacity itself comes from the cache config and program tracking; the `shared_tokens` credit comes from per-request `cached_tokens`, not the gauge)
 - The `/metrics` API endpoint for external monitoring
 - The `/health` endpoint for system status

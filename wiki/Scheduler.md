@@ -53,7 +53,7 @@ Where:
 - **reasoning_tokens**: Sum of `total_tokens` across all `REASONING` programs on the backend
 - **acting_tokens**: Sum of `total_tokens` across all `ACTING` programs on the backend
 - **acting_token_weight**: Configurable weight (default 1.0) for acting programs. Lower values assume acting programs' KV cache will be evicted before they return.
-- **shared_tokens**: Prefix cache savings (difference between program-tracked tokens and actual vLLM KV-cache usage). The credit is a joint property of the exact contributor snapshot it was computed against (taken *before* the metrics fetch begins): it is invalidated whenever any snapshot member is released, leaves REASONING, or shrinks below its snapshot token count — contributor growth is tolerated (conservative), and programs arriving after the snapshot never add credit. A fresh fetch each tick re-earns it
+- **shared_tokens**: Prefix-dedup credit, **engine-attested per program**: the `cached_tokens` the backend reported on each program's *first* request (a first request has no history of its own to hit, so those tokens can only be other programs' resident KV), summed over resident REASONING programs and clamped to each program's current total. A live sum — the credit dies with its program, and it only ever exists after the engine actually served the prefix from cache. It is deliberately **never inferred from the global usage gauge**: tracked-minus-resident cannot distinguish deduplication from not-yet-prefilled lag (a single 9K program sampled before its prefill lands would mint 9K of phantom credit)
 - **buffer**: `BUFFER_PER_PROGRAM (100)` tokens reserved per active program for decode headroom
 
 A backend is **over capacity** when `capacity_used > total_tokens_capacity`.
@@ -64,10 +64,9 @@ The scheduler runs a background loop every `--scheduler-interval` seconds (defau
 
 ```
 _scheduled_check():
-  1. Snapshot each backend's reasoning programs, fetch fresh metrics, and on
-     success refresh shared_tokens against the pre-fetch snapshot (a failed
-     fetch keeps the previous value; a program arriving mid-fetch would
-     otherwise pair with a pre-arrival usage sample and mint phantom savings)
+  1. Fetch fresh metrics (health signal + diagnostics; the shared_tokens
+     credit is summed live from per-program cached_tokens, not derived from
+     the usage gauge)
   2. Release programs whose idle lease expired (_release_expired_programs)
   3. Resume waiting programs (_greedy_resume)
   4. Check each backend for capacity overflow (_pause_until_safe)
@@ -115,9 +114,9 @@ Candidates are promoted one at a time, in priority order:
 2. **Waiting-tier request-ready** -- returning discarded programs
 3. **New programs** (step = 1)
 
-Within each group, candidates are ordered smallest-first (`size` policy) or least-idle-first (`idleness` policy). Placement per candidate: the **origin backend** when the candidate is CPU-tier and the origin has room; otherwise the backend with the **most remaining capacity**. Selection and placement are a single pass — a candidate that fits nowhere is skipped without consuming any budget, so it can never starve later, smaller candidates.
+Within each group, candidates are ordered smallest-first (`size` policy) or least-idle-first (`idleness` policy). Placement follows MORI §4.3.1 — **CPU promotions preserve replica affinity**: a CPU-tier candidate is placed *only* on its origin backend, directly or by an origin-local swap; if the origin cannot be made to fit, the candidate is **reclassified to the waiting tier** (its DRAM copy is useless elsewhere, so affinity and top priority are forfeited) and takes the cross-replica path with the waiting group. Waiting-tier and new candidates go to the backend with the **most remaining capacity**, then (idleness policy) a swap on any backend. Selection and placement are a single pass — a candidate that fits nowhere is skipped without consuming any budget, so it can never starve later, smaller candidates.
 
-**Swap (demote-to-fit, `idleness` policy only):** a request-ready candidate that fits nowhere may displace ACTING residents that are *strictly more idle* than itself (most idle first; residents with a request in flight are never victims). Without this, an exactly-full backend never frees itself for ready work — demotion alone only triggers on overflow. Strictness makes the swap thrash-free: the displaced program is paused-ACTING, hence not request-ready, so it cannot displace its displacer. The candidate leaves the paused pool before victims are admitted, so its own CPU reservation never counts against the DRAM budget its swap victim is judged by. Under the `size` policy the swap is disabled — its eligibility rule is inherently idleness-based, and acting-token decay is the paper's mechanism for full backends there.
+**Swap (demote-to-fit, `idleness` policy only):** a request-ready candidate that fits nowhere may displace ACTING residents that are *strictly more idle* than itself (most idle first; residents with a request in flight are never victims). Without this, an exactly-full backend never frees itself for ready work — demotion alone only triggers on overflow. Strictness makes the swap thrash-free: the displaced program is paused-ACTING, hence not request-ready, so it cannot displace its displacer. CPU-tier candidates swap only on their origin (affinity); waiting/new candidates may swap anywhere. The candidate leaves the paused pool before victims are admitted, so its own CPU reservation never counts against the DRAM budget its swap victim is judged by. Under the `size` policy the swap is disabled — its eligibility rule is inherently idleness-based, and acting-token decay is the paper's mechanism for full backends there.
 
 ### Acting Token Decay
 

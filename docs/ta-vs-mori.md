@@ -95,29 +95,38 @@ discarded to the **waiting tier**). The budget is `--cpu-cache-tokens`, in
 tokens — LMCache's `max_local_cpu_size` is GiB, convert via bytes-per-token
 (see the CLI help); `0` (default) models no offloading layer at all, so
 every demotion is discarded and nothing is presumed CPU-resident without
-evidence. The credit-side analog holds for prefix savings: `shared_tokens`
-is valid only while the exact pre-fetch contributor snapshot is intact
-(member released / left REASONING / shrank ⇒ credit dies; growth tolerated).
-Promotion is **request-ready-only** (only programs with a pending request;
-idle paused programs return when their next request queues or are
-lease-collected), ordered **CPU-resident > returning waiting > new** with ι
-order inside each group, and **affinity-preserving for the CPU tier only**
-(discarded and new programs have no resident KV, so most-free placement
-wins). Selection and placement are a single pass, so an unplaceable program
-never starves placeable ones. Under the idleness policy a ready program
-that fits nowhere can **swap**: ACTING residents strictly more idle than it
-are demoted, most idle first, until it fits — MORI's displacement, made
-thrash-free by the strict inequality; the candidate leaves the pool first so
-its own CPU reservation never counts against its swap victim's admission.
+evidence. Prefix-dedup credit follows the same evidence standard: it is
+never inferred from the global usage gauge (tracked-minus-resident cannot
+distinguish sharing from not-yet-prefilled lag) — instead each program's
+*first-request* `cached_tokens`, which has no self-history to hit, is
+recorded as engine-attested cross-program sharing and summed live over
+resident reasoning programs. Promotion is **request-ready-only** (only
+programs with a pending request; idle paused programs return when their
+next request queues or are lease-collected), ordered **CPU-resident >
+returning waiting > new** with ι order inside each group. Placement follows
+§4.3.1's affinity rule: a CPU-tier candidate lands **only on its origin** —
+directly or by an origin-local swap — and if the origin cannot be made to
+fit, it is reclassified to the waiting tier (affinity and priority
+forfeited) before any cross-replica move; waiting and new programs place
+most-free. Selection and placement are a single pass, so an unplaceable
+program never starves placeable ones. Under the idleness policy a ready
+program that fits nowhere can **swap**: ACTING residents strictly more idle
+than it are demoted, most idle first, until it fits — MORI's displacement,
+made thrash-free by the strict inequality; the candidate leaves the pool
+first so its own CPU reservation never counts against its swap victim's
+admission.
 
 **Known divergences (router side):** exact residency needs the engine
 coupling below — DRAM admission is modeled, not enforced against LMCache's
 real occupancy, and LMCache's own CPU cache would admit-new/evict-old (LRU)
-where the model follows the paper's residents-win rule. The swap exists
-only under `--victim-policy idleness` (under `size`, acting-token decay is
-the ThunderAgent paper's mechanism). And the 30-minute queue-wait timeout
-still force-registers a starved request regardless of capacity — a
-deliberate liveness escape hatch that violates MORI's hard GPU admission.
+where the model follows the paper's residents-win rule. The dedup credit is
+a deliberate lower bound: cross-sharing that first appears after a
+program's first step is invisible (attribution would need engine support).
+The swap exists only under `--victim-policy idleness` (under `size`,
+acting-token decay is the ThunderAgent paper's mechanism). And the
+30-minute queue-wait timeout still force-registers a starved request
+regardless of capacity — a deliberate liveness escape hatch that violates
+MORI's hard GPU admission.
 
 **Future TODO (engine coupling):** MORI's other half — typed busy/idle labels
 on KV blocks steering engine eviction and DRAM retention — requires engine
