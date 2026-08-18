@@ -277,6 +277,10 @@ class MultiBackendRouter:
             self._weight_sync_watchdog = None
         self._weight_sync_active = False
         self._weight_sync_event.set()
+        # A kick consumed during the sync was skipped, not honored — the loop
+        # clears the wake flag before checking _weight_sync_active. Re-issue
+        # it so queued work is not stranded until the next periodic tick.
+        self.kick_scheduler()
         logger.info("Weight sync mode EXITED - releasing held requests, resuming scheduler")
 
     async def _weight_sync_timeout(self, timeout: float) -> None:
@@ -293,6 +297,7 @@ class MultiBackendRouter:
             self._weight_sync_active = False
             self._weight_sync_event.set()
             self._weight_sync_watchdog = None
+            self.kick_scheduler()  # honor any kick skipped during the sync
 
     # -------------------------------------------------------------------------
     # Backend Selection
@@ -661,6 +666,11 @@ class MultiBackendRouter:
         if state.marked_for_pause:
             self._clear_mark_and_pause(program_id, state)
 
+        # A finished step can free capacity immediately — the authoritative
+        # usage may correct the estimate downward, and a marked program just
+        # paused — so let queued work try now instead of at the next tick.
+        self.kick_scheduler()
+
     def update_program_tokens_streaming(self, state: Program, delta_tokens: int) -> None:
         """Update program tokens incrementally during streaming.
         
@@ -708,10 +718,14 @@ class MultiBackendRouter:
             state.marked_for_pause = False
         
         state.state = ProgramState.TERMINATED
-        
+
         # Remove from programs dict
         del self.programs[program_id]
-        
+
+        # Freed capacity (or a vacated queue claim) may unblock queued work
+        # right now, not at the next tick. Lease-GC releases fire this during
+        # a pass; the coalesced flag just schedules one cheap follow-up.
+        self.kick_scheduler()
         logger.info(f"Released and removed program: {program_id}")
         return True
 
@@ -958,42 +972,53 @@ class MultiBackendRouter:
             return state
 
     # -------------------------------------------------------------------------
-    # Periodic Scheduler
+    # Scheduler Loop (periodic ticks + kicked reconcile passes)
     # -------------------------------------------------------------------------
 
     def kick_scheduler(self) -> None:
-        """Wake the scheduler loop now instead of at the next tick.
+        """Notify the scheduler that scheduling-relevant state changed.
 
-        Called when a request-ready program is enqueued. The fairness gate
-        may hold a new arrival behind queued ready work, but arbitration
-        belongs to _greedy_resume's ordered pass — waking it immediately
-        makes the gate cost one pass instead of up to a full tick interval,
-        while keeping its FIFO semantics: the pass considers older
-        candidates first and skips only the presently unplaceable. Kicks
+        Wakes the loop for an immediate reconcile pass instead of waiting
+        out the tick. Fired whenever queued work might newly be placeable —
+        a request-ready program was enqueued (the fairness gate defers
+        arbitration to _greedy_resume's ordered pass: elders are considered
+        first and skipped only while presently unplaceable), a program was
+        released, a step finished (authoritative token correction, possibly
+        pausing a marked program), or weight sync exited (which re-issues
+        any kick the loop consumed-but-skipped during the sync). Kicks
         coalesce (an Event, not a queue), and this is a no-op when the loop
         is not running (default mode).
         """
         self._scheduler_wake.set()
 
     async def _scheduler_loop(self):
-        """Scheduler loop: fetch metrics, run lease GC, resume, pause.
+        """Scheduler loop: periodic full ticks plus kicked reconcile passes.
 
-        Runs every _scheduler_interval seconds, and immediately whenever
-        kick_scheduler() fires. The wake flag is cleared before the check,
-        so a kick arriving mid-check triggers exactly one follow-up pass
-        (it may be for an entry the running pass's snapshot missed).
+        The periodic tick refreshes metrics and runs lease GC before
+        reconciling; a kicked wake reconciles immediately on tracked state
+        and cached health only — no network I/O, so one slow replica's
+        metrics scrape (10s timeout) cannot delay placement everywhere.
+        The wake flag is cleared before the pass, so a kick arriving
+        mid-pass triggers exactly one follow-up (it may be for state the
+        running pass's snapshot missed).
         """
         while not self._scheduler_stop:
             try:
+                periodic = False
                 try:
                     await asyncio.wait_for(self._scheduler_wake.wait(),
                                            timeout=self._scheduler_interval)
                 except asyncio.TimeoutError:
-                    pass  # periodic tick
+                    periodic = True
                 self._scheduler_wake.clear()
                 if self._weight_sync_active:
-                    continue  # Skip scheduler tick during weight sync
-                await self._scheduled_check()
+                    # Skip during weight sync; both sync exit paths re-kick,
+                    # so a consumed wake is re-issued rather than lost.
+                    continue
+                if periodic:
+                    await self._scheduled_check()
+                else:
+                    await self._reconcile()
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -1011,7 +1036,7 @@ class MultiBackendRouter:
                 logger.error(f"Lease GC error: {e}", exc_info=True)
 
     async def _scheduled_check(self):
-        """Periodic check: resume waiting programs, enforce capacity, update metrics."""
+        """Periodic tick: refresh metrics, run lease GC, then reconcile."""
         # Step 1: Fetch fresh metrics (health signal + diagnostics only —
         # capacity comes from the cache config and program tracking; no
         # capacity term is ever derived from the usage gauge or from
@@ -1023,10 +1048,22 @@ class MultiBackendRouter:
         if self.program_lease_seconds > 0:
             await self._release_expired_programs()
 
-        # Step 3: Resume waiting programs (uses decay-adjusted capacity if enabled)
+        # Steps 3-4: placement
+        await self._reconcile()
+
+    async def _reconcile(self):
+        """Placement pass on tracked state only — deliberately no network I/O.
+
+        Runs on every wake, periodic or kicked. Kicked wakes exist to cut
+        queueing latency, and a sequential metrics scrape first (with a slow
+        replica timing out at 10s) would erase exactly that — so metrics
+        refresh and lease GC stay on the periodic tick, and this pass uses
+        cached health with live program tracking.
+        """
+        # Resume waiting programs (uses decay-adjusted capacity if enabled)
         await self._greedy_resume()
 
-        # Step 4: Check thrashing and pause if needed (uses original capacity, no decay)
+        # Check thrashing and pause if needed (uses original capacity, no decay)
         for url, backend in self.backends.items():
             if backend.cache_config and backend.remaining_capacity() < 0:
                 await self._pause_until_safe(backend)

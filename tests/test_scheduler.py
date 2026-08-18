@@ -168,19 +168,97 @@ def test_cpu_queue_entry_does_not_block_new_admission_elsewhere():
 
 
 def test_kick_wakes_scheduler_before_tick():
-    """kick_scheduler() must trigger a scheduled pass immediately: the
-    fairness gate's cost is one ordered pass, never the tick interval."""
+    """kick_scheduler() must trigger a reconcile pass immediately: the
+    fairness gate's cost is one ordered pass, never the tick interval.
+    (The kicked path runs _reconcile, not the metrics-scraping tick.)"""
     async def body():
         router = make_router(scheduler_interval=3600)
         ran = asyncio.Event()
 
-        async def fake_check():
+        async def fake_reconcile():
             ran.set()
-        router._scheduled_check = fake_check
+        router._reconcile = fake_reconcile
 
         await router.start()
         router.kick_scheduler()
         await asyncio.wait_for(ran.wait(), timeout=1.0)
+        await router.stop()
+    run(body())
+
+
+def test_kick_survives_weight_sync():
+    """Round-9 repro: the loop clears the wake flag and then skips the pass
+    while weight sync is active — a kick consumed there must be re-issued on
+    sync exit, or the queued request silently waits out the full interval."""
+    async def body():
+        router = make_router(scheduler_interval=3600)
+        passes = []
+
+        async def fake_reconcile():
+            passes.append(1)
+        router._reconcile = fake_reconcile
+
+        await router.start()
+        await router.begin_weight_sync()
+        router.kick_scheduler()
+        await asyncio.sleep(0.05)  # loop consumes the kick, skips the pass
+        assert not passes
+
+        await router.end_weight_sync()
+        for _ in range(100):
+            if passes:
+                break
+            await asyncio.sleep(0.01)
+        assert passes  # the sync exit re-issued the consumed kick
+        await router.stop()
+    run(body())
+
+
+def test_release_wakes_queued_request():
+    """Round-9 repro: freed capacity must reach queued work immediately.
+    A queued new request (backend full) is placed the moment the hog is
+    released — by the kicked reconcile pass, not the next periodic tick."""
+    async def body():
+        router = make_router(capacity=1_000, scheduler_interval=3600)
+        add_program(router, "hog", tokens=900, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        await router.start()
+
+        small = router.get_or_create_program("small")
+        task = asyncio.create_task(
+            router.update_program_before_request("small", small, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()  # queued: no capacity, enqueue-kick found none
+
+        await router.release_program("hog")
+        ok = await asyncio.wait_for(task, timeout=2.0)
+        assert ok
+        assert small.backend_url == "http://backend0"
+        await router.stop()
+    run(body())
+
+
+def test_step_completion_wakes_queued_request():
+    """Round-9 repro: a finished step frees capacity when it pauses a marked
+    program (or corrects an over-estimate downward) — queued work must be
+    placed by the kicked pass, not the next periodic tick."""
+    async def body():
+        router = make_router(capacity=1_000, scheduler_interval=3600)
+        hog = add_program(router, "hog", tokens=900, status=ProgramStatus.REASONING,
+                          backend_url="http://backend0")
+        await router.start()
+
+        small = router.get_or_create_program("small")
+        task = asyncio.create_task(
+            router.update_program_before_request("small", small, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+
+        router._mark_program_for_pause("hog", hog)
+        router.update_program_after_request("hog", hog, total_tokens=900)
+        ok = await asyncio.wait_for(task, timeout=2.0)
+        assert ok
+        assert hog.state == ProgramState.PAUSED
         await router.stop()
     run(body())
 
@@ -190,14 +268,11 @@ def test_queued_oversized_candidate_defers_new_arrival_one_pass_not_one_tick():
     claims every backend, so a new arrival queues behind it — but enqueueing
     kicks the scheduler, whose ordered pass considers the elder first, skips
     it as presently unplaceable, and places the newcomer immediately. Same
-    outcome the periodic tick would produce, without paying the interval."""
+    outcome the periodic tick would produce, without paying the interval.
+    No metrics stubs: the kicked path must not touch the network at all."""
     async def body():
         router = make_router(num_backends=2, capacity=1_000,
                              scheduler_interval=3600)
-        for b in router.backends.values():
-            async def fetch_ok():
-                return True
-            b.metrics_client.fetch_metrics = fetch_ok
         # 200 tokens of headroom per backend; the elder (600) fits neither.
         add_program(router, "r0", tokens=700, status=ProgramStatus.REASONING,
                     backend_url="http://backend0")
