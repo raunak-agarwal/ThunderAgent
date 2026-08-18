@@ -121,7 +121,7 @@ Each backend maintains a ring buffer of the last 12 metrics samples. This is use
       "reasoning_program_tokens": 30000,
       "acting_program_tokens": 20000,
       "active_program_count": 8,
-      "shared_tokens": 5000,
+      "shared_prefix_tokens": 5000,
       "capacity_overflow": 0,
       "cache_config": {
         "block_size": 16,

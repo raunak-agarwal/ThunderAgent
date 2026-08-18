@@ -46,15 +46,16 @@ Each program (identified by `program_id`) transitions through these states:
 The scheduler tracks KV-cache capacity per backend:
 
 ```
-capacity_used = reasoning_tokens + (acting_token_weight * acting_tokens) - shared_tokens + buffer
+capacity_used = reasoning_tokens + (acting_token_weight * acting_tokens) + buffer
 ```
 
 Where:
 - **reasoning_tokens**: Sum of `total_tokens` across all `REASONING` programs on the backend
 - **acting_tokens**: Sum of `total_tokens` across all `ACTING` programs on the backend
 - **acting_token_weight**: Configurable weight (default 1.0) for acting programs. Lower values assume acting programs' KV cache will be evicted before they return.
-- **shared_tokens**: Prefix-dedup credit, **engine-attested per program**: the `cached_tokens` the backend reported on each program's *first* request (a first request has no history of its own to hit, so those tokens can only be other programs' resident KV), summed over resident REASONING programs and clamped to each program's current total. A live sum — the credit dies with its program, and it only ever exists after the engine actually served the prefix from cache. It is deliberately **never inferred from the global usage gauge**: tracked-minus-resident cannot distinguish deduplication from not-yet-prefilled lag (a single 9K program sampled before its prefill lands would mint 9K of phantom credit)
 - **buffer**: `BUFFER_PER_PROGRAM (100)` tokens reserved per active program for decode headroom
+
+There is deliberately **no prefix-dedup credit** in the formula — a prefix shared by two programs is counted twice (conservative). The engine's `cached_tokens` attests that dedup happened at one instant, against *whatever* was cached at that moment: another tracked program's KV, a released program's leftover blocks, or an external store (LMCache). It does not prove a currently counted resident still owns the prefix, so subtracting it over-admits — release the source and the recipient's credit keeps "freeing" capacity nobody else is counting; migrate the recipient and the credit follows it to a replica that never held the prefix. (Nor can sharing be inferred from the usage gauge: tracked-minus-resident cannot distinguish deduplication from not-yet-prefilled lag.) Sound credit needs engine-side contributor/refcount attribution; until then, each program's first-request `cached_tokens` is recorded per program (`shared_prefix_tokens`) purely as a diagnostic.
 
 A backend is **over capacity** when `capacity_used > total_tokens_capacity`.
 
@@ -64,9 +65,8 @@ The scheduler runs a background loop every `--scheduler-interval` seconds (defau
 
 ```
 _scheduled_check():
-  1. Fetch fresh metrics (health signal + diagnostics; the shared_tokens
-     credit is summed live from per-program cached_tokens, not derived from
-     the usage gauge)
+  1. Fetch fresh metrics (health signal + diagnostics only; capacity comes
+     from the cache config and program tracking, never from the usage gauge)
   2. Release programs whose idle lease expired (_release_expired_programs)
   3. Resume waiting programs (_greedy_resume)
   4. Check each backend for capacity overflow (_pause_until_safe)
@@ -114,7 +114,7 @@ Candidates are promoted one at a time, in priority order:
 2. **Waiting-tier request-ready** -- returning discarded programs
 3. **New programs** (step = 1)
 
-Within each group, candidates are ordered smallest-first (`size` policy) or least-idle-first (`idleness` policy). Placement follows MORI §4.3.1 — **CPU promotions preserve replica affinity**: a CPU-tier candidate is placed *only* on its origin backend, directly or by an origin-local swap; if the origin cannot be made to fit, the candidate is **reclassified to the waiting tier** (its DRAM copy is useless elsewhere, so affinity and top priority are forfeited) and takes the cross-replica path with the waiting group. Waiting-tier and new candidates go to the backend with the **most remaining capacity**, then (idleness policy) a swap on any backend. Selection and placement are a single pass — a candidate that fits nowhere is skipped without consuming any budget, so it can never starve later, smaller candidates.
+Within each group, candidates are ordered smallest-first (`size` policy) or least-idle-first (`idleness` policy). Placement follows MORI §4.3.1 — **CPU promotions preserve replica affinity**: a CPU-tier candidate is placed *only* on its origin backend, directly or by an origin-local swap. If the origin cannot be made to fit this tick, the candidate simply **stays in the CPU queue** — MORI's CPU queue is persistent, and failure to promote is not evidence the DRAM copy was evicted, so tier, affinity, and top priority are all kept and the promotion retries next tick (a permanently full origin is eventually escaped by the 30-minute queue-wait timeout). CPU residency is destroyed only by release, or by the origin leaving the configuration — then the DRAM copy is unreachable and the candidate is reclassified to the waiting tier; an unhealthy origin is treated as a transient metrics blip and never destroys residency. Waiting-tier and new candidates go to the backend with the **most remaining capacity**, then (idleness policy) a swap on any backend. Selection and placement are a single pass — a candidate that fits nowhere is skipped without consuming any budget, so it can never starve later, smaller candidates.
 
 **Swap (demote-to-fit, `idleness` policy only):** a request-ready candidate that fits nowhere may displace ACTING residents that are *strictly more idle* than itself (most idle first; residents with a request in flight are never victims). Without this, an exactly-full backend never frees itself for ready work — demotion alone only triggers on overflow. Strictness makes the swap thrash-free: the displaced program is paused-ACTING, hence not request-ready, so it cannot displace its displacer. CPU-tier candidates swap only on their origin (affinity); waiting/new candidates may swap anywhere. The candidate leaves the paused pool before victims are admitted, so its own CPU reservation never counts against the DRAM budget its swap victim is judged by. Under the `size` policy the swap is disabled — its eligibility rule is inherently idleness-based, and acting-token decay is the paper's mechanism for full backends there.
 

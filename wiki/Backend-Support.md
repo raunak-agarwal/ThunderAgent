@@ -50,9 +50,9 @@ Extracted from `vllm:cache_config_info` labels:
 - `num_gpu_blocks`: Total GPU blocks allocated
 - `total_tokens_capacity = block_size * num_gpu_blocks`
 
-### Shared Tokens (prefix-dedup credit)
+### Shared Prefixes (diagnostic, not a capacity credit)
 
-Not derived from the usage gauge — `tracked − resident` cannot distinguish deduplication from not-yet-prefilled lag. Instead, each program records the `cached_tokens` the backend reports on its *first* request (which has no self-history to hit, so those tokens are attributably other programs' resident KV); `BackendState.shared_tokens` sums that over resident REASONING programs. See [Scheduler](Scheduler.md).
+Each program records the `cached_tokens` the backend reports on its *first* request (`shared_prefix_tokens`) — engine-attested evidence that its prompt deduplicated against something cached at that instant. It is deliberately **not** subtracted from capacity: the hit does not say *whose* cache was served (another tracked program, a released program's leftover blocks, external LMCache), so treating it as headroom over-admits. Nor is sharing ever inferred from the usage gauge (`tracked − resident` cannot distinguish deduplication from not-yet-prefilled lag). Sound credit needs engine-side attribution. See [Scheduler](Scheduler.md).
 
 ## SGLang Backend
 
@@ -118,6 +118,6 @@ When `--metrics` is enabled, each backend starts a background monitoring loop:
 4. Update `healthy` status based on successful fetches
 
 Metrics are used by:
-- The scheduler as a backend health signal (capacity itself comes from the cache config and program tracking; the `shared_tokens` credit comes from per-request `cached_tokens`, not the gauge)
+- The scheduler as a backend health signal (capacity itself comes from the cache config and program tracking; nothing is derived from the usage gauge)
 - The `/metrics` API endpoint for external monitoring
 - The `/health` endpoint for system status
