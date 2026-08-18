@@ -382,14 +382,29 @@ class MultiBackendRouter:
         
         return self.programs[program_id]
     
+    @staticmethod
+    def _placement_domain(info: PausedInfo) -> Optional[List[str]]:
+        """The backend URLs a queued entry may ever be placed on.
+
+        The single feasibility predicate shared by scheduled placement
+        (_greedy_resume) and fast admission (_select_backend_for_new_program)
+        — they must agree, or the fast path blocks arrivals that the tick
+        would happily place. A CPU-tier entry lives only on its origin (MORI
+        §4.3.1 affinity: its DRAM copy is useless elsewhere); waiting-tier
+        and new entries place most-free anywhere (None = every backend).
+        """
+        if info.tier == "cpu" and info.origin_backend:
+            return [info.origin_backend]
+        return None
+
     def _select_backend_for_new_program(self, estimated_tokens: int = 0) -> Optional[str]:
         """Select a backend for a new program (TR mode only).
-        
+
         This function is only called when scheduling_enabled=True.
-        
+
         Args:
             estimated_tokens: Estimated token count for the new program
-        
+
         Returns:
             backend_url if can assign directly (queue empty + has capacity)
             None if should wait in queue
@@ -399,26 +414,39 @@ class MultiBackendRouter:
         # Fairness gate: only request-ready queued programs block direct
         # admission. Parked ACTING entries (no pending request) can sit in
         # the pool indefinitely and must not tax every new arrival a
-        # scheduler tick when capacity is free.
-        for pid in self.global_waiting_queue:
+        # scheduler tick when capacity is free. The claim is per backend,
+        # via the same placement domain the scheduler uses: a CPU-tier
+        # entry may legitimately stay queued for many ticks behind its full
+        # origin, and it claims only that backend — it must not delay
+        # unrelated new work onto other replicas (work conservation). A
+        # waiting-tier or new ready entry places most-free, so admitting a
+        # new program anywhere could jump ahead of it: it claims them all.
+        claimed: set = set()
+        for pid, info in self.global_waiting_queue.items():
             waiting = self.programs.get(pid)
-            if waiting is not None and waiting.status == ProgramStatus.REASONING:
-                return None  # ready work is ahead in the queue, must wait
-        
+            if waiting is None or waiting.status != ProgramStatus.REASONING:
+                continue
+            domain = self._placement_domain(info)
+            if domain is None:
+                return None  # ready work that could take any backend is ahead
+            claimed.update(domain)
+
         # Find backend with least active tokens that has capacity for this program
         best_backend = None
         min_tokens = float('inf')
         required_capacity = estimated_tokens + BUFFER_PER_PROGRAM
-        
+
         for backend in self.backends.values():
             if not backend.healthy:
                 continue
+            if backend.url in claimed:
+                continue  # a queued CPU-tier program has priority here
             if backend.remaining_capacity() < required_capacity:
                 continue  # Not enough capacity for this program
             if backend.active_program_tokens < min_tokens:
                 min_tokens = backend.active_program_tokens
                 best_backend = backend
-        
+
         return best_backend.url if best_backend else None
 
     def get_backend_for_program(self, program_id: str) -> BackendState:
@@ -1118,8 +1146,8 @@ class MultiBackendRouter:
 
             # --- CPU-tier candidates: origin only (direct, then swap) ---
             for state, info in cpu_ready:
-                origin = (self.backends.get(info.origin_backend)
-                          if info.origin_backend else None)
+                domain = self._placement_domain(info)
+                origin = self.backends.get(domain[0]) if domain else None
                 if origin is None:
                     # The origin left the config: the DRAM copy is
                     # unreachable, so residency is genuinely lost —

@@ -294,6 +294,10 @@ class BackendState:
             "paused_program_count": paused_program_count,
             "future_paused_tokens": self.future_paused_tokens,
             "shared_prefix_tokens": self.shared_prefix_tokens,  # diagnostic, not a credit
+            # Deprecated compat field: the old capacity credit. Its only safe
+            # value is 0 (see the Capacity Check rationale above); kept so
+            # existing dashboards reading it don't break on a missing key.
+            "shared_tokens": 0,
             "buffer_per_program": BUFFER_PER_PROGRAM,
             "capacity_overflow": self.capacity_overflow(),
         }

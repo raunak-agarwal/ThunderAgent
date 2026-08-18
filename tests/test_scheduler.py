@@ -147,6 +147,46 @@ def test_parked_acting_entry_does_not_block_direct_admission():
     run(body())
 
 
+def test_cpu_queue_entry_does_not_block_new_admission_elsewhere():
+    """Reviewer repro: a request-ready CPU candidate parked behind its full
+    origin claims only that backend. It may legitimately stay queued for
+    many ticks, so treating it as globally blocking taxes every unrelated
+    new session a scheduler tick of TTFT while an empty replica sits idle
+    (non-work-conserving fast path)."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000)
+        add_program(router, "hog", tokens=900, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        add_paused_program(router, "p", tokens=500, step_count=3,
+                           status=ProgramStatus.REASONING,
+                           origin_backend="http://backend0")
+
+        # backend1 is empty: the new program must go there NOW, not next tick.
+        assert router._select_backend_for_new_program(100) == "http://backend1"
+        await router.client.aclose()
+    run(body())
+
+
+def test_cpu_queue_entry_still_claims_its_origin():
+    """The flip side: on the contested backend itself the queued CPU
+    candidate keeps priority — a new program must not squeeze into the
+    origin even when it is the least-loaded backend."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000)
+        # Origin (backend0) is the least-loaded backend and has room.
+        add_program(router, "r0", tokens=100, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        add_program(router, "r1", tokens=300, status=ProgramStatus.REASONING,
+                    backend_url="http://backend1")
+        add_paused_program(router, "p", tokens=500, step_count=3,
+                           status=ProgramStatus.REASONING,
+                           origin_backend="http://backend0")
+
+        assert router._select_backend_for_new_program(100) == "http://backend1"
+        await router.client.aclose()
+    run(body())
+
+
 def test_release_while_queued_refuses_request():
     """/programs/release on a queued new program wakes its waiter; the
     request must then be refused (503 at the route), not proxied to the
@@ -897,6 +937,23 @@ def test_unresident_prefill_earns_no_credit():
 
         assert backend.remaining_capacity() == 10_000 - (9_000 + 100)
         assert router._select_backend_for_new_program(9_000) is None
+        await router.client.aclose()
+    run(body())
+
+
+def test_metrics_dict_keeps_deprecated_shared_tokens_key():
+    """/metrics compat: dashboards reading the old credit field must not
+    break on a missing key. It is retained pinned to 0 — the only safe
+    value — alongside the shared_prefix_tokens diagnostic."""
+    async def body():
+        router = make_router()
+        backend = router.backends["http://backend0"]
+        state = add_program(router, "p", tokens=100, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+        state.shared_prefix_tokens = 40
+        d = backend.to_dict()
+        assert d["shared_tokens"] == 0
+        assert d["shared_prefix_tokens"] == 40
         await router.client.aclose()
     run(body())
 
