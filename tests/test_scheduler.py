@@ -655,10 +655,12 @@ def test_resume_prefers_origin_backend_when_it_fits():
     run(body())
 
 
-def test_resume_migrates_when_origin_backend_lacks_capacity():
-    """When the origin cannot be made to fit, migration happens as a
-    waiting-class move: the DRAM copy is useless elsewhere, so the candidate
-    is reclassified (affinity and priority forfeited) and lands most-free."""
+def test_cpu_candidate_persists_when_origin_cannot_fit_this_tick():
+    """MORI's CPU queue is persistent: failing to promote this tick is not
+    evidence the DRAM copy was evicted. The candidate keeps tier, origin,
+    and priority — and must NOT migrate to a free replica, which would
+    abandon the DRAM copy for a full re-prefill — then promotes onto its
+    origin once the origin has room."""
     async def body():
         router = make_router(num_backends=2, capacity=1_000)
         add_program(router, "hog", tokens=900, status=ProgramStatus.REASONING,
@@ -669,8 +671,45 @@ def test_resume_migrates_when_origin_backend_lacks_capacity():
 
         await router._greedy_resume()
 
+        # backend1 is empty and would fit p — persistence wins over migration.
+        assert p.state == ProgramState.PAUSED
+        entry = router.global_waiting_queue["p"]
+        assert entry.tier == "cpu"
+        assert entry.origin_backend == "http://backend0"
+        assert not router.backends["http://backend1"]._programs
+
+        await router.release_program("hog")
+        await router._greedy_resume()  # next tick: origin has room now
+
         assert p.state == ProgramState.ACTIVE
-        assert p.backend_url == "http://backend1"
+        assert p.backend_url == "http://backend0"
+        await router.client.aclose()
+    run(body())
+
+
+def test_cpu_candidate_survives_transient_origin_unhealthiness():
+    """A metrics blip is not an eviction: an unhealthy origin must not
+    destroy CPU residency — the candidate stays queued, keeps its tier, and
+    promotes onto the origin once health returns."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000)
+        p = add_paused_program(router, "p", tokens=500, step_count=3,
+                               status=ProgramStatus.REASONING,
+                               origin_backend="http://backend0")
+        router.backends["http://backend0"].metrics_client.healthy = False
+
+        await router._greedy_resume()
+
+        assert p.state == ProgramState.PAUSED
+        entry = router.global_waiting_queue["p"]
+        assert entry.tier == "cpu"
+        assert entry.origin_backend == "http://backend0"
+
+        router.backends["http://backend0"].metrics_client.healthy = True
+        await router._greedy_resume()
+
+        assert p.state == ProgramState.ACTIVE
+        assert p.backend_url == "http://backend0"
         await router.client.aclose()
     run(body())
 
@@ -703,10 +742,10 @@ def test_cpu_candidate_swaps_on_origin_before_migrating():
     run(body())
 
 
-def test_cpu_candidate_reclassified_to_waiting_when_origin_cannot_fit():
-    """If neither direct placement nor an origin-local swap can fit the
-    candidate on its origin, it loses CPU residency: tier, affinity, and top
-    priority all downgrade to waiting before any cross-replica attempt."""
+def test_cpu_candidate_persists_even_when_swap_finds_no_victim():
+    """Under the idleness policy too: no eligible origin victim means no
+    promotion this tick, never a CPU→waiting downgrade — inability to
+    promote is not evidence the DRAM copy was evicted."""
     async def body():
         router = make_router(num_backends=2, capacity=1_000,
                              use_acting_token_decay=False,
@@ -724,9 +763,29 @@ def test_cpu_candidate_reclassified_to_waiting_when_origin_cannot_fit():
 
         assert p.state == ProgramState.PAUSED
         entry = router.global_waiting_queue["p"]
-        assert entry.tier == "waiting"
-        assert entry.origin_backend is None
-        assert p.origin_backend is None
+        assert entry.tier == "cpu"
+        assert entry.origin_backend == "http://backend0"
+        assert p.origin_backend == "http://backend0"
+        await router.client.aclose()
+    run(body())
+
+
+def test_cpu_candidate_reclassified_when_origin_leaves_config():
+    """The one router-visible eviction event: the origin backend no longer
+    exists, so the DRAM copy is unreachable. Only then is CPU residency
+    destroyed — the candidate is reclassified to waiting and takes the
+    cross-replica path in the same pass."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000)
+        p = add_paused_program(router, "p", tokens=500, step_count=3,
+                               status=ProgramStatus.REASONING,
+                               origin_backend="http://backend0")
+        del router.backends["http://backend0"]
+
+        await router._greedy_resume()
+
+        assert p.state == ProgramState.ACTIVE
+        assert p.backend_url == "http://backend1"
         await router.client.aclose()
     run(body())
 
@@ -768,15 +827,18 @@ def test_step_windows_recorded_across_request_cycle():
 
 
 # -----------------------------------------------------------------------------
-# Prefix-cache savings (shared_tokens): engine-attested, per-program credit.
-# Never inferred from the global usage gauge — tracked-minus-resident cannot
-# distinguish deduplication from not-yet-prefilled lag.
+# Prefix sharing: cached_tokens is recorded as a diagnostic, NEVER a capacity
+# credit. It attests that dedup happened at one instant — against whatever the
+# engine had cached (another program, a released program's leftovers, external
+# LMCache) — not that a currently counted resident still owns the prefix.
+# Sound credit needs engine-side attribution; until then capacity counts every
+# program's tokens in full.
 # -----------------------------------------------------------------------------
 
-def test_first_request_cached_tokens_become_shared_credit():
-    """cached_tokens on a program's FIRST request has no self-history to hit:
-    it is attributable cross-program sharing and expands capacity while the
-    program is resident and REASONING."""
+def test_first_request_cached_tokens_are_diagnostic_only():
+    """cached_tokens on a program's first request is recorded (engine-attested
+    evidence that dedup happened) but must not expand capacity: it does not
+    say whose cache was hit, so it is not safe headroom."""
     async def body():
         router = make_router()  # capacity 10_000
         backend = router.backends["http://backend0"]
@@ -786,20 +848,19 @@ def test_first_request_cached_tokens_become_shared_credit():
         router.update_program_after_request("p", state, total_tokens=5_000,
                                             prompt_tokens=4_500, cached_tokens=3_000)
         assert state.shared_prefix_tokens == 3_000
+        assert backend.shared_prefix_tokens == 3_000  # surfaced diagnostically
 
-        # Credit counts while the program is back on the GPU reasoning.
         await router.update_program_before_request("p", state, PAYLOAD)
         state.total_tokens = 5_000
-        assert backend.shared_tokens == 3_000
-        assert backend.remaining_capacity() == 10_000 - (5_000 + 100) + 3_000
+        assert backend.remaining_capacity() == 10_000 - (5_000 + 100)  # no credit
         await router.client.aclose()
     run(body())
 
 
-def test_later_step_cached_tokens_earn_no_credit():
-    """A single program cannot deduplicate against itself: step-2+ cache hits
-    are dominated by self-reuse of its own prior context and must not mint
-    capacity credit."""
+def test_later_step_cached_tokens_not_recorded():
+    """Step-2+ cache hits are dominated by self-reuse of the program's own
+    prior context: they say nothing about cross-program sharing and never
+    update the diagnostic."""
     async def body():
         router = make_router()
         backend = router.backends["http://backend0"]
@@ -809,7 +870,7 @@ def test_later_step_cached_tokens_earn_no_credit():
         router.update_program_after_request("p", state, total_tokens=5_000,
                                             prompt_tokens=4_500, cached_tokens=4_500)
         assert state.shared_prefix_tokens == 0
-        assert backend.shared_tokens == 0
+        assert backend.shared_prefix_tokens == 0
         await router.client.aclose()
     run(body())
 
@@ -834,35 +895,32 @@ def test_unresident_prefill_earns_no_credit():
         backend.metrics_client.fetch_metrics = fetch_ok
         await router._scheduled_check()
 
-        assert backend.shared_tokens == 0
         assert backend.remaining_capacity() == 10_000 - (9_000 + 100)
         assert router._select_backend_for_new_program(9_000) is None
         await router.client.aclose()
     run(body())
 
 
-def test_shared_credit_dies_with_its_program_and_is_clamped():
-    """The credit is a live per-program sum: it is clamped to the program's
-    current total (a shrunken context cannot credit more than it occupies)
-    and vanishes on release — nothing to invalidate or resurrect."""
+def test_cached_tokens_never_expand_capacity_after_source_release():
+    """Reviewer repro: a recipient's attested hits do not prove a currently
+    counted resident owns the prefix. Source 9K seeds recipient 9K (8K
+    cached); after the source is released, treating the 8K as headroom would
+    report 9,100 free and admit another unrelated 9K program into a 10,200
+    backend."""
     async def body():
-        router = make_router()
+        router = make_router(capacity=10_200)
         backend = router.backends["http://backend0"]
-        state = add_program(router, "p", tokens=5_000, status=ProgramStatus.REASONING,
-                            backend_url="http://backend0")
-        state.step_count = 1
-        state.shared_prefix_tokens = 3_000
-        assert backend.shared_tokens == 3_000
+        add_program(router, "source", tokens=9_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        recipient = add_program(router, "recipient", tokens=9_000,
+                                status=ProgramStatus.REASONING,
+                                backend_url="http://backend0")
+        recipient.shared_prefix_tokens = 8_000  # attested on its first request
 
-        state.total_tokens = 2_000  # shrank below the credited prefix
-        assert backend.shared_tokens == 2_000  # clamped
+        await router.release_program("source")
 
-        state.status = ProgramStatus.ACTING  # off-GPU: no reasoning credit
-        assert backend.shared_tokens == 0
-
-        state.status = ProgramStatus.REASONING
-        await router.release_program("p")
-        assert backend.shared_tokens == 0
+        assert backend.remaining_capacity() == 10_200 - (9_000 + 100)
+        assert router._select_backend_for_new_program(9_000) is None
         await router.client.aclose()
     run(body())
 

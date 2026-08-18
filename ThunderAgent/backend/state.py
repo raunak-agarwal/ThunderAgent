@@ -59,12 +59,22 @@ class BackendState:
         self.scheduling_in_progress: bool = False
 
     @property
-    def completions_url(self) -> str:
-        """Chat completions API endpoint."""
+    def api_base_url(self) -> str:
+        """OpenAI-compatible API base: the backend URL normalized to end in /v1.
+
+        Every proxied API path must be built on this, not on the raw URL —
+        the documented --backends format omits /v1, so raw concatenation
+        (url + "/models") misses the prefix and 404s.
+        """
         base = self.url.rstrip("/")
         if not base.endswith("/v1"):
             base = f"{base}/v1"
-        return f"{base}/chat/completions"
+        return base
+
+    @property
+    def completions_url(self) -> str:
+        """Chat completions API endpoint."""
+        return f"{self.api_base_url}/chat/completions"
     
     # Delegate to metrics_client
     @property
@@ -125,27 +135,12 @@ class BackendState:
         return sum(p.total_tokens for p in self._programs.values())
     
     @property
-    def shared_tokens(self) -> int:
-        """Prefix-dedup capacity credit: engine-attested cross-program sharing.
+    def shared_prefix_tokens(self) -> int:
+        """Diagnostic sum of engine-attested first-request cache hits.
 
-        Sum over resident REASONING programs of the cached_tokens the engine
-        reported on each program's FIRST request (clamped to the program's
-        current total). A first request has no history of its own to hit, so
-        those cached tokens can only be other programs' resident KV — per
-        program, attributable, and only ever recorded after the engine
-        actually served the prefix from cache (no prefill lag). A live sum:
-        the credit dies with its program, with nothing to invalidate or
-        resurrect. Deliberately a lower bound — cross-sharing that appears
-        after a program's first step is invisible. Never inferred from the
-        global usage gauge, which cannot distinguish deduplication from
-        not-yet-resident prefill (a single program would mint credit against
-        itself while its prompt is still being prefilled).
+        NEVER a capacity credit — see the Capacity Check section below.
         """
-        return sum(
-            min(p.shared_prefix_tokens, p.total_tokens)
-            for p in self._programs.values()
-            if p.status == ProgramStatus.REASONING and p.shared_prefix_tokens > 0
-        )
+        return sum(p.shared_prefix_tokens for p in self._programs.values())
 
     @property
     def marked_program_count(self) -> int:
@@ -161,12 +156,26 @@ class BackendState:
     
     # -------------------------------------------------------------------------
     # Capacity Check
+    #
+    # There is deliberately NO prefix-dedup credit in these formulas: a prefix
+    # shared by two tracked programs is counted twice (conservative). The
+    # engine's cached_tokens attests that dedup happened at one instant —
+    # against whatever was cached at that moment: another tracked program's
+    # KV, a released program's leftover blocks, or an external store (LMCache)
+    # — NOT that a currently counted resident still owns those blocks.
+    # Subtracting it over-admits: release the source and the recipient's
+    # credit keeps "freeing" capacity nobody else is counting; migrate the
+    # recipient and the credit follows it to a replica that never held the
+    # prefix. Sound credit needs engine-side contributor/refcount attribution;
+    # until that exists, zero credit is the only safe router-side value.
+    # First-request cached_tokens is still recorded per program, but purely as
+    # a diagnostic (Program.shared_prefix_tokens).
     # -------------------------------------------------------------------------
-    
+
     def has_capacity(self, extra_tokens: int = 0, extra_count: int = 0) -> bool:
         """Check if adding extra tokens/programs would exceed capacity.
 
-        Constraint: active_tokens - shared_tokens + buffer <= total_capacity
+        Constraint: active_tokens + buffer <= total_capacity
         where buffer = (active_count + extra_count) * BUFFER_PER_PROGRAM
         """
         if not self.cache_config:
@@ -175,13 +184,13 @@ class BackendState:
         tokens = self.active_program_tokens + extra_tokens
         count = self.active_program_count + extra_count
         buffer = count * BUFFER_PER_PROGRAM
-        required = tokens - self.shared_tokens + buffer
+        required = tokens + buffer
         return required <= self.cache_config.total_tokens_capacity
     
     def capacity_overflow(self, include_future_release: bool = False) -> int:
         """Return how many tokens we're over capacity (0 if within capacity).
 
-        Formula: active_tokens - shared_tokens + buffer - capacity
+        Formula: active_tokens + buffer - capacity
         where buffer = active_count * BUFFER_PER_PROGRAM
         
         Args:
@@ -194,7 +203,7 @@ class BackendState:
         if not self.cache_config:
             return 0
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        required = self.active_program_tokens - self.shared_tokens + buffer
+        required = self.active_program_tokens + buffer
         if include_future_release:
             required -= self.future_paused_tokens + self.marked_program_count * BUFFER_PER_PROGRAM
         overflow = required - self.cache_config.total_tokens_capacity
@@ -205,7 +214,7 @@ class BackendState:
         if not self.cache_config:
             return float('inf')
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        used = self.active_program_tokens - self.shared_tokens + buffer
+        used = self.active_program_tokens + buffer
         return self.cache_config.total_tokens_capacity - used
 
     def remaining_capacity_with_decay(self) -> int:
@@ -227,7 +236,7 @@ class BackendState:
                 acting_decayed += p.total_tokens * (2.0 ** (-t / self.acting_token_halflife))
         effective_tokens = int(self.reasoning_program_tokens + acting_decayed)
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        used = effective_tokens - self.shared_tokens + buffer
+        used = effective_tokens + buffer
         return self.cache_config.total_tokens_capacity - used
 
     # -------------------------------------------------------------------------
@@ -284,7 +293,7 @@ class BackendState:
             "total_program_tokens": self.total_program_tokens,
             "paused_program_count": paused_program_count,
             "future_paused_tokens": self.future_paused_tokens,
-            "shared_tokens": self.shared_tokens,
+            "shared_prefix_tokens": self.shared_prefix_tokens,  # diagnostic, not a credit
             "buffer_per_program": BUFFER_PER_PROGRAM,
             "capacity_overflow": self.capacity_overflow(),
         }

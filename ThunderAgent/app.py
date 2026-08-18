@@ -223,8 +223,10 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         if not ta_router.backends:
             return JSONResponse({"object": "list", "data": []})
 
-        backend_url = next(iter(ta_router.backends.keys()))
-        return await ta_router.proxy_get(backend_url, "/models")
+        # Build on the /v1-normalized base, like completions — the documented
+        # --backends format omits /v1, so url + "/models" would 404.
+        backend = next(iter(ta_router.backends.values()))
+        return await ta_router.proxy_get(backend.api_base_url, "/models")
 
     @app.get("/metrics")
     async def get_metrics():

@@ -75,13 +75,13 @@ class Program:
     # purely sequential request gets the exact backend value (which corrects
     # the char-ratio estimate) without a small branch erasing a big one.
     branch_peak_tokens: int = 0
-    # Cross-program prefix sharing attested by the engine: the cached_tokens
-    # reported on this program's FIRST request. With no history of its own,
-    # first-request cache hits can only come from other programs' resident
-    # KV, so this is attributable dedup credit — never inferred from the
-    # global usage gauge (which cannot distinguish sharing from
-    # not-yet-prefilled lag). Later steps' cached_tokens are dominated by
-    # self-reuse of the program's own prior context and are ignored.
+    # DIAGNOSTIC ONLY — never a capacity credit. The cached_tokens the engine
+    # reported on this program's FIRST request: evidence that its prompt
+    # deduplicated against something cached at that instant. It does not say
+    # against WHAT (another tracked program, a released program's leftover
+    # blocks, external LMCache), so subtracting it from capacity over-admits;
+    # see the Capacity Check rationale in backend/state.py. Later steps'
+    # cached_tokens are dominated by self-reuse and are ignored.
     shared_prefix_tokens: int = 0
     # Idleness tracking (MORI-style): completed [reasoning_s, acting_s] pairs
     # for the last IDLENESS_WINDOW_STEPS steps, plus the start of the current

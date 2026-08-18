@@ -75,8 +75,8 @@ def test_successful_request_transitions_to_acting_with_real_usage():
 
 def test_first_request_cached_tokens_recorded_as_shared_prefix():
     """cached_tokens from the response's prompt_tokens_details must reach the
-    program on its first request — it is the engine-attested cross-program
-    prefix sharing that feeds the backend's capacity credit."""
+    program on its first request — engine-attested evidence of prefix
+    sharing, kept as a diagnostic (deliberately never a capacity credit)."""
     async def body():
         def handler(request):
             return httpx.Response(200, json={
@@ -90,6 +90,33 @@ def test_first_request_cached_tokens_recorded_as_shared_prefix():
                                      "messages": [{"role": "user", "content": "hi"}]})
         assert resp.status_code == 200
         assert router.programs["p1"].shared_prefix_tokens == 12
+        await router.client.aclose()
+    run(body())
+
+
+def test_v1_models_proxies_to_v1_path():
+    """The documented --backends format omits /v1; /v1/models must hit the
+    backend's /v1/models (raw url + "/models" 404s on a real vLLM)."""
+    async def body():
+        seen = {}
+
+        def handler(request):
+            seen["path"] = request.url.path
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={
+                    "object": "list",
+                    "data": [{"id": "m", "object": "model"}],
+                })
+            return httpx.Response(404, json={"detail": "Not Found"})
+
+        app, router = make_app(handler)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url="http://test") as client:
+            resp = await client.get("/v1/models")
+        assert seen["path"] == "/v1/models"
+        assert resp.status_code == 200
+        assert resp.json()["data"][0]["id"] == "m"
         await router.client.aclose()
     run(body())
 

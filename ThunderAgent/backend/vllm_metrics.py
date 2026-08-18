@@ -159,8 +159,8 @@ METRICS_HISTORY_SIZE = 12
 class VLLMMetricsClient(MetricsClient):
     """Client for fetching and managing metrics from a vLLM backend.
     
-    Handles HTTP communication with vLLM /metrics endpoint,
-    metrics history management, and shared_tokens calculation.
+    Handles HTTP communication with vLLM /metrics endpoint
+    and metrics history management.
     """
     
     def __init__(self, url: str):
