@@ -159,6 +159,8 @@ class MultiBackendRouter:
         self._scheduler_task: Optional[asyncio.Task] = None
         self._scheduler_stop = False
         self._scheduler_interval = scheduler_interval
+        # Event-driven wake-up for the scheduler loop (see kick_scheduler)
+        self._scheduler_wake = asyncio.Event()
         
         # Global char-to-token ratio for token estimation
         # Initial value is 5.0 (1 token ≈ 5 chars), updated with momentum after each request
@@ -959,11 +961,36 @@ class MultiBackendRouter:
     # Periodic Scheduler
     # -------------------------------------------------------------------------
 
+    def kick_scheduler(self) -> None:
+        """Wake the scheduler loop now instead of at the next tick.
+
+        Called when a request-ready program is enqueued. The fairness gate
+        may hold a new arrival behind queued ready work, but arbitration
+        belongs to _greedy_resume's ordered pass — waking it immediately
+        makes the gate cost one pass instead of up to a full tick interval,
+        while keeping its FIFO semantics: the pass considers older
+        candidates first and skips only the presently unplaceable. Kicks
+        coalesce (an Event, not a queue), and this is a no-op when the loop
+        is not running (default mode).
+        """
+        self._scheduler_wake.set()
+
     async def _scheduler_loop(self):
-        """Periodic scheduler loop: fetch metrics, run lease GC, resume, pause."""
+        """Scheduler loop: fetch metrics, run lease GC, resume, pause.
+
+        Runs every _scheduler_interval seconds, and immediately whenever
+        kick_scheduler() fires. The wake flag is cleared before the check,
+        so a kick arriving mid-check triggers exactly one follow-up pass
+        (it may be for an entry the running pass's snapshot missed).
+        """
         while not self._scheduler_stop:
             try:
-                await asyncio.sleep(self._scheduler_interval)
+                try:
+                    await asyncio.wait_for(self._scheduler_wake.wait(),
+                                           timeout=self._scheduler_interval)
+                except asyncio.TimeoutError:
+                    pass  # periodic tick
+                self._scheduler_wake.clear()
                 if self._weight_sync_active:
                     continue  # Skip scheduler tick during weight sync
                 await self._scheduled_check()
@@ -1293,6 +1320,10 @@ class MultiBackendRouter:
         tear the program down under them — only the last one out releases.
         """
         state.waiters += 1
+        # A request-ready entry just joined the queue: let the very next
+        # ordered pass place it (or whatever the gate held it behind) now,
+        # rather than taxing it the remainder of the tick interval.
+        self.kick_scheduler()
         try:
             await self._wait_for_resume(program_id, state)
         except asyncio.CancelledError:

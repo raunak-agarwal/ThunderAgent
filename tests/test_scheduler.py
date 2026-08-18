@@ -167,6 +167,58 @@ def test_cpu_queue_entry_does_not_block_new_admission_elsewhere():
     run(body())
 
 
+def test_kick_wakes_scheduler_before_tick():
+    """kick_scheduler() must trigger a scheduled pass immediately: the
+    fairness gate's cost is one ordered pass, never the tick interval."""
+    async def body():
+        router = make_router(scheduler_interval=3600)
+        ran = asyncio.Event()
+
+        async def fake_check():
+            ran.set()
+        router._scheduled_check = fake_check
+
+        await router.start()
+        router.kick_scheduler()
+        await asyncio.wait_for(ran.wait(), timeout=1.0)
+        await router.stop()
+    run(body())
+
+
+def test_queued_oversized_candidate_defers_new_arrival_one_pass_not_one_tick():
+    """Round-8 repro: a waiting-tier candidate that currently fits nowhere
+    claims every backend, so a new arrival queues behind it — but enqueueing
+    kicks the scheduler, whose ordered pass considers the elder first, skips
+    it as presently unplaceable, and places the newcomer immediately. Same
+    outcome the periodic tick would produce, without paying the interval."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000,
+                             scheduler_interval=3600)
+        for b in router.backends.values():
+            async def fetch_ok():
+                return True
+            b.metrics_client.fetch_metrics = fetch_ok
+        # 200 tokens of headroom per backend; the elder (600) fits neither.
+        add_program(router, "r0", tokens=700, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        add_program(router, "r1", tokens=700, status=ProgramStatus.REASONING,
+                    backend_url="http://backend1")
+        big = add_paused_program(router, "big", tokens=600, step_count=3,
+                                 status=ProgramStatus.REASONING)
+        await router.start()
+
+        small = router.get_or_create_program("small")
+        ok = await asyncio.wait_for(
+            router.update_program_before_request("small", small, PAYLOAD),
+            timeout=2.0)
+
+        assert ok
+        assert small.backend_url is not None
+        assert big.state == ProgramState.PAUSED  # elder skipped, not displaced
+        await router.stop()
+    run(body())
+
+
 def test_cpu_queue_entry_still_claims_its_origin():
     """The flip side: on the contested backend itself the queued CPU
     candidate keeps priority — a new program must not squeeze into the
