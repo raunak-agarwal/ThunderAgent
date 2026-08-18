@@ -59,23 +59,25 @@ There is deliberately **no prefix-dedup credit** in the formula — a prefix sha
 
 A backend is **over capacity** when `capacity_used > total_tokens_capacity`.
 
-## Scheduler Loop
+## Scheduler Loops
 
-The scheduler runs a background loop every `--scheduler-interval` seconds (default 5s):
+Scheduling runs as **two independent tasks**, so urgent placement and slow maintenance can never starve each other:
 
 ```
-_scheduled_check():                       # periodic tick
+_maintenance_loop():                      # fixed cadence: --scheduler-interval (default 5s)
   1. Fetch fresh metrics (health signal + diagnostics only; capacity comes
      from the cache config and program tracking, never from the usage gauge)
   2. Release programs whose idle lease expired (_release_expired_programs)
-  3. _reconcile()
+  3. kick_scheduler()
 
-_reconcile():                             # every wake, periodic or kicked
-  a. Resume waiting programs (_greedy_resume)
-  b. Check each backend for capacity overflow (_pause_until_safe)
+_scheduler_loop():                        # event-driven: waits for kicks
+  a. Resume waiting programs (_greedy_resume)     ┐
+  b. Pause on capacity overflow (_pause_until_safe) ┘ = _reconcile()
 ```
 
-It also **wakes immediately** whenever scheduling-relevant state changes: a request-ready program is enqueued, a program is released, a step completes (the authoritative usage may correct the estimate downward, and a marked program pauses), or weight sync exits (which re-issues any kick the loop consumed-but-skipped during the sync). A kicked wake runs **`_reconcile` only** — placement on tracked state and cached health, deliberately no network I/O, so one slow replica's metrics scrape (10s timeout) cannot delay placement everywhere. Kicks coalesce into a single event: a quiet system costs no extra passes, and a kick landing mid-pass triggers exactly one follow-up.
+The scheduler task wakes whenever scheduling-relevant state changes: a request-ready program is **enqueued**, a program is **released**, a **step completes** (the authoritative usage may correct the estimate downward, and a marked program pauses), a program is **paused/demoted** (a pass that frees capacity kicks its own follow-up, so reconcile iterates to a fixed point — work skipped earlier in the pass is placed by the next one), **weight sync exits** (re-issuing any kick consumed-but-skipped during the sync), and after **every maintenance round** (so placement also runs at least once per interval, on fresh health).
+
+`_reconcile` does **no network I/O** — placement uses tracked state and cached health, so one slow replica's metrics scrape (10s timeout) never delays placement anywhere; symmetrically, the maintenance cadence is a plain sleep that kick traffic cannot reset, so metrics refresh and lease GC run on schedule even under sustained completions. Kicks coalesce into a single event: a quiet system costs no extra passes, and a kick landing mid-pass triggers exactly one follow-up.
 
 ### Pause Logic (`_pause_until_safe`)
 
