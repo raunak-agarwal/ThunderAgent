@@ -51,16 +51,6 @@ class BackendState:
         # Key is program_id (str), value is Program object
         self._programs: Dict[str, "Program"] = {}
         
-        # Shared tokens (prefix cache savings), updated only during thrashing check
-        # = reasoning_program_tokens - vllm_actual_used_tokens
-        self.shared_tokens: int = 0
-
-        # Snapshot of the programs the current shared_tokens value was
-        # computed against: {pid: (Program object, total_tokens at snapshot)}.
-        # The credit is a joint property of exactly this set in exactly this
-        # state; see effective_shared_tokens.
-        self._shared_snapshot: Dict[str, tuple] = {}
-        
         # Future paused tokens: sum of tokens from REASONING programs marked for pause
         # These will be released when they transition to ACTING
         self.future_paused_tokens: int = 0
@@ -134,52 +124,28 @@ class BackendState:
         """Sum of tokens from all programs on this backend."""
         return sum(p.total_tokens for p in self._programs.values())
     
-    def snapshot_reasoning_programs(self) -> Dict[str, tuple]:
-        """Snapshot the current reasoning programs as {pid: (object, tokens)}.
-
-        Taken BEFORE a metrics fetch: a program registering while the fetch
-        is in flight would otherwise pair post-arrival tracked tokens with a
-        pre-arrival usage sample and mint phantom credit.
-        """
-        return {
-            pid: (p, p.total_tokens) for pid, p in self._programs.items()
-            if p.status == ProgramStatus.REASONING
-        }
-
-    def update_shared_tokens(self, snapshot: Optional[Dict[str, tuple]] = None) -> None:
-        """Update shared_tokens from latest vLLM metrics.
-
-        Call this during thrashing check to get fresh prefix cache savings.
-        Pass the snapshot taken before the metrics fetch began; without one,
-        the current reasoning programs are snapshotted now.
-        """
-        if snapshot is None:
-            snapshot = self.snapshot_reasoning_programs()
-        tracked = sum(tokens for _, tokens in snapshot.values())
-        self.shared_tokens = self.metrics_client.calculate_shared_tokens(tracked)
-        self._shared_snapshot = snapshot
-
     @property
-    def effective_shared_tokens(self) -> int:
-        """Prefix-savings credit, valid only while its snapshot is intact.
+    def shared_tokens(self) -> int:
+        """Prefix-dedup capacity credit: engine-attested cross-program sharing.
 
-        The credit is a joint property of the exact contributor set: two 9K
-        programs sharing an 8K prefix earn 8K of credit *together* — after
-        one releases, the survivor alone deduplicates nothing, so no scalar
-        apportioning is safe. The credit is therefore invalidated whenever
-        any snapshot member was released (or its id reused — object identity
-        check), left REASONING, or shrank below its snapshot token count.
-        Growth is tolerated: new tokens are counted in full by the capacity
-        model while the credit stays fixed, which errs toward
-        under-admission. Programs that arrived after the snapshot never add
-        credit. A fresh fetch (every tick) re-earns the credit."""
-        for pid, (program, tokens) in self._shared_snapshot.items():
-            current = self._programs.get(pid)
-            if (current is not program
-                    or current.status != ProgramStatus.REASONING
-                    or current.total_tokens < tokens):
-                return 0
-        return self.shared_tokens
+        Sum over resident REASONING programs of the cached_tokens the engine
+        reported on each program's FIRST request (clamped to the program's
+        current total). A first request has no history of its own to hit, so
+        those cached tokens can only be other programs' resident KV — per
+        program, attributable, and only ever recorded after the engine
+        actually served the prefix from cache (no prefill lag). A live sum:
+        the credit dies with its program, with nothing to invalidate or
+        resurrect. Deliberately a lower bound — cross-sharing that appears
+        after a program's first step is invisible. Never inferred from the
+        global usage gauge, which cannot distinguish deduplication from
+        not-yet-resident prefill (a single program would mint credit against
+        itself while its prompt is still being prefilled).
+        """
+        return sum(
+            min(p.shared_prefix_tokens, p.total_tokens)
+            for p in self._programs.values()
+            if p.status == ProgramStatus.REASONING and p.shared_prefix_tokens > 0
+        )
 
     @property
     def marked_program_count(self) -> int:
@@ -199,24 +165,22 @@ class BackendState:
     
     def has_capacity(self, extra_tokens: int = 0, extra_count: int = 0) -> bool:
         """Check if adding extra tokens/programs would exceed capacity.
-        
-        Uses cached shared_tokens (updated during thrashing check).
+
         Constraint: active_tokens - shared_tokens + buffer <= total_capacity
         where buffer = (active_count + extra_count) * BUFFER_PER_PROGRAM
         """
         if not self.cache_config:
             return True  # No config, assume ok
-        
+
         tokens = self.active_program_tokens + extra_tokens
         count = self.active_program_count + extra_count
         buffer = count * BUFFER_PER_PROGRAM
-        required = tokens - self.effective_shared_tokens + buffer
+        required = tokens - self.shared_tokens + buffer
         return required <= self.cache_config.total_tokens_capacity
     
     def capacity_overflow(self, include_future_release: bool = False) -> int:
         """Return how many tokens we're over capacity (0 if within capacity).
-        
-        Uses cached shared_tokens (updated during thrashing check).
+
         Formula: active_tokens - shared_tokens + buffer - capacity
         where buffer = active_count * BUFFER_PER_PROGRAM
         
@@ -230,21 +194,18 @@ class BackendState:
         if not self.cache_config:
             return 0
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        required = self.active_program_tokens - self.effective_shared_tokens + buffer
+        required = self.active_program_tokens - self.shared_tokens + buffer
         if include_future_release:
             required -= self.future_paused_tokens + self.marked_program_count * BUFFER_PER_PROGRAM
         overflow = required - self.cache_config.total_tokens_capacity
         return max(0, overflow)
     
     def remaining_capacity(self) -> int:
-        """Return remaining capacity for new programs (can be negative if over capacity).
-        
-        Uses cached shared_tokens (updated during thrashing check).
-        """
+        """Return remaining capacity for new programs (can be negative if over capacity)."""
         if not self.cache_config:
             return float('inf')
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        used = self.active_program_tokens - self.effective_shared_tokens + buffer
+        used = self.active_program_tokens - self.shared_tokens + buffer
         return self.cache_config.total_tokens_capacity - used
 
     def remaining_capacity_with_decay(self) -> int:
@@ -266,7 +227,7 @@ class BackendState:
                 acting_decayed += p.total_tokens * (2.0 ** (-t / self.acting_token_halflife))
         effective_tokens = int(self.reasoning_program_tokens + acting_decayed)
         buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        used = effective_tokens - self.effective_shared_tokens + buffer
+        used = effective_tokens - self.shared_tokens + buffer
         return self.cache_config.total_tokens_capacity - used
 
     # -------------------------------------------------------------------------
@@ -324,7 +285,6 @@ class BackendState:
             "paused_program_count": paused_program_count,
             "future_paused_tokens": self.future_paused_tokens,
             "shared_tokens": self.shared_tokens,
-            "effective_shared_tokens": self.effective_shared_tokens,
             "buffer_per_program": BUFFER_PER_PROGRAM,
             "capacity_overflow": self.capacity_overflow(),
         }

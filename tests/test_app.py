@@ -73,6 +73,27 @@ def test_successful_request_transitions_to_acting_with_real_usage():
     run(body())
 
 
+def test_first_request_cached_tokens_recorded_as_shared_prefix():
+    """cached_tokens from the response's prompt_tokens_details must reach the
+    program on its first request — it is the engine-attested cross-program
+    prefix sharing that feeds the backend's capacity credit."""
+    async def body():
+        def handler(request):
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "done"}}],
+                "usage": {"total_tokens": 30, "prompt_tokens": 20, "completion_tokens": 10,
+                          "prompt_tokens_details": {"cached_tokens": 12}},
+            })
+
+        app, router = make_app(handler)
+        resp = await post_chat(app, {"program_id": "p1",
+                                     "messages": [{"role": "user", "content": "hi"}]})
+        assert resp.status_code == 200
+        assert router.programs["p1"].shared_prefix_tokens == 12
+        await router.client.aclose()
+    run(body())
+
+
 def test_backend_error_does_not_leak_reasoning_program():
     """Regression: a 4xx/5xx response used to leave the program in REASONING
     forever, where it never decays and permanently holds capacity."""

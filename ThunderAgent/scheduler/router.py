@@ -553,21 +553,30 @@ class MultiBackendRouter:
         return True
 
     def update_program_after_request(
-        self, program_id: str, state: Program, total_tokens: int, prompt_tokens: int = 0
+        self, program_id: str, state: Program, total_tokens: int, prompt_tokens: int = 0,
+        cached_tokens: Optional[int] = None,
     ) -> None:
         """Update program state after receiving response from vLLM.
-        
+
         Transitions to ACTING (off GPU, executing tool).
         Updates token counts. If marked for pause, pause immediately.
         Also updates the global char_to_token_ratio for future token estimation.
-        
+
         Args:
             program_id: The program ID
             state: The program state
             total_tokens: Total tokens from vLLM response (prompt + completion)
             prompt_tokens: Prompt/prefill tokens from vLLM response
+            cached_tokens: Prefix-cache hits reported for this request's prompt
         """
         state.last_activity = time.time()
+
+        # First-request cache hits are attributable cross-program sharing —
+        # the program has no history of its own to hit — and feed the
+        # backend's prefix-dedup capacity credit. Later steps are dominated
+        # by self-reuse of the program's own context and never update this.
+        if state.step_count == 1 and cached_tokens:
+            state.shared_prefix_tokens = int(cached_tokens)
 
         # Update global char_to_token_ratio based on actual prefill
         # ratio = context_len / prompt_tokens (chars per token)
@@ -923,7 +932,7 @@ class MultiBackendRouter:
     # -------------------------------------------------------------------------
 
     async def _scheduler_loop(self):
-        """Periodic scheduler loop: check thrashing, update shared_tokens, resume."""
+        """Periodic scheduler loop: fetch metrics, run lease GC, resume, pause."""
         while not self._scheduler_stop:
             try:
                 await asyncio.sleep(self._scheduler_interval)
@@ -948,22 +957,15 @@ class MultiBackendRouter:
 
     async def _scheduled_check(self):
         """Periodic check: resume waiting programs, enforce capacity, update metrics."""
-        # Step 1: Fetch fresh metrics and refresh prefix-cache savings.
-        # shared_tokens corrects the capacity model for prefix dedup: vLLM
-        # stores a prefix shared by N programs once, while our per-program sum
-        # counts it N times. Without this refresh it stays 0 and the router
-        # systematically under-admits.
-        # Recompute only on a successful fetch: pairing current program tokens
-        # with a stale usage sample inflates the savings as new tokens arrive,
-        # masking real capacity pressure. On failure the previous value is
-        # kept, which errs toward under-admission. The contributor snapshot
-        # is taken BEFORE the fetch: a program registering during the await
-        # would otherwise pair post-arrival tracked tokens with a
-        # pre-arrival usage sample and mint phantom credit.
+        # Step 1: Fetch fresh metrics (health signal + diagnostics). The
+        # prefix-dedup credit is NOT derived from the usage gauge:
+        # tracked-minus-resident cannot distinguish deduplication from
+        # not-yet-prefilled lag (a 9K program sampled before its prefill
+        # lands would mint 9K of phantom credit and over-admit). Credit is
+        # summed live from engine-attested per-program cached_tokens instead
+        # — see BackendState.shared_tokens.
         for backend in self.backends.values():
-            snapshot = backend.snapshot_reasoning_programs()
-            if await backend.fetch_metrics():
-                backend.update_shared_tokens(snapshot)
+            await backend.fetch_metrics()
 
         # Step 2: Release programs whose idle lease has expired
         if self.program_lease_seconds > 0:
@@ -1067,9 +1069,14 @@ class MultiBackendRouter:
         programs; within each group, victim-policy order (least idle or
         smallest first).
 
-        Placement per candidate: its origin backend when CPU-tier and the
-        origin has room (affinity — the KV plausibly still lives in that
-        node's DRAM), else the backend with the most remaining capacity.
+        Placement (MORI §4.3.1 — CPU promotions preserve replica affinity):
+        a CPU-tier candidate is placed ONLY on its origin backend — directly,
+        or by an origin-local swap. If the origin cannot be made to fit, the
+        candidate is reclassified to the waiting tier (its DRAM copy is
+        useless anywhere else, so affinity and top priority are forfeited)
+        and takes the cross-replica path below with the waiting group.
+        Waiting-tier and new candidates go to the backend with the most
+        remaining capacity, then (idleness policy) a swap on any backend.
         Selection and placement are a single pass: a candidate that fits
         nowhere is skipped without consuming any budget, so it can never
         block later, smaller candidates (an aggregate preselection could).
@@ -1110,44 +1117,64 @@ class MultiBackendRouter:
 
             resumed_count = 0
             cpu_resumed = waiting_resumed = new_resumed = 0
-            for state, info in cpu_ready + waiting_ready + new_group:
+
+            def _place(state: Program, target: BackendState) -> None:
+                self.global_waiting_queue.pop(state.program_id, None)
+                self._resume_program(state, target_backend=target)
+
+            # --- CPU-tier candidates: origin only (direct, then swap) ---
+            for state, info in cpu_ready:
                 required = state.total_tokens + BUFFER_PER_PROGRAM
                 target: Optional[BackendState] = None
-
-                # Affinity first (CPU tier only): spilled and new programs
-                # have no resident KV anywhere, so most-free placement wins.
-                if info.tier == "cpu" and info.origin_backend is not None:
-                    origin = self.backends.get(info.origin_backend)
-                    if (origin is not None and origin.healthy and origin.cache_config
-                            and self._resume_capacity(origin) >= required):
+                origin = (self.backends.get(info.origin_backend)
+                          if info.origin_backend else None)
+                if origin is not None and origin.healthy and origin.cache_config:
+                    if self._resume_capacity(origin) >= required:
                         target = origin
+                    elif self.victim_policy == "idleness":
+                        # Origin-local swap. Remove the candidate from the
+                        # pool BEFORE admitting swap victims: its own CPU
+                        # reservation must not count against the DRAM budget
+                        # while it is leaving, or the victim's admission is
+                        # judged against the very cache being promoted.
+                        self.global_waiting_queue.pop(state.program_id, None)
+                        target = self._demote_to_fit(state, required, now, [origin])
+                        if target is None:
+                            self.global_waiting_queue[state.program_id] = info
                 if target is None:
-                    best = max(self._healthy_backends(), key=self._resume_capacity)
+                    # The origin cannot be made to fit (or is gone): migrating
+                    # abandons the DRAM copy, so this is a waiting-class move —
+                    # reclassify, losing affinity and top priority, and let the
+                    # cross-replica pass below handle it (at the group's tail).
+                    info.tier = "waiting"
+                    info.origin_backend = None
+                    state.origin_backend = None
+                    waiting_ready.append((state, info))
+                    continue
+                _place(state, target)
+                resumed_count += 1
+                cpu_resumed += 1
+
+            # --- Waiting-tier and new candidates: cross-replica ---
+            for state, info in waiting_ready + new_group:
+                required = state.total_tokens + BUFFER_PER_PROGRAM
+                target = None
+                healthy = self._healthy_backends()
+                if healthy:
+                    best = max(healthy, key=self._resume_capacity)
                     if self._resume_capacity(best) >= required:
                         target = best
                 if target is None and self.victim_policy == "idleness":
-                    # Swap is idleness-mode only: its eligibility rule is the
-                    # strict ι comparison; under the size policy, decay is
-                    # the paper's mechanism for exactly-full backends.
-                    # Remove the candidate from the pool BEFORE admitting
-                    # swap victims: its own CPU reservation must not count
-                    # against the DRAM budget while it is leaving, or the
-                    # victim's admission is judged against a load that
-                    # includes the very cache being promoted.
                     self.global_waiting_queue.pop(state.program_id, None)
-                    target = self._demote_to_fit(state, info, required, now)
+                    target = self._demote_to_fit(state, required, now, healthy)
                     if target is None:
                         self.global_waiting_queue[state.program_id] = info
                 if target is None:
                     continue  # fits nowhere; never blocks later candidates
-
-                self.global_waiting_queue.pop(state.program_id, None)
-                self._resume_program(state, target_backend=target)
+                _place(state, target)
                 resumed_count += 1
                 if state.step_count == 1:
                     new_resumed += 1
-                elif info.tier == "cpu":
-                    cpu_resumed += 1
                 else:
                     waiting_resumed += 1
 
@@ -1158,16 +1185,20 @@ class MultiBackendRouter:
                 )
 
     def _demote_to_fit(
-        self, candidate: Program, info: PausedInfo, required_tokens: int, now: float,
+        self, candidate: Program, required_tokens: int, now: float,
+        backends: List[BackendState],
     ) -> Optional[BackendState]:
         """MORI swap: make room for a request-ready candidate by pausing
         ACTING residents strictly more idle than it (most idle first).
 
         Called only under the idleness victim policy — the eligibility rule
         is inherently ι-based; under the size policy decay is the paper's
-        mechanism. The caller must remove the candidate from the paused pool
-        first, so its CPU reservation does not count against the DRAM budget
-        when victims are admitted.
+        mechanism. The caller restricts `backends`: a CPU-tier candidate may
+        only swap on its origin (replica affinity, MORI §4.3.1), while
+        waiting/new candidates may swap anywhere. The caller must also
+        remove the candidate from the paused pool first, so its CPU
+        reservation does not count against the DRAM budget when victims are
+        admitted.
 
         Strict inequality makes the swap thrash-free: a displaced program is
         paused-ACTING, hence not request-ready, so it cannot turn around and
@@ -1178,11 +1209,6 @@ class MultiBackendRouter:
         from ..backend.state import BUFFER_PER_PROGRAM
 
         candidate_idleness = candidate.idleness(now)
-        backends = self._healthy_backends()
-        # Keep affinity when swapping too: try the CPU-tier origin first.
-        if info.tier == "cpu" and info.origin_backend is not None:
-            backends.sort(key=lambda b: b.url != info.origin_backend)
-
         for backend in backends:
             victims = [
                 (pid, s) for pid, s in self.programs.items()

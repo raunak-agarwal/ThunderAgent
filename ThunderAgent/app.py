@@ -107,6 +107,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
                 program_state,
                 total_tokens if total_tokens is not None else program_state.total_tokens,
                 prompt_tokens or 0,
+                cached_tokens=cached_tokens,
             )
             # Profile: record request end with KV cache info
             if program_state.profile:

@@ -224,24 +224,6 @@ class SkyRLMetricsClient(MetricsClient):
             self.healthy = False
             return False
 
-    # -------------------------------------------------------------------------
-    # Calculations
-    # -------------------------------------------------------------------------
-
-    def calculate_shared_tokens(self, reasoning_program_tokens: int) -> int:
-        """Calculate shared tokens (prefix cache savings).
-
-        Uses average KV cache usage percentage across all engines.
-        """
-        if not self.latest_metrics or not self.cache_config:
-            return 0
-        # kv_cache_usage_perc is 0-100 scale
-        vllm_actual_used = int(
-            (self.latest_metrics.kv_cache_usage_perc / 100.0)
-            * self.cache_config.total_tokens_capacity
-        )
-        return max(0, reasoning_program_tokens - vllm_actual_used)
-
     def to_dict(self) -> dict:
         result = {
             "healthy": self.healthy,

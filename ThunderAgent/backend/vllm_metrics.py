@@ -287,29 +287,6 @@ class VLLMMetricsClient(MetricsClient):
             self.healthy = False
             return False
     
-    # -------------------------------------------------------------------------
-    # Calculations
-    # -------------------------------------------------------------------------
-    
-    def calculate_shared_tokens(self, reasoning_program_tokens: int) -> int:
-        """Calculate shared tokens (prefix cache savings).
-        
-        shared_tokens = reasoning_program_tokens - vllm_actual_used_tokens
-        
-        Args:
-            reasoning_program_tokens: Current total tokens from REASONING programs
-        
-        Returns:
-            Shared tokens (0 if no metrics available or negative)
-        """
-        if not self.latest_metrics or not self.cache_config:
-            return 0
-        vllm_actual_used = int(
-            self.latest_metrics.kv_cache_usage_perc 
-            * self.cache_config.total_tokens_capacity
-        )
-        return max(0, reasoning_program_tokens - vllm_actual_used)
-    
     def to_dict(self) -> dict:
         """Convert metrics state to dict for API response."""
         result = {

@@ -41,9 +41,5 @@ class MetricsClient(ABC):
         """Fetch cache configuration from backend."""
 
     @abstractmethod
-    def calculate_shared_tokens(self, reasoning_program_tokens: int) -> int:
-        """Calculate shared tokens (prefix cache savings)."""
-
-    @abstractmethod
     def to_dict(self) -> dict:
         """Serialize metrics client state for API response."""

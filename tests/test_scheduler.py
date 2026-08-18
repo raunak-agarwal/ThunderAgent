@@ -656,6 +656,9 @@ def test_resume_prefers_origin_backend_when_it_fits():
 
 
 def test_resume_migrates_when_origin_backend_lacks_capacity():
+    """When the origin cannot be made to fit, migration happens as a
+    waiting-class move: the DRAM copy is useless elsewhere, so the candidate
+    is reclassified (affinity and priority forfeited) and lands most-free."""
     async def body():
         router = make_router(num_backends=2, capacity=1_000)
         add_program(router, "hog", tokens=900, status=ProgramStatus.REASONING,
@@ -668,6 +671,62 @@ def test_resume_migrates_when_origin_backend_lacks_capacity():
 
         assert p.state == ProgramState.ACTIVE
         assert p.backend_url == "http://backend1"
+        await router.client.aclose()
+    run(body())
+
+
+def test_cpu_candidate_swaps_on_origin_before_migrating():
+    """MORI §4.3.1: CPU promotions preserve replica affinity. A CPU-tier
+    candidate whose origin holds a more-idle ACTING victim must displace it
+    and stay on its origin — not migrate to an empty replica and abandon its
+    warm DRAM copy for a full re-prefill."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000,
+                             use_acting_token_decay=False,
+                             victim_policy="idleness")
+        url = "http://backend0"
+        victim = add_program(router, "victim", tokens=900, status=ProgramStatus.ACTING,
+                             backend_url=url, acting_age=300.0)
+        victim.step_windows.append([1.0, 10.0])  # idle resident on the origin
+        p = add_paused_program(router, "p", tokens=700, step_count=3,
+                               status=ProgramStatus.REASONING,
+                               origin_backend=url)  # CPU tier; backend1 is empty
+        p.step_windows.append([10.0, 0.5])
+
+        await router._greedy_resume()
+
+        assert p.state == ProgramState.ACTIVE
+        assert p.backend_url == url  # origin, not the empty backend1
+        assert victim.state == ProgramState.PAUSED
+        assert not router.backends["http://backend1"]._programs
+        await router.client.aclose()
+    run(body())
+
+
+def test_cpu_candidate_reclassified_to_waiting_when_origin_cannot_fit():
+    """If neither direct placement nor an origin-local swap can fit the
+    candidate on its origin, it loses CPU residency: tier, affinity, and top
+    priority all downgrade to waiting before any cross-replica attempt."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000,
+                             use_acting_token_decay=False,
+                             victim_policy="idleness")
+        # Both backends full of REASONING hogs (not swap victims).
+        add_program(router, "hog0", tokens=900, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        add_program(router, "hog1", tokens=900, status=ProgramStatus.REASONING,
+                    backend_url="http://backend1")
+        p = add_paused_program(router, "p", tokens=700, step_count=3,
+                               status=ProgramStatus.REASONING,
+                               origin_backend="http://backend0")
+
+        await router._greedy_resume()
+
+        assert p.state == ProgramState.PAUSED
+        entry = router.global_waiting_queue["p"]
+        assert entry.tier == "waiting"
+        assert entry.origin_backend is None
+        assert p.origin_backend is None
         await router.client.aclose()
     run(body())
 
@@ -709,33 +768,101 @@ def test_step_windows_recorded_across_request_cycle():
 
 
 # -----------------------------------------------------------------------------
-# Prefix-cache savings (shared_tokens)
+# Prefix-cache savings (shared_tokens): engine-attested, per-program credit.
+# Never inferred from the global usage gauge — tracked-minus-resident cannot
+# distinguish deduplication from not-yet-prefilled lag.
 # -----------------------------------------------------------------------------
 
-def test_shared_tokens_refreshed_by_scheduler_and_expands_capacity():
+def test_first_request_cached_tokens_become_shared_credit():
+    """cached_tokens on a program's FIRST request has no self-history to hit:
+    it is attributable cross-program sharing and expands capacity while the
+    program is resident and REASONING."""
+    async def body():
+        router = make_router()  # capacity 10_000
+        backend = router.backends["http://backend0"]
+        state = add_program(router, "p", tokens=0, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+        await router.update_program_before_request("p", state, PAYLOAD)  # step 1
+        router.update_program_after_request("p", state, total_tokens=5_000,
+                                            prompt_tokens=4_500, cached_tokens=3_000)
+        assert state.shared_prefix_tokens == 3_000
+
+        # Credit counts while the program is back on the GPU reasoning.
+        await router.update_program_before_request("p", state, PAYLOAD)
+        state.total_tokens = 5_000
+        assert backend.shared_tokens == 3_000
+        assert backend.remaining_capacity() == 10_000 - (5_000 + 100) + 3_000
+        await router.client.aclose()
+    run(body())
+
+
+def test_later_step_cached_tokens_earn_no_credit():
+    """A single program cannot deduplicate against itself: step-2+ cache hits
+    are dominated by self-reuse of its own prior context and must not mint
+    capacity credit."""
+    async def body():
+        router = make_router()
+        backend = router.backends["http://backend0"]
+        state = add_program(router, "p", tokens=0, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+        state.step_count = 2  # not its first request
+        router.update_program_after_request("p", state, total_tokens=5_000,
+                                            prompt_tokens=4_500, cached_tokens=4_500)
+        assert state.shared_prefix_tokens == 0
+        assert backend.shared_tokens == 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_unresident_prefill_earns_no_credit():
+    """A 9K program registered before its prefill lands in the engine must
+    not create 9K of 'savings' (usage-gauge inference did exactly that and
+    admitted a second unrelated 9K request into a 10K backend)."""
     async def body():
         from ThunderAgent.backend.vllm_metrics import VLLMMetrics
 
-        router = make_router()
+        router = make_router()  # capacity 10_000
         backend = router.backends["http://backend0"]
-        add_program(router, "r1", tokens=5_000, status=ProgramStatus.REASONING,
+        add_program(router, "p", tokens=9_000, status=ProgramStatus.REASONING,
                     backend_url="http://backend0")
-        # vLLM reports only 20% of the 10k pool actually resident (prefix
-        # dedup): 2000 tokens vs the 5000 we track for this program.
+        # Engine sample taken before the prefill is resident: usage = 0.
         backend.metrics_client.metrics_history.append(
-            VLLMMetrics(kv_cache_usage_perc=0.2, timestamp=time.time()))
+            VLLMMetrics(kv_cache_usage_perc=0.0, timestamp=time.time()))
 
         async def fetch_ok():
             return True
-        backend.metrics_client.fetch_metrics = fetch_ok  # savings refresh on success
-
-        assert backend.shared_tokens == 0
-        before = backend.remaining_capacity()
-
+        backend.metrics_client.fetch_metrics = fetch_ok
         await router._scheduled_check()
 
-        assert backend.shared_tokens == 3_000  # 5000 tracked - 2000 resident
-        assert backend.remaining_capacity() == before + 3_000
+        assert backend.shared_tokens == 0
+        assert backend.remaining_capacity() == 10_000 - (9_000 + 100)
+        assert router._select_backend_for_new_program(9_000) is None
+        await router.client.aclose()
+    run(body())
+
+
+def test_shared_credit_dies_with_its_program_and_is_clamped():
+    """The credit is a live per-program sum: it is clamped to the program's
+    current total (a shrunken context cannot credit more than it occupies)
+    and vanishes on release — nothing to invalidate or resurrect."""
+    async def body():
+        router = make_router()
+        backend = router.backends["http://backend0"]
+        state = add_program(router, "p", tokens=5_000, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+        state.step_count = 1
+        state.shared_prefix_tokens = 3_000
+        assert backend.shared_tokens == 3_000
+
+        state.total_tokens = 2_000  # shrank below the credited prefix
+        assert backend.shared_tokens == 2_000  # clamped
+
+        state.status = ProgramStatus.ACTING  # off-GPU: no reasoning credit
+        assert backend.shared_tokens == 0
+
+        state.status = ProgramStatus.REASONING
+        await router.release_program("p")
+        assert backend.shared_tokens == 0
         await router.client.aclose()
     run(body())
 
@@ -779,162 +906,6 @@ def test_actual_usage_corrects_estimate_for_last_request():
         router.update_program_after_request("p", state, total_tokens=25, prompt_tokens=20)
         assert state.total_tokens == 25  # exact, not max(33, 25)
         assert state.status == ProgramStatus.ACTING
-        await router.client.aclose()
-    run(body())
-
-
-def test_shared_tokens_not_recomputed_from_stale_metrics():
-    """A failed metrics fetch must not pair fresh program tokens with an old
-    usage sample — that reports phantom savings that grow with every arriving
-    token and can mask real capacity pressure."""
-    async def body():
-        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
-
-        router = make_router()
-        backend = router.backends["http://backend0"]
-        add_program(router, "r1", tokens=2_000, status=ProgramStatus.REASONING,
-                    backend_url="http://backend0")
-        backend.metrics_client.metrics_history.append(
-            VLLMMetrics(kv_cache_usage_perc=0.1, timestamp=time.time()))
-
-        async def fetch_ok():
-            return True
-
-        async def fetch_fail():
-            return False
-
-        backend.metrics_client.fetch_metrics = fetch_ok
-        await router._scheduled_check()
-        assert backend.shared_tokens == 1_000  # 2000 tracked - 1000 resident
-
-        # 18k new reasoning tokens arrive, then the backend stops answering.
-        # Recomputing against the stale 10%-usage sample would report ~19k of
-        # phantom savings; the previous value must be kept instead.
-        add_program(router, "r2", tokens=18_000, status=ProgramStatus.REASONING,
-                    backend_url="http://backend0")
-        backend.metrics_client.fetch_metrics = fetch_fail
-        await router._scheduled_check()
-        assert backend.shared_tokens == 1_000
-        await router.client.aclose()
-    run(body())
-
-
-def test_shared_tokens_credit_dies_with_contributing_programs():
-    """The cached savings credit was earned by specific reasoning programs;
-    once they release, capacity must not keep subtracting it — or unrelated
-    work is admitted beyond physical capacity until the next metrics fetch."""
-    async def body():
-        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
-
-        router = make_router()  # capacity 10_000
-        backend = router.backends["http://backend0"]
-        add_program(router, "old", tokens=9_000, status=ProgramStatus.REASONING,
-                    backend_url="http://backend0")
-        backend.metrics_client.metrics_history.append(
-            VLLMMetrics(kv_cache_usage_perc=0.1, timestamp=time.time()))
-        backend.update_shared_tokens()
-        assert backend.shared_tokens == 8_000  # 9000 tracked - 1000 resident
-
-        await router.release_program("old")
-
-        # Credit clamped to the still-reasoning tokens of its contributors
-        # (now none): a 14,809-token request must see only the physical
-        # 10,000, not 18,000.
-        assert backend.remaining_capacity() == 10_000
-        assert router._select_backend_for_new_program(14_809) is None
-
-        # An unrelated later arrival must not resurrect the departed
-        # program's credit (an aggregate clamp would re-activate all 8,000
-        # and admit another 8K into the full backend).
-        add_program(router, "unrelated", tokens=9_000, status=ProgramStatus.REASONING,
-                    backend_url="http://backend0")
-        assert backend.effective_shared_tokens == 0
-        assert router._select_backend_for_new_program(8_000) is None
-        await router.client.aclose()
-    run(body())
-
-
-def test_shared_credit_invalidated_when_any_contributor_leaves():
-    """The credit is a joint property of the exact contributor set: two 9K
-    programs sharing an 8K prefix earn 8K together, but the survivor alone
-    deduplicates nothing — the departure of any member kills the credit, or
-    the survivor's retained 8K admits unrelated work past physical capacity."""
-    async def body():
-        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
-
-        router = make_router()  # capacity 10_000
-        backend = router.backends["http://backend0"]
-        add_program(router, "a", tokens=9_000, status=ProgramStatus.REASONING,
-                    backend_url="http://backend0")
-        add_program(router, "b", tokens=9_000, status=ProgramStatus.REASONING,
-                    backend_url="http://backend0")
-        backend.metrics_client.metrics_history.append(
-            VLLMMetrics(kv_cache_usage_perc=1.0, timestamp=time.time()))
-        backend.update_shared_tokens()
-        assert backend.shared_tokens == 8_000  # 18000 tracked - 10000 resident
-        assert backend.effective_shared_tokens == 8_000
-
-        await router.release_program("a")
-
-        assert backend.effective_shared_tokens == 0
-        assert router._select_backend_for_new_program(8_000) is None
-        await router.client.aclose()
-    run(body())
-
-
-def test_shared_credit_not_minted_for_arrival_during_fetch():
-    """The contributor snapshot is taken before the metrics fetch begins: a
-    program registering while the fetch is in flight must not be paired with
-    the pre-arrival usage sample (its full context would read as savings)."""
-    async def body():
-        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
-
-        router = make_router()
-        backend = router.backends["http://backend0"]
-        backend.metrics_client.metrics_history.append(
-            VLLMMetrics(kv_cache_usage_perc=0.0, timestamp=time.time()))
-
-        async def fetch_and_register():
-            # A 9K request lands mid-fetch, after the engine sample was taken.
-            add_program(router, "late", tokens=9_000, status=ProgramStatus.REASONING,
-                        backend_url="http://backend0")
-            return True
-
-        backend.metrics_client.fetch_metrics = fetch_and_register
-        await router._scheduled_check()
-
-        assert backend.shared_tokens == 0  # not 9,000 phantom credit
-        assert backend.effective_shared_tokens == 0
-        await router.client.aclose()
-    run(body())
-
-
-def test_shared_credit_tolerates_growth_but_not_shrink_or_status_change():
-    """Contributor token growth keeps the credit valid (the new tokens are
-    counted in full while the credit stays fixed — conservative); a shrink
-    or a phase change invalidates it until the next successful fetch."""
-    async def body():
-        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
-
-        router = make_router()
-        backend = router.backends["http://backend0"]
-        r1 = add_program(router, "r1", tokens=2_000, status=ProgramStatus.REASONING,
-                         backend_url="http://backend0")
-        backend.metrics_client.metrics_history.append(
-            VLLMMetrics(kv_cache_usage_perc=0.1, timestamp=time.time()))
-        backend.update_shared_tokens()
-        assert backend.effective_shared_tokens == 1_000  # 2000 - 1000 resident
-
-        r1.total_tokens = 2_500  # streaming growth: still safe
-        assert backend.effective_shared_tokens == 1_000
-
-        r1.total_tokens = 1_500  # authoritative shrink: invalidate
-        assert backend.effective_shared_tokens == 0
-
-        r1.total_tokens = 2_500  # intact again
-        assert backend.effective_shared_tokens == 1_000
-        r1.status = ProgramStatus.ACTING  # phase change: invalidate
-        assert backend.effective_shared_tokens == 0
         await router.client.aclose()
     run(body())
 

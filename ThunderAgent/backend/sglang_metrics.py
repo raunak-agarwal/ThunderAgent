@@ -247,21 +247,6 @@ class SGLangMetricsClient(MetricsClient):
             self.healthy = False
             return False
 
-    # ---------------------------------------------------------------------
-    # Calculations
-    # ---------------------------------------------------------------------
-
-    def calculate_shared_tokens(self, reasoning_program_tokens: int) -> int:
-        """Calculate shared tokens from token usage.
-
-        shared_tokens = reasoning_program_tokens - used_tokens
-        used_tokens = token_usage * total_tokens_capacity
-        """
-        if not self.latest_metrics or not self.cache_config:
-            return 0
-        used_tokens = int(self.latest_metrics.token_usage * self.cache_config.total_tokens_capacity)
-        return max(0, reasoning_program_tokens - used_tokens)
-
     def to_dict(self) -> dict:
         """Convert metrics state to dict for API response."""
         result = {
