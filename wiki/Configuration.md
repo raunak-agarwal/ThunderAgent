@@ -23,7 +23,7 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 | `--victim-policy` | `size` | Pause/resume ordering: `size` (smallest context first) or `idleness` (MORI-style, see [Scheduler](Scheduler.md)) |
 | `--program-lease-seconds` | `0` (disabled) | Auto-release programs after this much inactivity. Off by default -- programs persist until released, so long tool/human waits are safe; `thunderagent_serve.py` opts in at 1800s. Works in both router modes; never fires while a request is in flight or queued |
 | `--in-flight-tracking` | disabled | Transition to ACTING only when a program's last concurrent request finishes (the in-flight counter itself is always maintained). Fixes only the phase transition -- capacity still tracks the largest branch, not the prefix+suffixes sum, so subagents should use their own `program_id` |
-| `--cpu-cache-tokens` | `0` (unbounded) | Modeled per-backend CPU DRAM budget in tokens (set to LMCache's `max_local_cpu_size`). Demoted programs keep origin affinity and top resume priority while among the newest within budget; older entries spill to the discarded waiting tier (most-free placement, re-prefill). `0` keeps affinity for every demoted program |
+| `--cpu-cache-tokens` | `0` (no CPU tier) | Modeled per-backend CPU DRAM budget **in tokens** -- LMCache's `max_local_cpu_size` is GiB, so convert: `tokens ≈ GiB × 2³⁰ / (2 × num_layers × num_kv_heads × head_dim × dtype_bytes)`. A demotion enters the CPU tier only if it fits (MORI §4.3.1, residents win) and then keeps origin affinity and top resume priority; denied demotions are discarded to the waiting tier. `0` models no offloading: every demotion is discarded |
 
 ## Router Modes
 

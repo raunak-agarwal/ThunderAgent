@@ -53,7 +53,7 @@ Where:
 - **reasoning_tokens**: Sum of `total_tokens` across all `REASONING` programs on the backend
 - **acting_tokens**: Sum of `total_tokens` across all `ACTING` programs on the backend
 - **acting_token_weight**: Configurable weight (default 1.0) for acting programs. Lower values assume acting programs' KV cache will be evicted before they return.
-- **shared_tokens**: Prefix cache savings (difference between program-tracked tokens and actual vLLM KV-cache usage). Clamped at read time to the still-reasoning tokens of the specific programs it was computed against, so the credit deflates as its contributors release or go ACTING — and unrelated later arrivals cannot resurrect it
+- **shared_tokens**: Prefix cache savings (difference between program-tracked tokens and actual vLLM KV-cache usage). The credit is a joint property of the exact contributor snapshot it was computed against (taken *before* the metrics fetch begins): it is invalidated whenever any snapshot member is released, leaves REASONING, or shrinks below its snapshot token count — contributor growth is tolerated (conservative), and programs arriving after the snapshot never add credit. A fresh fetch each tick re-earns it
 - **buffer**: `BUFFER_PER_PROGRAM (100)` tokens reserved per active program for decode headroom
 
 A backend is **over capacity** when `capacity_used > total_tokens_capacity`.
@@ -64,9 +64,10 @@ The scheduler runs a background loop every `--scheduler-interval` seconds (defau
 
 ```
 _scheduled_check():
-  1. Fetch fresh metrics; on success refresh shared_tokens (a failed fetch
-     keeps the previous value — recomputing against a stale usage sample
-     would report phantom savings)
+  1. Snapshot each backend's reasoning programs, fetch fresh metrics, and on
+     success refresh shared_tokens against the pre-fetch snapshot (a failed
+     fetch keeps the previous value; a program arriving mid-fetch would
+     otherwise pair with a pre-arrival usage sample and mint phantom savings)
   2. Release programs whose idle lease expired (_release_expired_programs)
   3. Resume waiting programs (_greedy_resume)
   4. Check each backend for capacity overflow (_pause_until_safe)
@@ -90,10 +91,19 @@ Marking a REASONING program pledges a snapshot of its tokens to `future_paused_t
 
 Every paused-pool entry carries a tier, mirroring where its KV plausibly lives:
 
-- **`cpu`** -- demoted from a backend; its KV plausibly still sits in that node's DRAM (LMCache). Keeps origin affinity and top promotion priority.
-- **`waiting`** -- discarded: new programs that were never admitted, plus `cpu` entries spilled past the DRAM budget. No affinity (the KV is gone), full re-prefill on resume.
+- **`cpu`** -- demoted from a backend within the modeled DRAM budget; its KV plausibly still sits in that node's DRAM (LMCache). Keeps origin affinity and top promotion priority.
+- **`waiting`** -- discarded: new programs that were never admitted, plus demotions denied CPU admission. No affinity (the KV is gone), full re-prefill on resume.
 
-`--cpu-cache-tokens` bounds the modeled per-backend DRAM (set it to LMCache's `max_local_cpu_size`). The router cannot direct where KV lives; it mirrors LMCache's own bounded LRU -- the newest demotions up to the budget count as CPU-resident, and each demotion past it spills the oldest entry to `waiting`. `0` (default) leaves the tier unbounded: every demoted program keeps affinity.
+`--cpu-cache-tokens` bounds the modeled per-backend DRAM, **in tokens**. LMCache's `max_local_cpu_size` is in **GiB** -- convert it:
+
+```
+tokens ≈ GiB × 2³⁰ / bytes_per_token
+bytes_per_token = 2 (K,V) × num_layers × num_kv_heads × head_dim × dtype_bytes
+```
+
+(e.g. 60 layers, 8 KV heads, head_dim 128, FP8 → 122,880 B/token, so 10 GiB ≈ 87K tokens.)
+
+Admission follows MORI §4.3.1: a demoted program enters the CPU tier **only if it fits** -- residents are never displaced by a newcomer, which is instead discarded to `waiting`. (LMCache's own CPU cache would admit-new/evict-old; the model follows the paper and keeps affinity promises already made to residents -- exact residency needs the engine coupling.) `0` (default) models **no offloading layer**: every demotion is discarded, so nothing is presumed CPU-resident without evidence and resume placement stays most-free.
 
 ### Resume Logic (`_greedy_resume`)
 
@@ -107,7 +117,7 @@ Candidates are promoted one at a time, in priority order:
 
 Within each group, candidates are ordered smallest-first (`size` policy) or least-idle-first (`idleness` policy). Placement per candidate: the **origin backend** when the candidate is CPU-tier and the origin has room; otherwise the backend with the **most remaining capacity**. Selection and placement are a single pass — a candidate that fits nowhere is skipped without consuming any budget, so it can never starve later, smaller candidates.
 
-**Swap (demote-to-fit):** a request-ready candidate that fits nowhere may displace ACTING residents that are *strictly more idle* than itself (most idle first; residents with a request in flight are never victims). Without this, an exactly-full backend never frees itself for ready work — demotion alone only triggers on overflow. Strictness makes the swap thrash-free: the displaced program is paused-ACTING, hence not request-ready, so it cannot displace its displacer.
+**Swap (demote-to-fit, `idleness` policy only):** a request-ready candidate that fits nowhere may displace ACTING residents that are *strictly more idle* than itself (most idle first; residents with a request in flight are never victims). Without this, an exactly-full backend never frees itself for ready work — demotion alone only triggers on overflow. Strictness makes the swap thrash-free: the displaced program is paused-ACTING, hence not request-ready, so it cannot displace its displacer. The candidate leaves the paused pool before victims are admitted, so its own CPU reservation never counts against the DRAM budget its swap victim is judged by. Under the `size` policy the swap is disabled — its eligibility rule is inherently idleness-based, and acting-token decay is the paper's mechanism for full backends there.
 
 ### Acting Token Decay
 

@@ -88,27 +88,36 @@ Dead programs drift to ι ≈ 1 and sink, complementing the idle lease. Lazy
 demotion already existed as `marked_for_pause`; demotion is sticky (only on
 a capacity violation). ι is exposed per program in `GET /programs`.
 
-The paused pool is **tiered**: demoted programs enter their origin backend's
-**CPU tier** (their KV plausibly lands in that node's DRAM via LMCache),
-bounded by `--cpu-cache-tokens` — set it to LMCache's `max_local_cpu_size`
-and the router mirrors LMCache's own bounded LRU: each demotion past the
-budget spills the oldest entry to the discarded **waiting tier**. The router
-does not pretend to control where KV lives; it models what the offloading
-layer actually does. Promotion is **request-ready-only** (only programs with
-a pending request; idle paused programs return when their next request
-queues or are lease-collected), ordered **CPU-resident > returning waiting >
-new** with ι order inside each group, and **affinity-preserving for the CPU
-tier only** (spilled and new programs have no resident KV, so most-free
-placement wins). Selection and placement are a single pass, so an
-unplaceable program never starves placeable ones. A ready program that fits
-nowhere can **swap**: ACTING residents strictly more idle than it are
-demoted, most idle first, until it fits — MORI's displacement, made
-thrash-free by the strict inequality.
+The paused pool is **tiered**: a demoted program enters its origin backend's
+**CPU tier** only if the modeled DRAM budget still has room (MORI §4.3.1 —
+residents are never displaced by a newcomer; a demotion that does not fit is
+discarded to the **waiting tier**). The budget is `--cpu-cache-tokens`, in
+tokens — LMCache's `max_local_cpu_size` is GiB, convert via bytes-per-token
+(see the CLI help); `0` (default) models no offloading layer at all, so
+every demotion is discarded and nothing is presumed CPU-resident without
+evidence. The credit-side analog holds for prefix savings: `shared_tokens`
+is valid only while the exact pre-fetch contributor snapshot is intact
+(member released / left REASONING / shrank ⇒ credit dies; growth tolerated).
+Promotion is **request-ready-only** (only programs with a pending request;
+idle paused programs return when their next request queues or are
+lease-collected), ordered **CPU-resident > returning waiting > new** with ι
+order inside each group, and **affinity-preserving for the CPU tier only**
+(discarded and new programs have no resident KV, so most-free placement
+wins). Selection and placement are a single pass, so an unplaceable program
+never starves placeable ones. Under the idleness policy a ready program
+that fits nowhere can **swap**: ACTING residents strictly more idle than it
+are demoted, most idle first, until it fits — MORI's displacement, made
+thrash-free by the strict inequality; the candidate leaves the pool first so
+its own CPU reservation never counts against its swap victim's admission.
 
-**Not implemented (router side):** distinguishing "returning from waiting
-after its KV was engine-evicted" from "CPU-resident" beyond the modeled
-budget — exact residency needs the engine coupling below. DRAM admission is
-modeled (spill past budget), not enforced against LMCache's real occupancy.
+**Known divergences (router side):** exact residency needs the engine
+coupling below — DRAM admission is modeled, not enforced against LMCache's
+real occupancy, and LMCache's own CPU cache would admit-new/evict-old (LRU)
+where the model follows the paper's residents-win rule. The swap exists
+only under `--victim-policy idleness` (under `size`, acting-token decay is
+the ThunderAgent paper's mechanism). And the 30-minute queue-wait timeout
+still force-registers a starved request regardless of capacity — a
+deliberate liveness escape hatch that violates MORI's hard GPU admission.
 
 **Future TODO (engine coupling):** MORI's other half — typed busy/idle labels
 on KV blocks steering engine eviction and DRAM retention — requires engine
