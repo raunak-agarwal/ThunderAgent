@@ -247,6 +247,65 @@ def test_resumed_waiter_rechecks_weight_sync_barrier():
     run(body())
 
 
+def test_back_to_back_syncs_hold_entry_barrier():
+    """Round-12 repro: Event.set() completes a pending wait() irrevocably,
+    so ending sync A and beginning sync B before the woken waiter runs let
+    it through B's window. The barrier must re-check per generation."""
+    async def body():
+        router = make_router()
+        await router.begin_weight_sync()
+
+        state = router.get_or_create_program("p")
+        task = asyncio.create_task(
+            router.update_program_before_request("p", state, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()  # held at the entry barrier by sync A
+
+        await router.end_weight_sync()    # wakes the waiter...
+        await router.begin_weight_sync()  # ...but B begins before it runs
+        await asyncio.sleep(0.05)
+        assert not task.done()  # still held: generation B re-checked
+
+        await router.end_weight_sync()
+        ok = await asyncio.wait_for(task, timeout=2.0)
+        assert ok
+        await router.client.aclose()
+    run(body())
+
+
+def test_back_to_back_syncs_hold_resumed_waiter():
+    """Round-12 repro at the post-resume barrier: same generation flip, for
+    a waiter that was resumed into sync A and woken by A's exit."""
+    async def body():
+        router = make_router(capacity=1_000)
+        add_program(router, "hog", tokens=900, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+
+        small = router.get_or_create_program("small")
+        task = asyncio.create_task(
+            router.update_program_before_request("small", small, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()  # queued behind the full backend
+
+        await router.release_program("hog")
+        await router._reconcile()          # resume signaled
+        await router.begin_weight_sync()   # sync A before the waiter runs
+        await asyncio.sleep(0.05)
+        assert not task.done()  # held at the post-resume barrier
+
+        await router.end_weight_sync()    # wakes the waiter...
+        await router.begin_weight_sync()  # ...but B begins before it runs
+        await asyncio.sleep(0.05)
+        assert not task.done()  # still held through generation B
+
+        await router.end_weight_sync()
+        ok = await asyncio.wait_for(task, timeout=2.0)
+        assert ok
+        assert small.backend_url == "http://backend0"
+        await router.client.aclose()
+    run(body())
+
+
 def test_greedy_resume_aborts_if_sync_begins_before_lock():
     """Defensive: sync beginning between the loop's check and lock
     acquisition must abort the pass — resuming would signal waiters

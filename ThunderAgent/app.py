@@ -246,9 +246,17 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
 
     @app.post("/weight_sync/begin")
     async def weight_sync_begin():
-        """Notify ThunderAgent that weight sync is starting. Holds new requests."""
+        """Close admission for a weight sync.
+
+        Holds new requests and resumed waiters at the barrier. Requests
+        already in flight are NOT drained — the response reports how many
+        remain, and the call is idempotent, so a caller needing full
+        backend quiescence re-POSTs to poll requests_in_flight down to 0.
+        """
         await ta_router.begin_weight_sync()
-        return JSONResponse({"status": "ok", "weight_sync_active": True})
+        in_flight = sum(p.in_flight for p in ta_router.programs.values())
+        return JSONResponse({"status": "ok", "weight_sync_active": True,
+                             "requests_in_flight": in_flight})
 
     @app.post("/weight_sync/end")
     async def weight_sync_end():

@@ -290,6 +290,19 @@ class MultiBackendRouter:
         self.kick_scheduler()
         logger.info("Weight sync mode EXITED - releasing held requests, resuming scheduler")
 
+    async def _await_weight_sync_barrier(self) -> None:
+        """Block until no weight sync is active — across sync generations.
+
+        A while-loop, deliberately not a one-shot wait: Event.set() makes a
+        pending wait() complete irrevocably, so a waiter woken by sync A's
+        exit would sail straight through sync B if B begins before the
+        waiter runs (end-A/begin-B back to back). Re-checking after every
+        wake holds the barrier through any number of generations. Used at
+        both barrier points: request entry and post-resume.
+        """
+        while not self._weight_sync_event.is_set():
+            await self._weight_sync_event.wait()
+
     async def _weight_sync_timeout(self, timeout: float) -> None:
         """Watchdog: auto-exit weight sync mode if end_weight_sync is never called."""
         try:
@@ -478,10 +491,10 @@ class MultiBackendRouter:
         
         Returns: True if can proceed
         """
-        # Block if weight sync is in progress - all data-plane requests wait here
+        # Block if weight sync is in progress - new data-plane requests wait here
         if not self._weight_sync_event.is_set():
             logger.debug(f"Program {program_id} waiting for weight sync to complete")
-            await self._weight_sync_event.wait()
+            await self._await_weight_sync_barrier()
             if self.programs.get(program_id) is not state:
                 # Released while held (explicit release, or the idle lease —
                 # a request parked here has not registered any liveness yet).
@@ -1410,7 +1423,7 @@ class MultiBackendRouter:
             # check after this call still catches an explicit release.
             if not self._weight_sync_event.is_set():
                 logger.debug(f"Program {program_id} resumed into weight sync; holding at barrier")
-                await self._weight_sync_event.wait()
+                await self._await_weight_sync_barrier()
         except asyncio.CancelledError:
             # waiters still includes this coroutine (the finally below
             # decrements after this block): 1 means we are the last waiter.

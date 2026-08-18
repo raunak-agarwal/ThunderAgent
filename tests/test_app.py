@@ -351,3 +351,33 @@ def test_release_endpoint_removes_program():
         assert "p1" not in router.programs
         await router.client.aclose()
     run(body())
+
+
+def test_weight_sync_begin_reports_in_flight_and_is_pollable():
+    """/weight_sync/begin closes admission but does not drain: it reports
+    requests_in_flight, and being idempotent it can be re-POSTed to poll
+    the count down to zero when full backend quiescence is required."""
+    async def body():
+        def handler(request):
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "done"}}],
+                "usage": {"total_tokens": 30, "prompt_tokens": 20, "completion_tokens": 10},
+            })
+
+        app, router = make_app(handler)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post("/weight_sync/begin")
+            assert resp.status_code == 200
+            assert resp.json()["requests_in_flight"] == 0
+
+            # Idempotent re-POST recomputes the count (the poll path).
+            router.programs["p1"] = router.get_or_create_program("p1")
+            router.programs["p1"].in_flight = 2
+            resp = await client.post("/weight_sync/begin")
+            assert resp.json()["requests_in_flight"] == 2
+
+            resp = await client.post("/weight_sync/end")
+            assert resp.json() == {"status": "ok", "weight_sync_active": False}
+        await router.client.aclose()
+    run(body())
