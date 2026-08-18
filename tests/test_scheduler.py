@@ -214,6 +214,58 @@ def test_kick_survives_weight_sync():
     run(body())
 
 
+def test_resumed_waiter_rechecks_weight_sync_barrier():
+    """Round-11 repro: a resume signaled immediately before weight sync
+    begins must not let the waiter bypass the barrier — the entry gate was
+    passed long ago, so without a recheck the request is proxied mid-sync.
+    Driven inline (no scheduler task) so the interleaving is exact: signal
+    resume, enter sync before the waiter coroutine runs, then yield."""
+    async def body():
+        router = make_router(capacity=1_000)
+        add_program(router, "hog", tokens=900, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+
+        small = router.get_or_create_program("small")
+        task = asyncio.create_task(
+            router.update_program_before_request("small", small, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()  # queued behind the full backend
+
+        await router.release_program("hog")
+        await router._reconcile()          # resume signaled: waiter now runnable
+        await router.begin_weight_sync()   # sync begins before the waiter runs
+        await asyncio.sleep(0.05)          # yield to the waiter
+
+        assert not task.done()  # held at the barrier, not proxied mid-sync
+        assert small.state == ProgramState.ACTIVE  # resumed and placed, only the request is gated
+
+        await router.end_weight_sync()
+        ok = await asyncio.wait_for(task, timeout=2.0)
+        assert ok
+        assert small.backend_url == "http://backend0"
+        await router.client.aclose()
+    run(body())
+
+
+def test_greedy_resume_aborts_if_sync_begins_before_lock():
+    """Defensive: sync beginning between the loop's check and lock
+    acquisition must abort the pass — resuming would signal waiters
+    straight into the sync window (safe today, load-bearing the moment a
+    real await lands before the lock)."""
+    async def body():
+        router = make_router(capacity=1_000)
+        p = add_paused_program(router, "p", tokens=100, step_count=2,
+                               status=ProgramStatus.REASONING)
+        await router.begin_weight_sync()
+        await router._greedy_resume()
+        assert p.state == ProgramState.PAUSED  # untouched during sync
+        await router.end_weight_sync()
+        await router._greedy_resume()
+        assert p.state == ProgramState.ACTIVE
+        await router.client.aclose()
+    run(body())
+
+
 def test_release_wakes_queued_request():
     """Round-9 repro: freed capacity must reach queued work immediately.
     A queued new request (backend full) is placed the moment the hog is

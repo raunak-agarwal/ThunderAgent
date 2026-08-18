@@ -1215,6 +1215,12 @@ class MultiBackendRouter:
 
         now = time.time()
         async with self.pause_resume_lock:
+            if self._weight_sync_active:
+                # Sync began while awaiting the lock (the loop's own check
+                # ran earlier). Resuming now would signal waiters straight
+                # into the sync window; the sync exit re-kicks, so nothing
+                # is stranded by returning here.
+                return
             paused_programs = self._get_paused_programs_sorted(ascending=True)
             if not paused_programs:
                 return
@@ -1394,6 +1400,17 @@ class MultiBackendRouter:
         self.kick_scheduler()
         try:
             await self._wait_for_resume(program_id, state)
+            # Barrier recheck: weight sync may have begun between the resume
+            # decision (waiting_event.set() in _resume_program) and this
+            # coroutine actually running — the entry gate in
+            # update_program_before_request was passed long ago, so without
+            # this the request would be proxied mid-sync. Waiting here keeps
+            # the waiter registration live (waiters > 0), so the idle lease
+            # cannot reap the program at the barrier; the caller's identity
+            # check after this call still catches an explicit release.
+            if not self._weight_sync_event.is_set():
+                logger.debug(f"Program {program_id} resumed into weight sync; holding at barrier")
+                await self._weight_sync_event.wait()
         except asyncio.CancelledError:
             # waiters still includes this coroutine (the finally below
             # decrements after this block): 1 means we are the last waiter.
