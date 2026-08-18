@@ -119,7 +119,7 @@ Closes admission for a weight sync: new requests and resumed waiters are held at
 }
 ```
 
-Idempotent — a caller that needs full backend quiescence stops issuing requests and re-POSTs until `requests_in_flight` is `0` before touching weights (see [Scheduler](Scheduler.md)).
+Idempotent — a caller that needs full backend quiescence stops issuing requests and re-POSTs until `requests_in_flight` is `0` before touching weights (see [Scheduler](Scheduler.md)). The counter is router-global: a request whose program was released mid-flight keeps counting until it actually finishes.
 
 ### `POST /weight_sync/end`
 
