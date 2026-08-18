@@ -32,10 +32,12 @@ class PausedInfo:
     paused_at: float
     origin_backend: Optional[str]  # None for new programs that haven't been assigned yet
     step_count: int
-    # "cpu": demoted from a backend, KV plausibly still in that node's DRAM
-    # (LMCache) — keeps origin affinity and top promotion priority.
-    # "waiting": discarded — new programs never admitted, or cpu entries
-    # spilled past the modeled DRAM budget; resumed by most-free placement.
+    # "cpu": demoted from a backend within the modeled DRAM budget — KV
+    # plausibly still in that node's DRAM (LMCache); keeps origin affinity
+    # and top promotion priority.
+    # "waiting": discarded — new programs never admitted, plus demotions
+    # denied CPU admission (budget full, or no budget configured); resumed
+    # by most-free placement, full re-prefill.
     tier: str = "waiting"
 
 
@@ -116,15 +118,16 @@ class MultiBackendRouter:
         # Each entry is tiered (MORI §4.1): "cpu" — demoted from a backend
         # whose node-local DRAM (LMCache) plausibly still holds its KV; keeps
         # origin affinity and top promotion priority. "waiting" — discarded:
-        # new programs never admitted, and cpu entries spilled past the DRAM
-        # budget; placed by most-free capacity, full re-prefill on resume.
+        # new programs never admitted, plus demotions denied CPU admission;
+        # placed by most-free capacity, full re-prefill on resume.
         self.global_waiting_queue: Dict[str, PausedInfo] = {}
 
-        # Modeled per-backend CPU DRAM budget in tokens (mirror LMCache's
-        # max_local_cpu_size). The router cannot direct where KV lives; it
-        # mirrors LMCache's own bounded LRU: the newest demotions up to this
-        # budget count as CPU-resident, older ones spill to "waiting".
-        # 0 = unbounded tier (every demoted program keeps affinity).
+        # Modeled per-backend CPU DRAM budget in TOKENS (convert LMCache's
+        # max_local_cpu_size, which is GiB — see the CLI help). Admission
+        # follows MORI §4.3.1: a demotion enters the CPU tier only if it
+        # fits; residents are never displaced. 0 (default) models no
+        # offloading layer at all: every demotion is discarded to "waiting",
+        # so nothing is presumed CPU-resident without evidence.
         self.cpu_cache_tokens = cpu_cache_tokens
 
         # Lock for atomic claim (select + pop) from global_waiting_queue.
@@ -789,13 +792,26 @@ class MultiBackendRouter:
         # Unregister from backend
         backend.unregister_program(program_id)
 
-        # Add to global paused pool: demoted programs enter the CPU tier of
-        # their origin (their KV plausibly lands in that node's DRAM via the
-        # offloading layer). May spill older entries past the DRAM budget.
-        self._add_to_global_waiting_queue_sync(program_id, state, backend, tier="cpu")
+        # CPU-tier admission (MORI §4.3.1): the demoted program enters the
+        # CPU tier only if the modeled DRAM budget still has room — residents
+        # are never displaced by a newcomer; otherwise the newcomer itself is
+        # discarded to the waiting tier. (LMCache's own CPU cache would
+        # admit-new/evict-old; following the paper instead keeps affinity
+        # promises already made to residents. The gap closes with engine
+        # coupling.) cpu_cache_tokens == 0 means no offloading layer is
+        # modeled: every demotion is discarded.
+        tier = "waiting"
+        if self.cpu_cache_tokens > 0:
+            cpu_load = sum(e.total_tokens for e in self.global_waiting_queue.values()
+                           if e.tier == "cpu" and e.origin_backend == backend.url)
+            if cpu_load + state.total_tokens <= self.cpu_cache_tokens:
+                tier = "cpu"
+        self._add_to_global_waiting_queue_sync(
+            program_id, state, backend if tier == "cpu" else None, tier=tier)
 
-        # Save origin backend and clear current backend
-        state.origin_backend = state.backend_url
+        # Origin affinity only for CPU-tier entries — a discarded program has
+        # no resident KV to return to.
+        state.origin_backend = state.backend_url if tier == "cpu" else None
         state.backend_url = None
         state.state = ProgramState.PAUSED
 
@@ -805,38 +821,8 @@ class MultiBackendRouter:
         else:
             state.waiting_event.clear()
 
-        if self.cpu_cache_tokens > 0:
-            self._enforce_cpu_budget(backend.url)
-
-        logger.info(f"Paused program {program_id} from {state.origin_backend} (tokens={state.total_tokens})")
-
-    def _enforce_cpu_budget(self, backend_url: str) -> None:
-        """Spill the oldest CPU-tier entries of a backend past the DRAM budget.
-
-        Mirrors LMCache's bounded LRU CPU cache: at most cpu_cache_tokens of
-        demoted KV is attributed to a node's DRAM; a new demotion evicts the
-        oldest. Spilled entries become "waiting" (discarded): they lose origin
-        affinity — their KV is gone, so most-free placement beats stickiness —
-        and rank below CPU-resident programs on promotion.
-        """
-        entries = [info for info in self.global_waiting_queue.values()
-                   if info.tier == "cpu" and info.origin_backend == backend_url]
-        load = sum(e.total_tokens for e in entries)
-        if load <= self.cpu_cache_tokens:
-            return
-        for info in sorted(entries, key=lambda e: e.paused_at):  # oldest first
-            if load <= self.cpu_cache_tokens:
-                break
-            info.tier = "waiting"
-            info.origin_backend = None
-            spilled = self.programs.get(info.program_id)
-            if spilled is not None:
-                spilled.origin_backend = None
-            load -= info.total_tokens
-            logger.info(
-                f"CPU tier of {backend_url} over budget ({self.cpu_cache_tokens} tokens); "
-                f"spilled {info.program_id} to waiting tier (tokens={info.total_tokens})"
-            )
+        logger.info(f"Paused program {program_id} from {backend.url} "
+                    f"(tokens={state.total_tokens}, tier={tier})")
 
     def _mark_program_for_pause(self, program_id: str, state: Program) -> None:
         """Mark a REASONING program for pause. It will be paused on next request.
@@ -970,10 +956,14 @@ class MultiBackendRouter:
         # Recompute only on a successful fetch: pairing current program tokens
         # with a stale usage sample inflates the savings as new tokens arrive,
         # masking real capacity pressure. On failure the previous value is
-        # kept, which errs toward under-admission.
+        # kept, which errs toward under-admission. The contributor snapshot
+        # is taken BEFORE the fetch: a program registering during the await
+        # would otherwise pair post-arrival tracked tokens with a
+        # pre-arrival usage sample and mint phantom credit.
         for backend in self.backends.values():
+            snapshot = backend.snapshot_reasoning_programs()
             if await backend.fetch_metrics():
-                backend.update_shared_tokens()
+                backend.update_shared_tokens(snapshot)
 
         # Step 2: Release programs whose idle lease has expired
         if self.program_lease_seconds > 0:
@@ -1084,10 +1074,12 @@ class MultiBackendRouter:
         nowhere is skipped without consuming any budget, so it can never
         block later, smaller candidates (an aggregate preselection could).
 
-        Swap (demote-to-fit): a candidate that fits nowhere may displace
-        ACTING residents strictly more idle than itself. Without this, an
-        exactly-full backend never frees itself for ready work — demotion
-        alone only triggers on overflow.
+        Swap (demote-to-fit, idleness policy only): a candidate that fits
+        nowhere may displace ACTING residents strictly more idle than
+        itself. Without this, an exactly-full backend never frees itself for
+        ready work — demotion alone only triggers on overflow. Under the
+        size policy the swap is disabled: its eligibility rule is inherently
+        ι-based, and acting-token decay is the paper's mechanism there.
 
         Capacities are recomputed from live backend state per candidate, so
         placements, swaps, and decay stay consistent within the pass.
@@ -1133,8 +1125,19 @@ class MultiBackendRouter:
                     best = max(self._healthy_backends(), key=self._resume_capacity)
                     if self._resume_capacity(best) >= required:
                         target = best
-                if target is None:
+                if target is None and self.victim_policy == "idleness":
+                    # Swap is idleness-mode only: its eligibility rule is the
+                    # strict ι comparison; under the size policy, decay is
+                    # the paper's mechanism for exactly-full backends.
+                    # Remove the candidate from the pool BEFORE admitting
+                    # swap victims: its own CPU reservation must not count
+                    # against the DRAM budget while it is leaving, or the
+                    # victim's admission is judged against a load that
+                    # includes the very cache being promoted.
+                    self.global_waiting_queue.pop(state.program_id, None)
                     target = self._demote_to_fit(state, info, required, now)
+                    if target is None:
+                        self.global_waiting_queue[state.program_id] = info
                 if target is None:
                     continue  # fits nowhere; never blocks later candidates
 
@@ -1159,6 +1162,12 @@ class MultiBackendRouter:
     ) -> Optional[BackendState]:
         """MORI swap: make room for a request-ready candidate by pausing
         ACTING residents strictly more idle than it (most idle first).
+
+        Called only under the idleness victim policy — the eligibility rule
+        is inherently ι-based; under the size policy decay is the paper's
+        mechanism. The caller must remove the candidate from the paused pool
+        first, so its CPU reservation does not count against the DRAM budget
+        when victims are admitted.
 
         Strict inequality makes the swap thrash-free: a displaced program is
         paused-ACTING, hence not request-ready, so it cannot turn around and

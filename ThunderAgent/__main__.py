@@ -42,10 +42,11 @@ def main() -> int:
                              "capacity still tracks the largest branch, so subagents should "
                              "use their own program_id")
     parser.add_argument("--cpu-cache-tokens", type=int, default=0,
-                        help="Modeled per-backend CPU DRAM budget in tokens (set to LMCache's "
-                             "max_local_cpu_size). Demoted programs keep origin affinity while "
-                             "among the newest within budget; older ones spill to the waiting "
-                             "tier (0 = unbounded, every demoted program keeps affinity)")
+                        help="Modeled per-backend CPU DRAM budget in TOKENS, not GiB. Convert "
+                             "LMCache's max_local_cpu_size (GiB): tokens = GiB*2^30 / "
+                             "(2*num_layers*num_kv_heads*head_dim*dtype_bytes). A demotion "
+                             "enters the CPU tier only if it fits and then keeps origin "
+                             "affinity (0 = no offloading modeled, demotions are discarded)")
     parser.add_argument("--victim-policy", default="size", choices=["size", "idleness"],
                         help="Pause/resume ordering: 'size' = smallest context first "
                              "(ThunderAgent paper), 'idleness' = most idle first on pause, "

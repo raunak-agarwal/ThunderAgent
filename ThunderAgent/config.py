@@ -38,11 +38,16 @@ class Config:
     # branch (max, not the prefix+suffixes sum), so same-ID fan-out remains
     # under-counted — subagents should use their own program_id.
     track_in_flight: bool = False
-    # Modeled per-backend CPU DRAM budget in tokens (mirror of LMCache's
-    # max_local_cpu_size). Demoted programs keep origin affinity and top
-    # resume priority while among the newest within this budget; older ones
-    # spill to the discarded waiting tier (most-free placement, re-prefill).
-    # 0 = unbounded tier (every demoted program keeps affinity).
+    # Modeled per-backend CPU DRAM budget in TOKENS. LMCache's
+    # max_local_cpu_size is in GiB, not tokens — convert:
+    #   tokens ≈ GiB * 2^30 / bytes_per_token,
+    #   bytes_per_token = 2 (K,V) * num_layers * num_kv_heads * head_dim
+    #                     * dtype_bytes.
+    # A demotion enters the CPU tier only if it fits (MORI §4.3.1; residents
+    # are never displaced) and then keeps origin affinity and top resume
+    # priority. 0 (default) models no offloading layer: every demotion is
+    # discarded to the waiting tier — nothing is presumed CPU-resident
+    # without evidence.
     cpu_cache_tokens: int = 0
     # Victim selection for pause/resume ordering:
     #   "size"     — smallest context first (ThunderAgent paper)

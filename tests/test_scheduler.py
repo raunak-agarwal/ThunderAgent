@@ -491,6 +491,61 @@ def test_swap_never_demotes_busier_resident():
 
         assert resident.state == ProgramState.ACTIVE
         assert lazy.state == ProgramState.PAUSED
+        assert "lazy" in router.global_waiting_queue  # restored after failed swap
+        await router.client.aclose()
+    run(body())
+
+
+def test_swap_does_not_count_departing_candidate_against_cpu_budget():
+    """The candidate leaves the pool before swap victims are admitted: its
+    own CPU reservation must not fill the DRAM budget the victim is judged
+    against — that would deny (or, worse, spill) the very cache being
+    promoted."""
+    async def body():
+        router = make_router(capacity=1_000, cpu_cache_tokens=900,
+                             use_acting_token_decay=False,
+                             victim_policy="idleness")
+        url = "http://backend0"
+        victim = add_program(router, "victim", tokens=300, status=ProgramStatus.ACTING,
+                             backend_url=url, acting_age=60.0)
+        victim.step_windows.append([1.0, 10.0])  # idle resident
+        candidate = add_paused_program(router, "candidate", tokens=700, step_count=3,
+                                       status=ProgramStatus.REASONING,
+                                       origin_backend=url)  # CPU tier, 700/900 budget
+        candidate.step_windows.append([10.0, 0.5])  # busy, request-ready
+
+        await router._greedy_resume()
+
+        assert candidate.state == ProgramState.ACTIVE
+        assert candidate.backend_url == url
+        # The victim was admitted against 0/900, not 700/900: it keeps its
+        # CPU residency and affinity instead of being discarded.
+        demoted = router.global_waiting_queue["victim"]
+        assert demoted.tier == "cpu"
+        assert demoted.origin_backend == url
+        await router.client.aclose()
+    run(body())
+
+
+def test_swap_disabled_under_size_policy():
+    """The swap's eligibility rule is inherently idleness-based; under the
+    default size policy it must not run (decay is the paper's mechanism
+    there), so main's tested victim behavior is unchanged."""
+    async def body():
+        router = make_router(capacity=1_000, use_acting_token_decay=False)  # size policy
+        resident = add_program(router, "resident", tokens=900,
+                               status=ProgramStatus.ACTING,
+                               backend_url="http://backend0", acting_age=300.0)
+        resident.step_windows.append([1.0, 10.0])
+        ready = add_paused_program(router, "ready", tokens=700, step_count=3,
+                                   status=ProgramStatus.REASONING)
+        ready.step_windows.append([10.0, 0.5])
+
+        await router._greedy_resume()
+
+        assert resident.state == ProgramState.ACTIVE
+        assert ready.state == ProgramState.PAUSED
+        assert "ready" in router.global_waiting_queue
         await router.client.aclose()
     run(body())
 
@@ -535,26 +590,46 @@ def test_cpu_tier_ready_promoted_before_waiting_ready():
     run(body())
 
 
-def test_cpu_tier_budget_spills_oldest_to_waiting():
-    """The CPU tier mirrors LMCache's bounded LRU DRAM: a new demotion past
-    the budget spills the oldest entry, which loses affinity and priority."""
+def test_cpu_admission_denies_newcomer_when_budget_full():
+    """MORI §4.3.1: a demoted program enters the CPU tier only if capacity
+    permits — residents are never displaced by a newcomer. Admission order
+    (not recency) decides who keeps affinity and top promotion priority."""
     async def body():
         router = make_router(capacity=10_000, cpu_cache_tokens=500)
         url = "http://backend0"
-        a = add_program(router, "a", tokens=300, status=ProgramStatus.ACTING,
-                        backend_url=url, acting_age=10.0)
-        router._pause_program("a", a)
-        assert router.global_waiting_queue["a"].tier == "cpu"
+        old = add_program(router, "old", tokens=300, status=ProgramStatus.ACTING,
+                          backend_url=url, acting_age=10.0)
+        router._pause_program("old", old)
+        assert router.global_waiting_queue["old"].tier == "cpu"
 
-        b = add_program(router, "b", tokens=300, status=ProgramStatus.ACTING,
-                        backend_url=url, acting_age=1.0)
-        router._pause_program("b", b)
+        new = add_program(router, "new", tokens=300, status=ProgramStatus.ACTING,
+                          backend_url=url, acting_age=1.0)
+        router._pause_program("new", new)
 
-        assert router.global_waiting_queue["b"].tier == "cpu"  # newest stays
-        spilled = router.global_waiting_queue["a"]
-        assert spilled.tier == "waiting"
-        assert spilled.origin_backend is None
-        assert a.origin_backend is None
+        resident = router.global_waiting_queue["old"]
+        assert resident.tier == "cpu"  # resident keeps its spot
+        assert resident.origin_backend == url
+        denied = router.global_waiting_queue["new"]
+        assert denied.tier == "waiting"
+        assert denied.origin_backend is None
+        assert new.origin_backend is None
+        await router.client.aclose()
+    run(body())
+
+
+def test_demotion_discarded_without_modeled_cpu_cache():
+    """cpu_cache_tokens=0 (default) means no offloading layer is configured:
+    a demotion must be discarded, not presumed CPU-resident forever — a
+    returning program has no evidence of a warm origin cache to prefer."""
+    async def body():
+        router = make_router(capacity=10_000)  # no cpu_cache_tokens
+        p = add_program(router, "p", tokens=300, status=ProgramStatus.ACTING,
+                        backend_url="http://backend0", acting_age=10.0)
+        router._pause_program("p", p)
+
+        assert router.global_waiting_queue["p"].tier == "waiting"
+        assert router.global_waiting_queue["p"].origin_backend is None
+        assert p.origin_backend is None
         await router.client.aclose()
     run(body())
 
@@ -775,6 +850,91 @@ def test_shared_tokens_credit_dies_with_contributing_programs():
                     backend_url="http://backend0")
         assert backend.effective_shared_tokens == 0
         assert router._select_backend_for_new_program(8_000) is None
+        await router.client.aclose()
+    run(body())
+
+
+def test_shared_credit_invalidated_when_any_contributor_leaves():
+    """The credit is a joint property of the exact contributor set: two 9K
+    programs sharing an 8K prefix earn 8K together, but the survivor alone
+    deduplicates nothing — the departure of any member kills the credit, or
+    the survivor's retained 8K admits unrelated work past physical capacity."""
+    async def body():
+        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
+
+        router = make_router()  # capacity 10_000
+        backend = router.backends["http://backend0"]
+        add_program(router, "a", tokens=9_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        add_program(router, "b", tokens=9_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        backend.metrics_client.metrics_history.append(
+            VLLMMetrics(kv_cache_usage_perc=1.0, timestamp=time.time()))
+        backend.update_shared_tokens()
+        assert backend.shared_tokens == 8_000  # 18000 tracked - 10000 resident
+        assert backend.effective_shared_tokens == 8_000
+
+        await router.release_program("a")
+
+        assert backend.effective_shared_tokens == 0
+        assert router._select_backend_for_new_program(8_000) is None
+        await router.client.aclose()
+    run(body())
+
+
+def test_shared_credit_not_minted_for_arrival_during_fetch():
+    """The contributor snapshot is taken before the metrics fetch begins: a
+    program registering while the fetch is in flight must not be paired with
+    the pre-arrival usage sample (its full context would read as savings)."""
+    async def body():
+        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
+
+        router = make_router()
+        backend = router.backends["http://backend0"]
+        backend.metrics_client.metrics_history.append(
+            VLLMMetrics(kv_cache_usage_perc=0.0, timestamp=time.time()))
+
+        async def fetch_and_register():
+            # A 9K request lands mid-fetch, after the engine sample was taken.
+            add_program(router, "late", tokens=9_000, status=ProgramStatus.REASONING,
+                        backend_url="http://backend0")
+            return True
+
+        backend.metrics_client.fetch_metrics = fetch_and_register
+        await router._scheduled_check()
+
+        assert backend.shared_tokens == 0  # not 9,000 phantom credit
+        assert backend.effective_shared_tokens == 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_shared_credit_tolerates_growth_but_not_shrink_or_status_change():
+    """Contributor token growth keeps the credit valid (the new tokens are
+    counted in full while the credit stays fixed — conservative); a shrink
+    or a phase change invalidates it until the next successful fetch."""
+    async def body():
+        from ThunderAgent.backend.vllm_metrics import VLLMMetrics
+
+        router = make_router()
+        backend = router.backends["http://backend0"]
+        r1 = add_program(router, "r1", tokens=2_000, status=ProgramStatus.REASONING,
+                         backend_url="http://backend0")
+        backend.metrics_client.metrics_history.append(
+            VLLMMetrics(kv_cache_usage_perc=0.1, timestamp=time.time()))
+        backend.update_shared_tokens()
+        assert backend.effective_shared_tokens == 1_000  # 2000 - 1000 resident
+
+        r1.total_tokens = 2_500  # streaming growth: still safe
+        assert backend.effective_shared_tokens == 1_000
+
+        r1.total_tokens = 1_500  # authoritative shrink: invalidate
+        assert backend.effective_shared_tokens == 0
+
+        r1.total_tokens = 2_500  # intact again
+        assert backend.effective_shared_tokens == 1_000
+        r1.status = ProgramStatus.ACTING  # phase change: invalidate
+        assert backend.effective_shared_tokens == 0
         await router.client.aclose()
     run(body())
 

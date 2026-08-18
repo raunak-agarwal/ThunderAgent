@@ -55,10 +55,11 @@ class BackendState:
         # = reasoning_program_tokens - vllm_actual_used_tokens
         self.shared_tokens: int = 0
 
-        # Program ids whose reasoning tokens the current shared_tokens value
-        # was computed against. The credit is only valid while those programs
-        # are still reasoning here; see effective_shared_tokens.
-        self._shared_contributors: set = set()
+        # Snapshot of the programs the current shared_tokens value was
+        # computed against: {pid: (Program object, total_tokens at snapshot)}.
+        # The credit is a joint property of exactly this set in exactly this
+        # state; see effective_shared_tokens.
+        self._shared_snapshot: Dict[str, tuple] = {}
         
         # Future paused tokens: sum of tokens from REASONING programs marked for pause
         # These will be released when they transition to ACTING
@@ -133,37 +134,52 @@ class BackendState:
         """Sum of tokens from all programs on this backend."""
         return sum(p.total_tokens for p in self._programs.values())
     
-    def update_shared_tokens(self) -> None:
-        """Update shared_tokens from latest vLLM metrics.
+    def snapshot_reasoning_programs(self) -> Dict[str, tuple]:
+        """Snapshot the current reasoning programs as {pid: (object, tokens)}.
 
-        Call this during thrashing check to get fresh prefix cache savings.
+        Taken BEFORE a metrics fetch: a program registering while the fetch
+        is in flight would otherwise pair post-arrival tracked tokens with a
+        pre-arrival usage sample and mint phantom credit.
         """
-        self.shared_tokens = self.metrics_client.calculate_shared_tokens(
-            self.reasoning_program_tokens
-        )
-        self._shared_contributors = {
-            pid for pid, p in self._programs.items()
+        return {
+            pid: (p, p.total_tokens) for pid, p in self._programs.items()
             if p.status == ProgramStatus.REASONING
         }
 
+    def update_shared_tokens(self, snapshot: Optional[Dict[str, tuple]] = None) -> None:
+        """Update shared_tokens from latest vLLM metrics.
+
+        Call this during thrashing check to get fresh prefix cache savings.
+        Pass the snapshot taken before the metrics fetch began; without one,
+        the current reasoning programs are snapshotted now.
+        """
+        if snapshot is None:
+            snapshot = self.snapshot_reasoning_programs()
+        tracked = sum(tokens for _, tokens in snapshot.values())
+        self.shared_tokens = self.metrics_client.calculate_shared_tokens(tracked)
+        self._shared_snapshot = snapshot
+
     @property
     def effective_shared_tokens(self) -> int:
-        """Prefix-savings credit, bounded by the programs that earned it.
+        """Prefix-savings credit, valid only while its snapshot is intact.
 
-        shared_tokens was computed against the reasoning programs present at
-        the last successful metrics fetch. The credit deflates as those
-        specific programs release or transition to ACTING; unrelated
-        later arrivals must not resurrect it (an aggregate clamp would let a
-        new 9K program re-activate 8K of credit earned by a departed one and
-        over-admit beyond physical capacity). Errs toward under-admission
-        between refreshes.
-        """
-        contributed = sum(
-            p.total_tokens for pid, p in self._programs.items()
-            if pid in self._shared_contributors
-            and p.status == ProgramStatus.REASONING
-        )
-        return min(self.shared_tokens, contributed)
+        The credit is a joint property of the exact contributor set: two 9K
+        programs sharing an 8K prefix earn 8K of credit *together* — after
+        one releases, the survivor alone deduplicates nothing, so no scalar
+        apportioning is safe. The credit is therefore invalidated whenever
+        any snapshot member was released (or its id reused — object identity
+        check), left REASONING, or shrank below its snapshot token count.
+        Growth is tolerated: new tokens are counted in full by the capacity
+        model while the credit stays fixed, which errs toward
+        under-admission. Programs that arrived after the snapshot never add
+        credit. A fresh fetch (every tick) re-earns the credit."""
+        for pid, (program, tokens) in self._shared_snapshot.items():
+            current = self._programs.get(pid)
+            if (current is not program
+                    or current.status != ProgramStatus.REASONING
+                    or current.total_tokens < tokens):
+                return 0
+        return self.shared_tokens
 
     @property
     def marked_program_count(self) -> int:
