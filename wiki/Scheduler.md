@@ -79,6 +79,10 @@ The scheduler task wakes whenever scheduling-relevant state changes: a request-r
 
 `_reconcile` does **no network I/O** — placement uses tracked state and cached health, so one slow replica's metrics scrape (10s timeout) never delays placement anywhere; symmetrically, the maintenance cadence is a plain sleep that kick traffic cannot reset, so metrics refresh and lease GC run on schedule even under sustained completions. Kicks coalesce into a single event: a quiet system costs no extra passes, and a kick landing mid-pass triggers exactly one follow-up.
 
+### Weight-Sync Barrier
+
+During a weight sync (`begin_weight_sync` … `end_weight_sync`, watchdog-bounded) no data-plane request may reach a backend. The barrier is enforced at three points: new requests wait at the entry gate of `update_program_before_request`; a **resumed waiter re-awaits the sync event after its resume** — the resume decision may have been signaled immediately before the sync began, and the entry gate was passed long ago (the waiter stays registered while held, so the idle lease cannot reap it; an explicit release is still caught by the identity check afterwards); and `_greedy_resume` rechecks the sync flag under its lock, aborting rather than signaling waiters into the sync window. Both sync exit paths kick the scheduler, so nothing held at the barrier waits past the sync itself.
+
 ### Pause Logic (`_pause_until_safe`)
 
 When a backend exceeds capacity, programs are paused in priority order:
