@@ -122,6 +122,7 @@ Each backend maintains a ring buffer of the last 12 metrics samples. This is use
       "acting_program_tokens": 20000,
       "active_program_count": 8,
       "shared_prefix_tokens": 5000,
+      "shared_tokens": 0,
       "capacity_overflow": 0,
       "cache_config": {
         "block_size": 16,
@@ -138,3 +139,5 @@ Each backend maintains a ring buffer of the last 12 metrics samples. This is use
   }
 }
 ```
+
+`shared_prefix_tokens` is a diagnostic — the sum of engine-attested first-request cache hits, deliberately never a capacity credit (see [Scheduler](Scheduler.md)). `shared_tokens` is a deprecated compatibility field for clients that read the old capacity credit; its only safe value is 0.

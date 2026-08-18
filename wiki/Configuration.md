@@ -77,7 +77,7 @@ class Config:
     victim_policy: str               # "size" or "idleness"
     program_lease_seconds: float     # Idle lease before auto-release (0 disables)
     track_in_flight: bool            # Count concurrent requests per program
-    cpu_cache_tokens: int            # Modeled CPU DRAM budget per backend (0 = unbounded)
+    cpu_cache_tokens: int            # Modeled CPU DRAM budget per backend (0 = no CPU tier)
 ```
 
 The config is set once at startup (in `__main__.py`) and accessed globally via `get_config()`.

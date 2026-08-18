@@ -90,7 +90,7 @@ The central orchestrator. Responsibilities:
 
 Tracks the state of a single inference backend:
 - Registered programs and their token counts
-- Capacity calculations (reasoning tokens, acting tokens, shared tokens, buffer)
+- Capacity calculations (reasoning tokens, acting tokens, per-program buffer — deliberately no shared-token credit, see [Scheduler](Scheduler.md))
 - Delegates metrics fetching to a `MetricsClient` implementation
 
 ### 4. Program State (`program/state.py`)
