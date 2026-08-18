@@ -103,6 +103,37 @@ Releases a program and frees its tracked resources.
 }
 ```
 
+## Weight Sync
+
+### `POST /weight_sync/begin`
+
+Closes admission for a weight sync: new requests and resumed waiters are held at the barrier until `/weight_sync/end` (a watchdog auto-exits after 300s as a safety net). Requests already in flight are **not** drained.
+
+**Response**:
+
+```json
+{
+  "status": "ok",
+  "weight_sync_active": true,
+  "requests_in_flight": 2
+}
+```
+
+Idempotent — a caller that needs full backend quiescence stops issuing requests and re-POSTs until `requests_in_flight` is `0` before touching weights (see [Scheduler](Scheduler.md)).
+
+### `POST /weight_sync/end`
+
+Exits weight sync mode and releases every request held at the barrier.
+
+**Response**:
+
+```json
+{
+  "status": "ok",
+  "weight_sync_active": false
+}
+```
+
 ## Monitoring
 
 ### `GET /health`
