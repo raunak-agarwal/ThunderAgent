@@ -119,7 +119,6 @@ Per-program timing instrumentation tracking:
    - **TR mode**: Checks capacity, may pause the program and wait for the scheduler to resume it
 4. Request is forwarded to the assigned backend via `proxy_request()`
 5. Response usage info is extracted; `router.update_program_after_request()` transitions the program to `ACTING` status
-6. The periodic scheduler (`_scheduled_check`) runs every N seconds:
-   - Fetches fresh metrics from all backends
-   - Resumes waiting programs via BFD bin-packing (`_greedy_resume`)
-   - Pauses programs on overloaded backends (`_pause_until_safe`)
+6. The scheduler loop runs a full tick (`_scheduled_check`) every N seconds, and an immediate reconcile pass whenever scheduling-relevant state changes (enqueue, release, step completion, weight-sync exit):
+   - Tick only: fetches fresh metrics from all backends, runs the idle-lease GC
+   - Every wake: resumes waiting programs (`_greedy_resume`) and pauses programs on overloaded backends (`_pause_until_safe`) — no network I/O on kicked wakes

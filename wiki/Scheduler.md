@@ -59,18 +59,23 @@ There is deliberately **no prefix-dedup credit** in the formula — a prefix sha
 
 A backend is **over capacity** when `capacity_used > total_tokens_capacity`.
 
-## Periodic Scheduler
+## Scheduler Loop
 
-The scheduler runs a background loop every `--scheduler-interval` seconds (default 5s), and **wakes immediately** whenever a request-ready program is enqueued (kicks coalesce into a single event, so a quiet queue costs no extra passes):
+The scheduler runs a background loop every `--scheduler-interval` seconds (default 5s):
 
 ```
-_scheduled_check():
+_scheduled_check():                       # periodic tick
   1. Fetch fresh metrics (health signal + diagnostics only; capacity comes
      from the cache config and program tracking, never from the usage gauge)
   2. Release programs whose idle lease expired (_release_expired_programs)
-  3. Resume waiting programs (_greedy_resume)
-  4. Check each backend for capacity overflow (_pause_until_safe)
+  3. _reconcile()
+
+_reconcile():                             # every wake, periodic or kicked
+  a. Resume waiting programs (_greedy_resume)
+  b. Check each backend for capacity overflow (_pause_until_safe)
 ```
+
+It also **wakes immediately** whenever scheduling-relevant state changes: a request-ready program is enqueued, a program is released, a step completes (the authoritative usage may correct the estimate downward, and a marked program pauses), or weight sync exits (which re-issues any kick the loop consumed-but-skipped during the sync). A kicked wake runs **`_reconcile` only** — placement on tracked state and cached health, deliberately no network I/O, so one slow replica's metrics scrape (10s timeout) cannot delay placement everywhere. Kicks coalesce into a single event: a quiet system costs no extra passes, and a kick landing mid-pass triggers exactly one follow-up.
 
 ### Pause Logic (`_pause_until_safe`)
 
