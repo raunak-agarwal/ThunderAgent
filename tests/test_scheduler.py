@@ -263,6 +263,86 @@ def test_step_completion_wakes_queued_request():
     run(body())
 
 
+def test_sustained_kicks_do_not_starve_maintenance():
+    """Round-10 repro: the old single loop's timeout restarted on every
+    kick, so continuous completion/release kicks starved metrics refresh
+    and lease GC indefinitely. Maintenance now runs on its own task with a
+    fixed cadence that kick traffic cannot reset."""
+    async def body():
+        router = make_router(scheduler_interval=0.1)
+        rounds = []
+
+        async def fake_maintenance():
+            rounds.append(1)
+        router._maintenance_check = fake_maintenance
+
+        await router.start()
+        for _ in range(12):  # kick every 30ms for ~360ms (> 3 intervals)
+            router.kick_scheduler()
+            await asyncio.sleep(0.03)
+        assert rounds  # maintenance ran despite continuous kicks
+        await router.stop()
+    run(body())
+
+
+def test_kick_reconciles_while_maintenance_blocked_on_metrics():
+    """Round-10 repro: with one task, a kick arriving while the periodic
+    pass sat inside a slow metrics fetch (10s timeout per replica) waited
+    for that I/O. The scheduler task is independent: placement must proceed
+    while maintenance is blocked."""
+    async def body():
+        router = make_router(scheduler_interval=0.05)
+        gate = asyncio.Event()
+
+        async def blocked_fetch():
+            await gate.wait()
+            return True
+        router.backends["http://backend0"].metrics_client.fetch_metrics = blocked_fetch
+
+        passes = []
+
+        async def spy_reconcile():
+            passes.append(1)
+        router._reconcile = spy_reconcile
+
+        await router.start()
+        await asyncio.sleep(0.12)  # maintenance is now stuck inside the fetch
+        before = len(passes)
+        router.kick_scheduler()
+        for _ in range(100):
+            if len(passes) > before:
+                break
+            await asyncio.sleep(0.01)
+        assert len(passes) > before  # reconciled despite blocked maintenance
+        gate.set()
+        await router.stop()
+    run(body())
+
+
+def test_scheduler_pause_wakes_queued_request():
+    """Round-10 repro: the overflow phase pauses an idle ACTING hog and
+    frees the whole backend — but _greedy_resume had already run earlier in
+    the same pass, skipping the queued small request. The pause must kick a
+    follow-up reconcile that places it (fixed-point iteration), not strand
+    it until the next external event."""
+    async def body():
+        router = make_router(capacity=1_000, scheduler_interval=3600)
+        hog = add_program(router, "hog", tokens=1_000, status=ProgramStatus.ACTING,
+                          backend_url="http://backend0", acting_age=5.0)
+        await router.start()
+
+        small = router.get_or_create_program("small")
+        ok = await asyncio.wait_for(
+            router.update_program_before_request("small", small, PAYLOAD),
+            timeout=2.0)
+
+        assert ok
+        assert small.backend_url == "http://backend0"
+        assert hog.state == ProgramState.PAUSED
+        await router.stop()
+    run(body())
+
+
 def test_queued_oversized_candidate_defers_new_arrival_one_pass_not_one_tick():
     """Round-8 repro: a waiting-tier candidate that currently fits nowhere
     claims every backend, so a new arrival queues behind it — but enqueueing
@@ -1060,7 +1140,7 @@ def test_unresident_prefill_earns_no_credit():
         async def fetch_ok():
             return True
         backend.metrics_client.fetch_metrics = fetch_ok
-        await router._scheduled_check()
+        await router._maintenance_check()
 
         assert backend.remaining_capacity() == 10_000 - (9_000 + 100)
         assert router._select_backend_for_new_program(9_000) is None
@@ -1301,7 +1381,7 @@ def test_lease_releases_idle_program_and_spares_live_ones():
         waiting.waiting_event = asyncio.Event()
         waiting.waiters = 1
 
-        await router._scheduled_check()
+        await router._maintenance_check()
 
         assert "dead" not in router.programs
         assert "dead" not in router.backends[url]._programs
@@ -1318,7 +1398,7 @@ def test_lease_disabled_when_zero():
                            backend_url="http://backend0", acting_age=10_000.0)
         dead.last_activity = time.time() - 10_000.0
 
-        await router._scheduled_check()
+        await router._maintenance_check()
         assert "dead" in router.programs
         await router.client.aclose()
     run(body())

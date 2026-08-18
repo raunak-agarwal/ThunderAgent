@@ -155,8 +155,10 @@ class MultiBackendRouter:
             limits=httpx.Limits(max_connections=None, max_keepalive_connections=None),
         )
         
-        # Scheduler task for periodic capacity check
+        # Scheduler task (event-driven reconcile) and maintenance task
+        # (fixed-cadence metrics + lease GC) — see _scheduler_loop
         self._scheduler_task: Optional[asyncio.Task] = None
+        self._maintenance_task: Optional[asyncio.Task] = None
         self._scheduler_stop = False
         self._scheduler_interval = scheduler_interval
         # Event-driven wake-up for the scheduler loop (see kick_scheduler)
@@ -190,11 +192,14 @@ class MultiBackendRouter:
             for backend in self.backends.values():
                 await backend.start_monitoring(config.metrics_interval)
         
-        # Start the periodic scheduler if scheduling is enabled
+        # Start the scheduler (event-driven) and maintenance (fixed-cadence)
+        # tasks if scheduling is enabled — separate tasks so kicked
+        # reconciles and the metrics scrape cannot starve each other.
         if self.scheduling_enabled:
             self._scheduler_stop = False
             self._scheduler_task = asyncio.create_task(self._scheduler_loop())
-            logger.info(f"Started scheduler loop (interval={self._scheduler_interval}s)")
+            self._maintenance_task = asyncio.create_task(self._maintenance_loop())
+            logger.info(f"Started scheduler + maintenance loops (interval={self._scheduler_interval}s)")
         elif self.program_lease_seconds > 0:
             # Default (pure-proxy) mode has no scheduler tick, but the idle
             # lease still needs a heartbeat or programs accumulate forever.
@@ -213,16 +218,18 @@ class MultiBackendRouter:
                 pass
             self._weight_sync_watchdog = None
 
-        # Stop the scheduler
-        if self._scheduler_task:
-            self._scheduler_stop = True
-            self._scheduler_task.cancel()
-            try:
-                await self._scheduler_task
-            except asyncio.CancelledError:
-                pass
-            self._scheduler_task = None
-            logger.info("Stopped scheduler loop")
+        # Stop the scheduler and maintenance tasks
+        self._scheduler_stop = True
+        for attr in ("_scheduler_task", "_maintenance_task"):
+            task = getattr(self, attr)
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                setattr(self, attr, None)
+        logger.info("Stopped scheduler loops")
         
         # Stop metrics monitoring on each backend
         for backend in self.backends.values():
@@ -874,6 +881,12 @@ class MultiBackendRouter:
         else:
             state.waiting_event.clear()
 
+        # A pause frees GPU capacity. When it happens inside a reconcile
+        # pass (overflow demotion, swap), work that pass already skipped may
+        # now fit — the coalesced kick schedules exactly one follow-up pass,
+        # iterating reconcile to a fixed point instead of stranding queued
+        # requests until the next external event or maintenance round.
+        self.kick_scheduler()
         logger.info(f"Paused program {program_id} from {backend.url} "
                     f"(tokens={state.total_tokens}, tier={tier})")
 
@@ -978,51 +991,66 @@ class MultiBackendRouter:
     def kick_scheduler(self) -> None:
         """Notify the scheduler that scheduling-relevant state changed.
 
-        Wakes the loop for an immediate reconcile pass instead of waiting
-        out the tick. Fired whenever queued work might newly be placeable —
-        a request-ready program was enqueued (the fairness gate defers
-        arbitration to _greedy_resume's ordered pass: elders are considered
-        first and skipped only while presently unplaceable), a program was
-        released, a step finished (authoritative token correction, possibly
-        pausing a marked program), or weight sync exited (which re-issues
-        any kick the loop consumed-but-skipped during the sync). Kicks
-        coalesce (an Event, not a queue), and this is a no-op when the loop
-        is not running (default mode).
+        Wakes the scheduler task for an immediate reconcile pass. Fired
+        whenever queued work might newly be placeable — a request-ready
+        program was enqueued (the fairness gate defers arbitration to
+        _greedy_resume's ordered pass: elders are considered first and
+        skipped only while presently unplaceable), a program was released,
+        a step finished (authoritative token correction, possibly pausing a
+        marked program), a program was paused/demoted (freed GPU capacity —
+        this is how reconcile iterates to a fixed point: a pass that pauses
+        kicks its own follow-up), weight sync exited (re-issuing any kick
+        consumed-but-skipped during the sync), or a maintenance round ended
+        (so reconcile also runs at least once per interval, on fresh
+        health). Kicks coalesce (an Event, not a queue), and this is a
+        no-op when the loop is not running (default mode).
         """
         self._scheduler_wake.set()
 
     async def _scheduler_loop(self):
-        """Scheduler loop: periodic full ticks plus kicked reconcile passes.
+        """Event-driven scheduler: wait for kicks, reconcile, repeat.
 
-        The periodic tick refreshes metrics and runs lease GC before
-        reconciling; a kicked wake reconciles immediately on tracked state
-        and cached health only — no network I/O, so one slow replica's
-        metrics scrape (10s timeout) cannot delay placement everywhere.
-        The wake flag is cleared before the pass, so a kick arriving
-        mid-pass triggers exactly one follow-up (it may be for state the
-        running pass's snapshot missed).
+        Deliberately a separate task from _maintenance_loop so the two
+        cannot starve each other: a kicked reconcile never waits behind the
+        sequential metrics scrape (10s timeout per slow replica), and
+        sustained kicks never delay maintenance (the old single-loop
+        timeout restarted on every wake, letting continuous completion/
+        release kicks starve metrics refresh and lease GC indefinitely).
+        All reconciles run on this one task, so they are never concurrent
+        with each other. The wake flag is cleared before the pass; a kick
+        landing mid-pass triggers exactly one follow-up.
         """
         while not self._scheduler_stop:
             try:
-                periodic = False
-                try:
-                    await asyncio.wait_for(self._scheduler_wake.wait(),
-                                           timeout=self._scheduler_interval)
-                except asyncio.TimeoutError:
-                    periodic = True
+                await self._scheduler_wake.wait()
                 self._scheduler_wake.clear()
                 if self._weight_sync_active:
                     # Skip during weight sync; both sync exit paths re-kick,
                     # so a consumed wake is re-issued rather than lost.
                     continue
-                if periodic:
-                    await self._scheduled_check()
-                else:
-                    await self._reconcile()
+                await self._reconcile()
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Scheduler error: {e}", exc_info=True)
+
+    async def _maintenance_loop(self):
+        """Fixed-cadence maintenance: metrics + lease GC, then kick.
+
+        Runs every _scheduler_interval seconds regardless of kick traffic.
+        It never reconciles itself — it ends each round with a kick so the
+        scheduler task reconciles on the fresh health/metrics state.
+        """
+        while not self._scheduler_stop:
+            try:
+                await asyncio.sleep(self._scheduler_interval)
+                if self._weight_sync_active:
+                    continue  # sync exit re-kicks; next round refreshes
+                await self._maintenance_check()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Maintenance error: {e}", exc_info=True)
 
     async def _lease_loop(self):
         """Idle-lease GC heartbeat for default (non-scheduling) router mode."""
@@ -1035,30 +1063,33 @@ class MultiBackendRouter:
             except Exception as e:
                 logger.error(f"Lease GC error: {e}", exc_info=True)
 
-    async def _scheduled_check(self):
-        """Periodic tick: refresh metrics, run lease GC, then reconcile."""
-        # Step 1: Fetch fresh metrics (health signal + diagnostics only —
-        # capacity comes from the cache config and program tracking; no
-        # capacity term is ever derived from the usage gauge or from
-        # cached_tokens, see the Capacity Check rationale in backend/state.py).
+    async def _maintenance_check(self):
+        """One maintenance round: refresh metrics, run lease GC, then kick."""
+        # Fetch fresh metrics (health signal + diagnostics only — capacity
+        # comes from the cache config and program tracking; no capacity term
+        # is ever derived from the usage gauge or from cached_tokens, see
+        # the Capacity Check rationale in backend/state.py).
         for backend in self.backends.values():
             await backend.fetch_metrics()
 
-        # Step 2: Release programs whose idle lease has expired
+        # Release programs whose idle lease has expired
         if self.program_lease_seconds > 0:
             await self._release_expired_programs()
 
-        # Steps 3-4: placement
-        await self._reconcile()
+        # Let the scheduler task reconcile on the refreshed state.
+        self.kick_scheduler()
 
     async def _reconcile(self):
         """Placement pass on tracked state only — deliberately no network I/O.
 
-        Runs on every wake, periodic or kicked. Kicked wakes exist to cut
+        Runs on the scheduler task for every kick. Kicked wakes exist to cut
         queueing latency, and a sequential metrics scrape first (with a slow
         replica timing out at 10s) would erase exactly that — so metrics
-        refresh and lease GC stay on the periodic tick, and this pass uses
-        cached health with live program tracking.
+        refresh and lease GC live in the maintenance loop, and this pass
+        uses cached health with live program tracking. A pass that pauses
+        anything kicks its own follow-up (via _pause_program), so freed
+        capacity reaches work this pass already skipped: reconcile iterates
+        to a fixed point instead of stranding it until the next event.
         """
         # Resume waiting programs (uses decay-adjusted capacity if enabled)
         await self._greedy_resume()
