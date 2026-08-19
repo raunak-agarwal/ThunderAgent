@@ -74,7 +74,7 @@ Response format:
 
 ## Metrics Monitoring
 
-Enable with `--metrics`. Configure the polling interval with `--metrics-interval` (default: 5.0s).
+Enable with `--metrics`. Configure the polling interval with `--metrics-interval` (default: 5.0s). Each backend's monitor loop is the **single scraper**: while it runs, the scheduler's maintenance loop does not fetch metrics itself (with `--metrics` off, maintenance fetches once per scheduler tick instead).
 
 ### What is Monitored
 
@@ -142,4 +142,4 @@ Each backend maintains a ring buffer of the last 12 metrics samples. This is use
 }
 ```
 
-`shared_prefix_tokens` is a diagnostic — the sum of engine-attested first-request cache hits, deliberately never a capacity credit (see [Scheduler](Scheduler.md)). `shared_tokens` is a deprecated compatibility field for clients that read the old capacity credit; its only safe value is 0. `retired_program_tokens` / `retired_program_count` track programs released while a request was still in flight — the reservation counts against capacity until the request actually finishes (see [Scheduler](Scheduler.md)).
+`shared_prefix_tokens` is a diagnostic — the sum of engine-attested first-request cache hits, deliberately never a capacity credit (see [Scheduler](Scheduler.md)). `shared_tokens` is a deprecated compatibility field for clients that read the old capacity credit; its only safe value is 0. `retired_program_tokens` / `retired_program_count` track programs released while a request was still in flight — the reservation counts against capacity until the request actually finishes, growing with the request's streaming progress in the meantime (see [Scheduler](Scheduler.md)).

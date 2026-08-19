@@ -60,7 +60,7 @@ ThunderAgent/
 │   └── state.py                   # ProfileState, StepMetrics, CSV export
 └── scheduler/
     ├── __init__.py
-    ├── router.py                  # MultiBackendRouter: scheduling, pause/resume, BFD
+    ├── router.py                  # MultiBackendRouter: scheduling, pause/resume, placement
     └── vllm_request_processor.py  # HTTP forwarding, SSE parsing, usage extraction
 ```
 
@@ -82,7 +82,7 @@ The entry point for all HTTP traffic. Defines routes for:
 The central orchestrator. Responsibilities:
 - **Program lifecycle**: Create, track, pause, resume, and release programs
 - **Backend assignment**: Assign new programs to backends based on capacity
-- **Capacity scheduling** (TR mode): Event-driven scheduler that pauses overloaded backends and resumes waiting programs — Best Fit Decreasing (BFD) bin-packing under the `size` policy; under the `idleness` policy, MORI priority order (least idle first) with best-fit placement
+- **Capacity scheduling** (TR mode): Event-driven scheduler that pauses overloaded backends and resumes waiting programs — under the `size` policy, smallest-first selection (the paper's S_restore = 1/c) then largest-first packing onto the most-available replica; under the `idleness` policy, MORI priority order (least idle first) with most-available placement
 - **Request proxying**: Forward requests to the assigned backend, handle streaming/non-streaming responses
 - **Token estimation**: Maintain a global `char_to_token_ratio` for estimating token counts from payload size
 
@@ -120,5 +120,5 @@ Per-program timing instrumentation tracking:
 4. Request is forwarded to the assigned backend via `proxy_request()`
 5. Response usage info is extracted; `router.update_program_after_request()` transitions the program to `ACTING` status
 6. Scheduling runs as two independent tasks (see [Scheduler](Scheduler.md)):
-   - Maintenance loop, every N seconds: fetches fresh metrics from all backends, runs the idle-lease GC, then kicks the scheduler
+   - Maintenance loop, every N seconds: refreshes metrics (only for backends without their own monitor — with `--metrics` on, each backend's monitor loop is the single scraper), runs the idle-lease GC, then kicks the scheduler
    - Scheduler loop, event-driven: on every kick (enqueue, release, step completion, pause/demotion, weight-sync exit, maintenance round) it resumes waiting programs (`_greedy_resume`) and pauses programs on overloaded backends (`_pause_until_safe`) — no network I/O, ever

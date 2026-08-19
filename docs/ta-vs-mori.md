@@ -21,7 +21,9 @@ SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
   in the router; KV is never touched — the engine's own LRU evicts it while
   the program stays quiet.
 - **Under capacity → resume** from a global queue: priority
-  pending-REASONING > new > ACTING; Best-Fit-Decreasing across backends.
+  pending-REASONING > new > ACTING, smallest context first within each
+  (restore score S_restore = 1/c + I(τ=R)); placed on the node with the
+  most available capacity (§4.3.2).
   Capacity is estimated optimistically by decaying each acting program's
   tokens: weight = 2^(−t/halflife), halflife defaulting to one tick.
   Exponential is the only memoryless form (paper Thm. F.1); the decay
@@ -115,10 +117,11 @@ paper's CPU queue is persistent; failing to promote is not evidence the
 DRAM copy was evicted) and retries next tick. Residency is destroyed only
 by release or by the origin leaving the configuration, which reclassifies
 the entry to the waiting tier; waiting and new programs place cross-replica
-onto the tightest-fitting backend (best fit), in ι order — the idleness
-policy never reorders by size, unlike the size policy's BFD, because the
-promotion order *is* MORI's priority. Selection and placement are a single
-pass, so an unplaceable program never starves placeable ones. Under the idleness policy a ready
+onto the backend with the most available capacity (§4.3.1: "selecting the
+replica with the most available capacity first"), in ι order — the idleness
+policy never reorders by size, unlike the size policy's largest-first
+packing phase, because the promotion order *is* MORI's priority; a
+candidate that fits nowhere is skipped without blocking later ones. Under the idleness policy a ready
 program that fits nowhere can **swap**: ACTING residents strictly more idle
 than it are demoted, most idle first, until it fits — MORI's displacement,
 made thrash-free by the strict inequality; the candidate leaves the pool

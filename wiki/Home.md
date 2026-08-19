@@ -20,7 +20,7 @@ Besides serving, ThunderAgent also integrates into the rollout phase of RL train
 | [Getting Started](Getting-Started.md) | Installation, quick start, and integration guide |
 | [Configuration](Configuration.md) | CLI arguments and runtime configuration |
 | [API Reference](API-Reference.md) | REST API endpoints exposed by ThunderAgent |
-| [Scheduler](Scheduler.md) | Program-aware scheduling: TR mode, pause/resume, BFD bin-packing |
+| [Scheduler](Scheduler.md) | Program-aware scheduling: TR mode, pause/resume, cross-replica packing |
 | [Backend Support](Backend-Support.md) | vLLM, SGLang, and SkyRL backend integration |
 | [Profiling and Metrics](Profiling-and-Metrics.md) | Profiling, metrics monitoring, and CSV export |
 | [Examples](Examples.md) | Inference, rollout, and RL training examples |
