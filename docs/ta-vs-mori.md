@@ -81,9 +81,11 @@ SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
 ## Status in this repo
 
 **Implemented (router-side MORI):** each program tracks its last 5 steps as
-(reasoning s, tool-call s) pairs — queue waits excluded, ongoing interval
-included, window held at k = 5 (an ongoing reasoning interval displaces the
-oldest completed step) — and scores idleness ι. With `--victim-policy
+(reasoning s, tool-call s) pairs — scheduler-imposed waits (resume queue,
+weight-sync barrier holds) excluded from both sides: a tool call ends when
+its next request *arrives*, reasoning starts when the request proceeds —
+ongoing interval included, window held at k = 5 (an ongoing reasoning
+interval displaces the oldest completed step) — and scores idleness ι. With `--victim-policy
 idleness` (default in `mori_serve.py`, which also defaults acting-token decay
 off, since MORI promotes on actual capacity), pause evicts the most idle
 program first and resume brings the least idle back first, size as tie-break.
@@ -116,17 +118,19 @@ origin cannot be made to fit this tick, it **stays in the CPU queue** (the
 paper's CPU queue is persistent; failing to promote is not evidence the
 DRAM copy was evicted) and retries next tick. Residency is destroyed only
 by release or by the origin leaving the configuration, which reclassifies
-the entry to the waiting tier; waiting and new programs place cross-replica
-onto the backend with the most available capacity (§4.3.1: "selecting the
-replica with the most available capacity first"), in ι order — the idleness
-policy never reorders by size, unlike the size policy's largest-first
-packing phase, because the promotion order *is* MORI's priority; a
-candidate that fits nowhere is skipped without blocking later ones. Under the idleness policy a ready
-program that fits nowhere can **swap**: ACTING residents strictly more idle
-than it are demoted, most idle first, until it fits — MORI's displacement,
-made thrash-free by the strict inequality; the candidate leaves the pool
-first so its own CPU reservation never counts against its swap victim's
-admission.
+the entry to the waiting tier; waiting and new programs are selected in ι
+order within the capacity budget and the selected set is packed
+largest-first onto the backend with the most available capacity — §4.3.1's
+BFD for waiting-queue promotions, "selecting the replica with the most
+available capacity first"; packing order cannot weaken ι priority because
+every placement lands before any waiter's coroutine runs. A ready program
+still unplaced after packing (fragmented or passed over by the budget) can
+**swap**, in ι order: ACTING residents strictly more idle than it are
+demoted, most idle first, until it fits — MORI's displacement, made
+thrash-free by the strict inequality; replicas are tried most-available
+first so the swap lands where it evicts the least, and the candidate
+leaves the pool first so its own CPU reservation never counts against its
+swap victim's admission.
 
 **Known divergences (router side):** exact residency needs the engine
 coupling below — DRAM admission is modeled, not enforced against LMCache's

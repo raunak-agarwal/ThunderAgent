@@ -37,7 +37,7 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 
 - Program-aware capacity scheduling across backends
 - Tracks KV-cache usage per backend via metrics monitoring
-- Pauses programs when backends are overloaded; resumes them smallest-first within capacity, packed largest-first onto the most-available replica (`size` policy) or in MORI priority order with most-available placement (`idleness` policy)
+- Pauses programs when backends are overloaded; resumes them by selecting in priority order within capacity — smallest-first (`size` policy) or least idle first (`idleness` policy) — then packing the selected set largest-first onto the most-available replica (idleness adds an ι-ordered swap fallback)
 - Requires `--metrics` to be enabled for accurate capacity tracking
 
 ## Acting Token Weight
