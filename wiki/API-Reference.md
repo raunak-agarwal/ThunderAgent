@@ -165,9 +165,12 @@ Health check endpoint with system overview.
       "future_paused_tokens": 0
     }
   },
+  "requests_in_flight": 2,
   "profile_enabled": true
 }
 ```
+
+`requests_in_flight` is a read-only mirror of the weight-sync drain counter — the same number `/weight_sync/begin` reports, without closing admission. Useful for monitoring (see [Deployment Canary](Deployment-Canary.md)); a value that will not drain to zero also blocks weight-sync quiescence.
 
 ### `GET /metrics`
 

@@ -23,4 +23,5 @@ Besides serving, ThunderAgent also integrates into the rollout phase of RL train
 | [Scheduler](Scheduler.md) | Program-aware scheduling: TR mode, pause/resume, cross-replica packing |
 | [Backend Support](Backend-Support.md) | vLLM, SGLang, and SkyRL backend integration |
 | [Profiling and Metrics](Profiling-and-Metrics.md) | Profiling, metrics monitoring, and CSV export |
+| [Deployment Canary](Deployment-Canary.md) | Rollout runbook: signals, alerts, spot checks, multi-replica bring-up |
 | [Examples](Examples.md) | Inference, rollout, and RL training examples |
