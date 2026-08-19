@@ -122,8 +122,10 @@ the entry to the waiting tier; waiting and new programs are selected in ι
 order within the capacity budget and the selected set is packed
 largest-first onto the backend with the most available capacity — §4.3.1's
 BFD for waiting-queue promotions, "selecting the replica with the most
-available capacity first"; packing order cannot weaken ι priority because
-every placement lands before any waiter's coroutine runs. A ready program
+available capacity first". The packing is planned against shadow
+capacities and trimmed lowest-priority-first until it fully packs before
+anything is committed, so packing order never trades a higher-ranked
+candidate for lower-ranked ones. A ready program
 still unplaced after packing (fragmented or passed over by the budget) can
 **swap**, in ι order: ACTING residents strictly more idle than it are
 demoted, most idle first, until it fits — MORI's displacement, made
