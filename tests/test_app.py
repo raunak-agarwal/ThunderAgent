@@ -1,5 +1,6 @@
 """End-to-end tests through the FastAPI routes with a mocked vLLM backend."""
 import asyncio
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -424,5 +425,51 @@ def test_requests_in_flight_survives_release():
             assert resp.json()["requests_in_flight"] == 0
 
             await client.post("/weight_sync/end")
+        await router.client.aclose()
+    run(body())
+
+
+def test_stream_header_failure_does_not_leak_in_flight():
+    """Round-14 repro end-to-end: the ASGI send fails at http.response.start,
+    so the streaming body iterator never starts and its finally never runs.
+    The response-lifecycle finalizer must still fire — otherwise the program
+    stays REASONING forever (in_flight > 0 exempts it from the idle lease)
+    and the weight-sync drain poll never reaches zero until restart."""
+    async def body():
+        def handler(request):
+            return httpx.Response(
+                200,
+                content=b'data: {"choices": [{"delta": {"content": "hi"}}]}\n\ndata: [DONE]\n\n',
+                headers={"content-type": "text/event-stream"})
+
+        app, router = make_app(handler)
+
+        payload = json.dumps({"program_id": "p1", "stream": True,
+                              "messages": [{"role": "user", "content": "hi"}]}).encode()
+        sent = {"body": False}
+
+        async def receive():
+            if not sent["body"]:
+                sent["body"] = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await asyncio.Event().wait()  # no disconnect ever arrives
+
+        async def failing_send(message):
+            raise RuntimeError("client vanished before headers")
+
+        scope = {"type": "http", "http_version": "1.1", "method": "POST",
+                 "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions",
+                 "root_path": "", "query_string": b"", "scheme": "http",
+                 "headers": [(b"content-type", b"application/json")],
+                 "server": ("test", 80), "client": ("test", 1)}
+        try:
+            await app(scope, receive, failing_send)
+        except BaseException:
+            pass  # the send failure propagates; the accounting is the point
+
+        state = router.programs["p1"]
+        assert state.in_flight == 0
+        assert router.requests_in_flight == 0
+        assert state.status == ProgramStatus.ACTING  # finalized, lease-collectable
         await router.client.aclose()
     run(body())

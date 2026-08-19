@@ -122,3 +122,78 @@ def test_streaming_without_usage_still_finalizes_with_none():
                 pass
         assert calls == [(None, None, None, None)]
     run(body())
+
+
+def test_streaming_finalizes_when_response_start_fails():
+    """Round-14 repro: if the ASGI server raises while sending
+    http.response.start, the body iterator is never started — and Python
+    runs no finally in a generator whose body was never entered. The
+    finalizer owned by the response lifecycle must fire instead."""
+    async def body():
+        calls, on_usage = collect_usage()
+
+        def handler(request):
+            return streaming_response(sse({"choices": [{"delta": {"content": "hi"}}]}))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions", {"stream": True},
+                on_usage=on_usage)
+
+            async def receive():
+                await asyncio.Event().wait()  # no disconnect ever arrives
+
+            async def failing_send(message):
+                raise RuntimeError("client vanished before headers")
+
+            try:
+                await resp({"type": "http"}, receive, failing_send)
+            except BaseException:
+                pass  # the send failure propagates; finalization is the point
+        assert calls == [(None, None, None, None)]  # exactly once, no usage
+    run(body())
+
+
+class ExplodingCloseStream(httpx.AsyncByteStream):
+    """Two-chunk stream whose close fails (broken upstream teardown).
+
+    Two chunks matter: a fully consumed httpx stream short-circuits
+    aclose(), so the failing close only fires on PARTIAL-stream teardown —
+    the client-disconnect-mid-generation case."""
+
+    def __init__(self, *chunks: bytes):
+        self._chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self):
+        raise RuntimeError("upstream close failed")
+
+
+def test_streaming_finalizes_when_upstream_close_fails():
+    """Round-14 repro: the upstream close used to run before on_usage with
+    nothing between them — a close that raises during partial-stream
+    teardown skipped finalization and leaked the request forever. on_usage
+    must fire even then."""
+    async def body():
+        calls, on_usage = collect_usage()
+
+        def handler(request):
+            return httpx.Response(200, stream=ExplodingCloseStream(
+                b'data: {"choices": [{"delta": {"content": "hi"}}]}\n\n',
+                b"data: [DONE]\n\n"),
+                headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions", {"stream": True},
+                on_usage=on_usage)
+            await resp.body_iterator.__anext__()  # first chunk only...
+            try:
+                await resp.body_iterator.aclose()  # ...then client disconnects
+            except BaseException:
+                pass  # the close failure propagates; finalization is the point
+        assert calls == [(None, None, None, None)]  # exactly once despite the raise
+    run(body())

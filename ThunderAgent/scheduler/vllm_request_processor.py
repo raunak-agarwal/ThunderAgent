@@ -148,13 +148,39 @@ async def forward_streaming_request(
     status = resp.status_code
     media_type = resp.headers.get("content-type")
 
+    # Usage extracted from the stream, shared with the finalizer. A mutable
+    # box because the finalizer may run from the response lifecycle even
+    # when the body iterator never started.
+    usage: Dict[str, Optional[int]] = {
+        "total": None, "prompt": None, "completion": None, "cached": None}
+    finalized = False
+
+    async def finalize():
+        """Idempotent stream finalizer: close upstream, then report usage.
+
+        Owned by the response lifecycle, not just the body iterator — a
+        generator that is never started (the ASGI server fails while
+        sending http.response.start) runs no finally at all, so the
+        _FinalizingStreamingResponse below calls this again as a safety
+        net. The upstream close is wrapped in try/finally so on_usage runs
+        even when closing fails — otherwise the request leaks: the program
+        stays REASONING (immune to the idle lease while counted in-flight)
+        and the weight-sync drain poll never reaches zero.
+        """
+        nonlocal finalized
+        if finalized:
+            return
+        finalized = True
+        try:
+            await resp_cm.__aexit__(None, None, None)
+        finally:
+            if on_usage is not None:
+                await on_usage(usage["total"], usage["prompt"],
+                               usage["completion"], usage["cached"])
+
     async def iterator():
         buffer = b""
         usage_extracted = False
-        total_tokens: Optional[int] = None
-        prompt_tokens: Optional[int] = None
-        completion_tokens: Optional[int] = None
-        cached_tokens: Optional[int] = None
         first_token_seen = False
         token_count = 0  # Track cumulative generated tokens
         last_reported_count = 0  # Last count reported via on_token_progress
@@ -196,27 +222,48 @@ async def forward_streaming_request(
                             continue
                         tt, pt, comp_t, ct = extract_usage_info(payload_obj)
                         if tt is not None:
-                            total_tokens = tt
-                            prompt_tokens = pt
-                            completion_tokens = comp_t
-                            cached_tokens = ct
+                            usage["total"] = tt
+                            usage["prompt"] = pt
+                            usage["completion"] = comp_t
+                            usage["cached"] = ct
                             usage_extracted = True
                 yield chunk
         finally:
-            await resp_cm.__aexit__(None, None, None)
             # Always finalize the step, even when the stream ends without usage
             # (client disconnect, backend error): total_tokens=None tells the
             # caller to fall back to its own estimate so the program still
             # leaves REASONING instead of holding full capacity weight forever.
-            if on_usage is not None:
-                await on_usage(total_tokens, prompt_tokens, completion_tokens, cached_tokens)
+            await finalize()
 
-    return StreamingResponse(
+    return _FinalizingStreamingResponse(
         iterator(),
+        finalize=finalize,
         status_code=status,
         headers=headers,
         media_type=media_type,
     )
+
+
+class _FinalizingStreamingResponse(StreamingResponse):
+    """StreamingResponse whose finalizer is owned by the response lifecycle.
+
+    The body iterator's finally alone is not enough: if the ASGI server
+    raises while sending http.response.start, the iterator is never
+    started, and Python runs no finally in a generator whose body was never
+    entered — the upstream stream and the usage callback would leak. The
+    outer finally here calls the same idempotent finalizer, so it is a
+    no-op on the normal path and the safety net on the never-started one.
+    """
+
+    def __init__(self, *args, finalize: Callable[[], Awaitable[None]], **kwargs):
+        super().__init__(*args, **kwargs)
+        self._finalize = finalize
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._finalize()
 
 
 async def forward_non_streaming_request(
