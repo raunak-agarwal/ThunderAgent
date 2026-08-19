@@ -505,10 +505,20 @@ class MultiBackendRouter:
         # Block if weight sync is in progress - new data-plane requests wait here
         if not self._weight_sync_event.is_set():
             logger.debug(f"Program {program_id} waiting for weight sync to complete")
-            await self._await_weight_sync_barrier()
+            # A request parked at the barrier IS liveness: count it as a
+            # waiter (the idle lease exempts waiters, and a pending sibling
+            # request must keep the program REASONING) and refresh
+            # last_activity — otherwise a program idle since before the sync
+            # began looks lease-expired while an active client's request is
+            # held here, and gets collected out from under it (503).
+            state.last_activity = time.time()
+            state.waiters += 1
+            try:
+                await self._await_weight_sync_barrier()
+            finally:
+                state.waiters -= 1
             if self.programs.get(program_id) is not state:
-                # Released while held (explicit release, or the idle lease —
-                # a request parked here has not registered any liveness yet).
+                # Released while held (explicit /programs/release).
                 # Proceeding would resurrect the terminated object into
                 # backend accounting; refuse and let the client retry.
                 return False
@@ -635,6 +645,15 @@ class MultiBackendRouter:
             prompt_tokens: Prompt/prefill tokens from vLLM response
             cached_tokens: Prefix-cache hits reported for this request's prompt
         """
+        if self.programs.get(program_id) is not state:
+            # The program was released (or replaced) while this request was
+            # in flight; the orphan object must not touch live accounting.
+            # If the release left a retired capacity reservation, drop it
+            # once the last in-flight request has finalized (the app layer
+            # decrements in_flight before calling here).
+            self._finalize_retired_reservation(state)
+            return
+
         state.last_activity = time.time()
 
         # Record first-request cache hits as a diagnostic (never a capacity
@@ -702,6 +721,26 @@ class MultiBackendRouter:
         # paused — so let queued work try now instead of at the next tick.
         self.kick_scheduler()
 
+    def _finalize_retired_reservation(self, state: Program) -> None:
+        """Drop the retired capacity reservation left by a mid-flight release.
+
+        Idempotent, and waits for the LAST in-flight request: the app layer
+        decrements in_flight before finalizing through
+        update_program_after_request, so in_flight == 0 here means the
+        backend-side KV of the released program is actually gone.
+        """
+        if state.retired_backend is None or state.in_flight > 0:
+            return
+        backend = self.backends.get(state.retired_backend)
+        state.retired_backend = None
+        if backend is not None:
+            backend.retired_tokens = max(0, backend.retired_tokens - state.retired_tokens)
+            backend.retired_count = max(0, backend.retired_count - 1)
+        state.retired_tokens = 0
+        # The reservation was real counted capacity; freeing it may unblock
+        # queued work right now, not at the next tick.
+        self.kick_scheduler()
+
     def update_program_tokens_streaming(self, state: Program, delta_tokens: int) -> None:
         """Update program tokens incrementally during streaming.
         
@@ -737,6 +776,19 @@ class MultiBackendRouter:
             if state.waiting_event:
                 state.waiting_event.set()  # Unblock any waiting coroutine
         elif backend and state.state == ProgramState.ACTIVE:
+            if state.in_flight > 0:
+                # Release cannot cancel the backend-side request: its KV is
+                # physically live until it finishes. Unregistering alone
+                # would free fictional capacity — the kick below could
+                # resume queued work into space the released request still
+                # occupies. Keep a retired reservation on the backend until
+                # the last in-flight request finalizes (dropped by
+                # _finalize_retired_reservation via the app layer's
+                # finalization funnel).
+                state.retired_backend = backend.url
+                state.retired_tokens = state.total_tokens
+                backend.retired_tokens += state.retired_tokens
+                backend.retired_count += 1
             backend.unregister_program(program_id)
         
         # Clear mark if was marked (subtract the pledged snapshot, not the
@@ -1225,11 +1277,13 @@ class MultiBackendRouter:
         entirely — then the DRAM copy is unreachable and the candidate is
         reclassified to the waiting tier. An unhealthy origin is transient
         evidence (a metrics blip) and never destroys residency.
-        Waiting-tier and new candidates go to the backend with the most
-        remaining capacity, then (idleness policy) a swap on any backend.
-        Selection and placement are a single pass: a candidate that fits
-        nowhere is skipped without consuming any budget, so it can never
-        block later, smaller candidates (an aggregate preselection could).
+        Waiting-tier and new candidates place cross-replica with best fit
+        (tightest-fitting backend), ordered by _cross_replica_order — BFD
+        under the size policy, priority order under idleness — then
+        (idleness policy) a swap on any backend. Selection and placement
+        are a single pass: a candidate that fits nowhere is skipped without
+        consuming any budget, so it can never block later, smaller
+        candidates (an aggregate preselection could).
 
         Capacities are recomputed from live backend state per candidate, so
         placements, swaps, and decay stay consistent within the pass.
@@ -1293,7 +1347,7 @@ class MultiBackendRouter:
                 cpu_resumed += 1
 
             # --- Waiting-tier and new candidates: cross-replica ---
-            for state, info in waiting_ready + new_group:
+            for state, info in self._cross_replica_order(waiting_ready, new_group):
                 target = self._find_placement(
                     state, info, now, self._healthy_backends())
                 if target is None:
@@ -1311,14 +1365,45 @@ class MultiBackendRouter:
                     f"(cpu={cpu_resumed}, waiting={waiting_resumed}, new={new_resumed})"
                 )
 
+    def _cross_replica_order(
+        self,
+        waiting_ready: List[Tuple[Program, PausedInfo]],
+        new_group: List[Tuple[Program, PausedInfo]],
+    ) -> List[Tuple[Program, PausedInfo]]:
+        """Placement order for cross-replica candidates (waiting tier, then new).
+
+        Size policy: Best-Fit-Decreasing — largest candidate first, with
+        _find_placement picking the tightest-fitting backend. Placing in
+        ascending order onto the most-free backend (worst-fit increasing)
+        strands large candidates behind fragmentation the small ones cause:
+        two 1,000-token replicas and candidates needing [200, 300, 700, 800]
+        admit only three that way (the 800 fits nowhere), while BFD packs
+        all four. Descending order costs smaller candidates nothing — each
+        candidate is placed-or-skipped independently.
+
+        Idleness policy: the incoming order IS the priority (MORI §4.3,
+        least idle first) — busy programs regain the GPU before ones stuck
+        in long tool calls, and reordering by size would let a near-dead
+        large program jump a busy small one. Packing there is best-fit
+        placement only.
+
+        Tier priority (waiting-tier ready before new programs) holds under
+        both policies.
+        """
+        if self.victim_policy == "idleness":
+            return waiting_ready + new_group
+        return (sorted(waiting_ready, key=lambda c: -c[0].total_tokens)
+                + sorted(new_group, key=lambda c: -c[0].total_tokens))
+
     def _find_placement(
         self, state: Program, info: PausedInfo, now: float,
         backends: List[BackendState],
     ) -> Optional[BackendState]:
         """Find a backend among `backends` that fits the candidate.
 
-        Direct placement first — the fitting backend with the most remaining
-        capacity — then, under the idleness policy, a swap (demote-to-fit):
+        Direct placement first — best fit: the fitting backend with the
+        LEAST remaining capacity, so large holes stay whole for large
+        candidates — then, under the idleness policy, a swap (demote-to-fit):
         the candidate may displace ACTING residents strictly more idle than
         itself. Without the swap, an exactly-full backend never frees itself
         for ready work — demotion alone only triggers on overflow. Under the
@@ -1337,7 +1422,7 @@ class MultiBackendRouter:
         required = state.total_tokens + BUFFER_PER_PROGRAM
         fitting = [b for b in backends if self._resume_capacity(b) >= required]
         if fitting:
-            return max(fitting, key=self._resume_capacity)
+            return min(fitting, key=self._resume_capacity)
         if self.victim_policy != "idleness" or not backends:
             return None
         self.global_waiting_queue.pop(state.program_id, None)

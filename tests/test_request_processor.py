@@ -5,6 +5,7 @@ total_tokens=None when the response carried no usage (error responses,
 streams that end early). Without that, programs stay REASONING forever.
 """
 import asyncio
+import gzip
 import json
 
 import httpx
@@ -12,6 +13,7 @@ import httpx
 from conftest import make_router  # noqa: F401  (ensures sys.path setup)
 
 from ThunderAgent.scheduler.vllm_request_processor import (
+    forward_get_request,
     forward_non_streaming_request,
     forward_streaming_request,
 )
@@ -154,6 +156,138 @@ def test_streaming_finalizes_when_response_start_fails():
     run(body())
 
 
+def test_streaming_requests_continuous_usage_for_progress():
+    """Progress tracking needs cumulative usage in every chunk
+    (stream_options.continuous_usage_stats): event counting is not token
+    counting once speculative/batched decoding packs several tokens into one
+    SSE event. Without on_token_progress the request stays as before."""
+    async def body():
+        seen_payloads = []
+
+        def handler(request):
+            seen_payloads.append(json.loads(request.content))
+            return streaming_response(sse(
+                {"choices": [{"delta": {"content": "hi"}}]}))
+
+        calls, on_usage = collect_usage()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions", {"stream": True},
+                on_usage=on_usage, on_token_progress=lambda d: None)
+            async for _ in resp.body_iterator:
+                pass
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions", {"stream": True},
+                on_usage=on_usage)
+            async for _ in resp.body_iterator:
+                pass
+        assert seen_payloads[0]["stream_options"] == {
+            "include_usage": True, "continuous_usage_stats": True}
+        assert seen_payloads[1]["stream_options"] == {"include_usage": True}
+    run(body())
+
+
+def test_streaming_progress_uses_cumulative_usage_not_event_count():
+    """Speculative-decoding repro: one SSE event carrying six tokens. Per-event
+    counting sees ~1 "token" and reports no progress; cumulative usage
+    (continuous_usage_stats) reports all six. Overwrite-latest extraction also
+    matters here — extract-once would freeze final usage at the first chunk's
+    cumulative snapshot (completion=0) instead of the final totals."""
+    async def body():
+        calls, on_usage = collect_usage()
+        progress = []
+        payload_bytes = sse(
+            {"choices": [{"delta": {"role": "assistant"}}],
+             "usage": {"total_tokens": 10, "prompt_tokens": 10, "completion_tokens": 0}},
+            {"choices": [{"delta": {"content": "six tokens in one event"}}],
+             "usage": {"total_tokens": 16, "prompt_tokens": 10, "completion_tokens": 6}},
+            {"choices": [],
+             "usage": {"total_tokens": 16, "prompt_tokens": 10, "completion_tokens": 6}},
+        )
+
+        def handler(request):
+            return streaming_response(payload_bytes)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions", {"stream": True},
+                on_usage=on_usage, on_token_progress=progress.append,
+                token_progress_interval=4)
+            async for _ in resp.body_iterator:
+                pass
+        assert progress == [6]              # all six tokens, from cumulative usage
+        assert calls == [(16, 10, 6, None)]  # final chunk wins, not the first
+    run(body())
+
+
+def test_streaming_progress_ignores_role_and_usage_only_events():
+    """Role-only and usage-only chunks carry no tokens; counting them inflated
+    short streams (a 1-token stream counted as 3)."""
+    async def body():
+        calls, on_usage = collect_usage()
+        progress = []
+        payload_bytes = sse(
+            {"choices": [{"delta": {"role": "assistant"}}]},
+            {"choices": [{"delta": {"content": "hi"}}]},
+            {"choices": [],
+             "usage": {"total_tokens": 11, "prompt_tokens": 10, "completion_tokens": 1}},
+        )
+
+        def handler(request):
+            return streaming_response(payload_bytes)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions", {"stream": True},
+                on_usage=on_usage, on_token_progress=progress.append,
+                token_progress_interval=3)
+            async for _ in resp.body_iterator:
+                pass
+        assert progress == []               # 1 real token < interval of 3
+        assert calls == [(11, 10, 1, None)]
+    run(body())
+
+
+def test_non_streaming_strips_content_encoding_after_decode():
+    """httpx decodes resp.content; forwarding the upstream Content-Encoding
+    with the decoded body makes clients try to un-gzip plain JSON."""
+    async def body():
+        calls, on_usage = collect_usage()
+        body_json = {"choices": [{"message": {"content": "hi"}}],
+                     "usage": {"total_tokens": 30, "prompt_tokens": 20,
+                               "completion_tokens": 10}}
+        compressed = gzip.compress(json.dumps(body_json).encode())
+
+        def handler(request):
+            return httpx.Response(200, stream=ByteStream(compressed), headers={
+                "content-encoding": "gzip", "content-type": "application/json"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_non_streaming_request(
+                client, "http://backend/v1/chat/completions", {}, on_usage=on_usage)
+        assert "content-encoding" not in {k.lower() for k in resp.headers}
+        assert json.loads(resp.body) == body_json  # body really is decoded
+        assert calls == [(30, 20, 10, None)]
+    run(body())
+
+
+def test_get_proxy_strips_content_encoding_after_decode():
+    """Same header/body mismatch on the GET proxy path (/v1/models, etc.)."""
+    async def body():
+        body_json = {"object": "list", "data": [{"id": "m"}]}
+        compressed = gzip.compress(json.dumps(body_json).encode())
+
+        def handler(request):
+            return httpx.Response(200, stream=ByteStream(compressed), headers={
+                "content-encoding": "gzip", "content-type": "application/json"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_get_request(client, "http://backend/v1/models")
+        assert "content-encoding" not in {k.lower() for k in resp.headers}
+        assert json.loads(resp.body) == body_json
+    run(body())
+
+
 class ExplodingCloseStream(httpx.AsyncByteStream):
     """Two-chunk stream whose close fails (broken upstream teardown).
 
@@ -196,4 +330,61 @@ def test_streaming_finalizes_when_upstream_close_fails():
             except BaseException:
                 pass  # the close failure propagates; finalization is the point
         assert calls == [(None, None, None, None)]  # exactly once despite the raise
+    run(body())
+
+
+class SlowCloseStream(httpx.AsyncByteStream):
+    """Two-chunk stream whose close suspends until `gate` is set.
+
+    Models an asynchronous upstream teardown; two chunks for the same
+    reason as ExplodingCloseStream (a fully consumed httpx stream
+    short-circuits aclose)."""
+
+    def __init__(self, gate: asyncio.Event, *chunks: bytes):
+        self._gate = gate
+        self._chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self):
+        await self._gate.wait()
+        self.closed = True
+
+
+def test_streaming_finalize_survives_cancellation_mid_close():
+    """A caller cancelled DURING the upstream close (ASGI disconnect landing
+    mid-aclose) must neither abandon the close nor mark finalization done:
+    a boolean done-flag set before the close await did exactly that — the
+    lifecycle safety net then no-op'd and the upstream teardown never
+    finished. The retained shielded task lets the other lifecycle path await
+    the same finalization to completion."""
+    async def body():
+        calls, on_usage = collect_usage()
+        gate = asyncio.Event()
+        stream = SlowCloseStream(
+            gate,
+            b'data: {"choices": [{"delta": {"content": "hi"}}]}\n\n',
+            b"data: [DONE]\n\n")
+
+        def handler(request):
+            return httpx.Response(200, stream=stream,
+                                  headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions", {"stream": True},
+                on_usage=on_usage)
+            await resp.body_iterator.__anext__()  # partial consumption
+            close_task = asyncio.create_task(resp.body_iterator.aclose())
+            await asyncio.sleep(0.01)  # let it block inside the upstream close
+            close_task.cancel()
+            await asyncio.gather(close_task, return_exceptions=True)
+
+            gate.set()  # the upstream close can now complete
+            await resp._finalize()  # the response-lifecycle path (outer finally)
+            assert stream.closed  # the cancelled caller did not abandon the close
+        assert calls == [(None, None, None, None)]  # exactly once, after the close
     run(body())

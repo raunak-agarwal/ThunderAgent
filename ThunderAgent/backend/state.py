@@ -58,6 +58,16 @@ class BackendState:
         # Flag to skip concurrent scheduling (non-blocking, allows temporary overflow)
         self.scheduling_in_progress: bool = False
 
+        # Retired reservations: /programs/release deletes a program while its
+        # request may still be decoding here — release cannot cancel the
+        # backend-side request, so its KV is physically live until it
+        # finishes. Unregistering alone would free fictional capacity and
+        # over-admit; these keep the released-but-running footprint counted
+        # until the last in-flight request finalizes (see
+        # MultiBackendRouter._finalize_retired_reservation).
+        self.retired_tokens: int = 0
+        self.retired_count: int = 0
+
     @property
     def api_base_url(self) -> str:
         """OpenAI-compatible API base: the backend URL normalized to end in /v1.
@@ -181,8 +191,8 @@ class BackendState:
         if not self.cache_config:
             return True  # No config, assume ok
 
-        tokens = self.active_program_tokens + extra_tokens
-        count = self.active_program_count + extra_count
+        tokens = self.active_program_tokens + self.retired_tokens + extra_tokens
+        count = self.active_program_count + self.retired_count + extra_count
         buffer = count * BUFFER_PER_PROGRAM
         required = tokens + buffer
         return required <= self.cache_config.total_tokens_capacity
@@ -202,8 +212,8 @@ class BackendState:
         """
         if not self.cache_config:
             return 0
-        buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        required = self.active_program_tokens + buffer
+        buffer = (self.active_program_count + self.retired_count) * BUFFER_PER_PROGRAM
+        required = self.active_program_tokens + self.retired_tokens + buffer
         if include_future_release:
             required -= self.future_paused_tokens + self.marked_program_count * BUFFER_PER_PROGRAM
         overflow = required - self.cache_config.total_tokens_capacity
@@ -213,8 +223,8 @@ class BackendState:
         """Return remaining capacity for new programs (can be negative if over capacity)."""
         if not self.cache_config:
             return float('inf')
-        buffer = self.active_program_count * BUFFER_PER_PROGRAM
-        used = self.active_program_tokens + buffer
+        buffer = (self.active_program_count + self.retired_count) * BUFFER_PER_PROGRAM
+        used = self.active_program_tokens + self.retired_tokens + buffer
         return self.cache_config.total_tokens_capacity - used
 
     def remaining_capacity_with_decay(self) -> int:
@@ -234,8 +244,11 @@ class BackendState:
             if p.status == ProgramStatus.ACTING and p.acting_since is not None:
                 t = now - p.acting_since
                 acting_decayed += p.total_tokens * (2.0 ** (-t / self.acting_token_halflife))
-        effective_tokens = int(self.reasoning_program_tokens + acting_decayed)
-        buffer = self.active_program_count * BUFFER_PER_PROGRAM
+        # Retired reservations never decay: they cover requests that are
+        # actively decoding (REASONING-like), just for a deleted program.
+        effective_tokens = int(self.reasoning_program_tokens + acting_decayed
+                               + self.retired_tokens)
+        buffer = (self.active_program_count + self.retired_count) * BUFFER_PER_PROGRAM
         used = effective_tokens + buffer
         return self.cache_config.total_tokens_capacity - used
 
@@ -293,6 +306,9 @@ class BackendState:
             "total_program_tokens": self.total_program_tokens,
             "paused_program_count": paused_program_count,
             "future_paused_tokens": self.future_paused_tokens,
+            # Released-but-still-running requests (see retired reservation)
+            "retired_program_tokens": self.retired_tokens,
+            "retired_program_count": self.retired_count,
             "shared_prefix_tokens": self.shared_prefix_tokens,  # diagnostic, not a credit
             # Deprecated compat field: the old capacity credit. Its only safe
             # value is 0 (see the Capacity Check rationale above); kept so

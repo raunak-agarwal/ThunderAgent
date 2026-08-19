@@ -5,12 +5,16 @@ Handles HTTP communication with vLLM backends, including:
 - SSE (Server-Sent Events) parsing
 - Usage info extraction from responses
 """
+import asyncio
 import json
+import logging
 import math
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 import httpx
 from fastapi.responses import Response, StreamingResponse
+
+logger = logging.getLogger(__name__)
 
 
 def extract_usage_info(
@@ -73,10 +77,41 @@ def extract_usage_info(
     return total_tokens, prompt_tokens, completion_tokens, cached_tokens
 
 
-def filtered_headers(headers: httpx.Headers) -> Dict[str, str]:
-    """Filter out hop-by-hop headers that shouldn't be forwarded."""
+def filtered_headers(headers: httpx.Headers, *, content_decoded: bool = False) -> Dict[str, str]:
+    """Filter out hop-by-hop headers that shouldn't be forwarded.
+
+    content_decoded: the body being forwarded is httpx's DECODED
+    resp.content, so an upstream Content-Encoding no longer describes it —
+    forwarding it makes clients try to un-gzip plain JSON (DecodingError).
+    The streaming path forwards aiter_raw() (undecoded) bytes and must NOT
+    set this, or compressed streams lose the header they still need.
+    """
     hop_by_hop = {"content-length", "transfer-encoding", "connection"}
+    if content_decoded:
+        hop_by_hop.add("content-encoding")
     return {k: v for k, v in headers.items() if k.lower() not in hop_by_hop}
+
+
+def _delta_carries_tokens(payload_obj: Any) -> bool:
+    """Whether a parsed SSE chunk carries generated output.
+
+    Role-only chunks (start of stream) and usage-only chunks (end of stream
+    under include_usage) carry none; counting them as tokens over-counts
+    short streams — and one event is not one token anyway once speculative
+    or batched decoding packs several tokens into a single chunk, which is
+    why event counting is only the fallback progress signal.
+    """
+    if not isinstance(payload_obj, dict):
+        return False
+    for choice in payload_obj.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta")
+        if isinstance(delta, dict) and any(
+                delta.get(k) for k in
+                ("content", "reasoning_content", "tool_calls", "function_call")):
+            return True
+    return False
 
 
 def remove_program_id(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -134,13 +169,21 @@ async def forward_streaming_request(
     # Remove program_id before forwarding
     payload = remove_program_id(payload)
     
-    # Add stream_options to get usage info in streaming response
-    if on_usage is not None:
+    # Ask for usage in the stream: include_usage puts authoritative totals in
+    # the final chunk (needed by on_usage); continuous_usage_stats puts
+    # cumulative usage in EVERY chunk — the only per-token-accurate progress
+    # signal when speculative/batched decoding packs several tokens into one
+    # SSE event (needed by on_token_progress). setdefault: a client that
+    # explicitly set either key wins.
+    if on_usage is not None or on_token_progress is not None:
         stream_options = payload.get("stream_options")
         if stream_options is None:
-            payload["stream_options"] = {"include_usage": True}
-        elif isinstance(stream_options, dict):
+            stream_options = {}
+            payload["stream_options"] = stream_options
+        if isinstance(stream_options, dict):
             stream_options.setdefault("include_usage", True)
+            if on_token_progress is not None:
+                stream_options.setdefault("continuous_usage_stats", True)
 
     resp_cm = client.stream("POST", url, json=payload)
     resp = await resp_cm.__aenter__()
@@ -150,27 +193,19 @@ async def forward_streaming_request(
 
     # Usage extracted from the stream, shared with the finalizer. A mutable
     # box because the finalizer may run from the response lifecycle even
-    # when the body iterator never started.
+    # when the body iterator never started. Overwrite-latest: with
+    # continuous_usage_stats every chunk carries cumulative usage and the
+    # final chunk is authoritative; with plain include_usage only the final
+    # chunk has usage at all — both end with the right totals.
     usage: Dict[str, Optional[int]] = {
         "total": None, "prompt": None, "completion": None, "cached": None}
-    finalized = False
+    finalize_task: Optional[asyncio.Task] = None
 
-    async def finalize():
-        """Idempotent stream finalizer: close upstream, then report usage.
-
-        Owned by the response lifecycle, not just the body iterator — a
-        generator that is never started (the ASGI server fails while
-        sending http.response.start) runs no finally at all, so the
-        _FinalizingStreamingResponse below calls this again as a safety
-        net. The upstream close is wrapped in try/finally so on_usage runs
-        even when closing fails — otherwise the request leaks: the program
-        stays REASONING (immune to the idle lease while counted in-flight)
-        and the weight-sync drain poll never reaches zero.
-        """
-        nonlocal finalized
-        if finalized:
-            return
-        finalized = True
+    async def _do_finalize():
+        # Upstream close in try/finally so on_usage runs even when closing
+        # raises — otherwise the request leaks: the program stays REASONING
+        # (immune to the idle lease while counted in-flight) and the
+        # weight-sync drain poll never reaches zero.
         try:
             await resp_cm.__aexit__(None, None, None)
         finally:
@@ -178,12 +213,36 @@ async def forward_streaming_request(
                 await on_usage(usage["total"], usage["prompt"],
                                usage["completion"], usage["cached"])
 
+    async def finalize():
+        """Idempotent, cancellation-safe stream finalizer.
+
+        Owned by the response lifecycle, not just the body iterator — a
+        generator that is never started (the ASGI server fails while
+        sending http.response.start) runs no finally at all, so the
+        _FinalizingStreamingResponse below calls this again as a safety net.
+
+        One retained task + shield: every caller awaits the SAME task, so a
+        caller cancelled mid-close (an ASGI disconnect landing during an
+        asynchronous aclose) neither cancels the close nor marks
+        finalization done-but-unfinished — the other lifecycle path awaits
+        the task to completion. A boolean flag set before the close await
+        had exactly that hole.
+        """
+        nonlocal finalize_task
+        if finalize_task is None:
+            finalize_task = asyncio.create_task(_do_finalize())
+        await asyncio.shield(finalize_task)
+
     async def iterator():
         buffer = b""
-        usage_extracted = False
         first_token_seen = False
-        token_count = 0  # Track cumulative generated tokens
-        last_reported_count = 0  # Last count reported via on_token_progress
+        # Progress: prefer the engine's cumulative completion_tokens
+        # (continuous_usage_stats) — the only per-token-accurate signal when
+        # speculative/batched decoding packs several tokens into one SSE
+        # event. Fallback: count token-bearing events (a lower bound then).
+        usage_completion: Optional[int] = None
+        token_events = 0
+        last_reported = 0
         try:
             async for chunk in resp.aiter_raw():
                 buffer += chunk
@@ -195,38 +254,42 @@ async def forward_streaming_request(
                         data = line[5:].strip()
                         if not data or data == b"[DONE]":
                             continue
-                        
-                        # Token timing callbacks
-                        if not first_token_seen:
-                            first_token_seen = True
-                            if on_first_token is not None:
-                                on_first_token()
-                        if on_token is not None:
-                            on_token()
-                        
-                        # Track token count and report progress at intervals
-                        token_count += 1
-                        if on_token_progress is not None:
-                            if token_count - last_reported_count >= token_progress_interval:
-                                # Report the delta (new tokens since last report)
-                                delta = token_count - last_reported_count
-                                on_token_progress(delta)
-                                last_reported_count = token_count
-                        
-                        # Extract usage info (only once)
-                        if usage_extracted:
-                            continue
+
                         try:
                             payload_obj = json.loads(data)
                         except Exception:
-                            continue
+                            payload_obj = None
+
                         tt, pt, comp_t, ct = extract_usage_info(payload_obj)
                         if tt is not None:
                             usage["total"] = tt
                             usage["prompt"] = pt
                             usage["completion"] = comp_t
                             usage["cached"] = ct
-                            usage_extracted = True
+                            if comp_t is not None:
+                                usage_completion = max(usage_completion or 0, comp_t)
+
+                        # Token timing callbacks fire only for chunks that
+                        # carry output (an unparseable chunk is assumed to).
+                        if payload_obj is None or _delta_carries_tokens(payload_obj):
+                            token_events += 1
+                            if not first_token_seen:
+                                first_token_seen = True
+                                if on_first_token is not None:
+                                    on_first_token()
+                            if on_token is not None:
+                                on_token()
+
+                        if on_token_progress is not None:
+                            progress = (usage_completion
+                                        if usage_completion is not None
+                                        else token_events)
+                            # Deltas only ever reported forward; the final
+                            # on_usage totals are authoritative and replace
+                            # (not add to) whatever progress reported.
+                            if progress - last_reported >= token_progress_interval:
+                                on_token_progress(progress - last_reported)
+                                last_reported = progress
                 yield chunk
         finally:
             # Always finalize the step, even when the stream ends without usage
@@ -263,7 +326,15 @@ class _FinalizingStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self._finalize()
+            try:
+                await self._finalize()
+            except Exception:
+                # An upstream-close failure was already surfaced through the
+                # iterator path (and on_usage has run regardless, inside the
+                # finalizer's own finally); re-raising it from this finally
+                # would mask the primary exception leaving the try block.
+                logger.debug("stream finalizer raised in lifecycle safety net",
+                             exc_info=True)
 
 
 async def forward_non_streaming_request(
@@ -314,18 +385,19 @@ async def forward_non_streaming_request(
     return Response(
         content=resp.content,
         status_code=resp.status_code,
-        headers=filtered_headers(resp.headers),
+        # resp.content is httpx-decoded: the upstream Content-Encoding must go
+        headers=filtered_headers(resp.headers, content_decoded=True),
         media_type=resp.headers.get("content-type"),
     )
 
 
 async def forward_get_request(client: httpx.AsyncClient, url: str) -> Response:
     """Forward a GET request to vLLM backend.
-    
+
     Args:
         client: httpx AsyncClient to use
         url: Full URL to request
-    
+
     Returns:
         FastAPI Response with vLLM response content
     """
@@ -333,6 +405,7 @@ async def forward_get_request(client: httpx.AsyncClient, url: str) -> Response:
     return Response(
         content=resp.content,
         status_code=resp.status_code,
-        headers=filtered_headers(resp.headers),
+        # resp.content is httpx-decoded: the upstream Content-Encoding must go
+        headers=filtered_headers(resp.headers, content_decoded=True),
         media_type=resp.headers.get("content-type"),
     )

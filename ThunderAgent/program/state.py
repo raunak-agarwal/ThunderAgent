@@ -75,6 +75,13 @@ class Program:
     # purely sequential request gets the exact backend value (which corrects
     # the char-ratio estimate) without a small branch erasing a big one.
     branch_peak_tokens: int = 0
+    # Set when the program is released while a request is still in flight:
+    # release cannot cancel the backend-side request, so the KV it holds is
+    # physically live until it finishes. The backend keeps a "retired"
+    # capacity reservation (this snapshot) until the last in-flight request
+    # finalizes — see MultiBackendRouter._finalize_retired_reservation.
+    retired_backend: Optional[str] = None
+    retired_tokens: int = 0
     # DIAGNOSTIC ONLY — never a capacity credit. The cached_tokens the engine
     # reported on this program's FIRST request: evidence that its prompt
     # deduplicated against something cached at that instant. It does not say

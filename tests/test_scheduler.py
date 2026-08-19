@@ -107,9 +107,10 @@ def test_cancelled_queued_request_releases_program():
 
 
 def test_release_during_weight_sync_refuses_request():
-    """A request held by weight sync has registered no liveness yet (neither
-    waiters nor in_flight); releasing its program during the hold must not
-    let it proceed and re-register the terminated object on a backend."""
+    """A request held by weight sync counts as a waiter (so the idle lease
+    leaves it alone), but an explicit /programs/release during the hold must
+    still refuse it rather than let it proceed and re-register the
+    terminated object on a backend."""
     async def body():
         router = make_router()
         await router.begin_weight_sync()
@@ -1148,21 +1149,24 @@ def test_cpu_candidate_reclassified_when_origin_leaves_config():
     run(body())
 
 
-def test_spilled_program_placed_by_most_free_not_affinity():
+def test_spilled_program_placed_best_fit_not_affinity():
     """A waiting-tier (spilled/discarded) program has no resident KV, so
-    stickiness buys nothing: most-free placement wins."""
+    stickiness buys nothing: placement is pure best fit — here the TIGHTER
+    backend, even though the program's stale origin is the emptier one."""
     async def body():
         router = make_router(num_backends=2, capacity=10_000)
         add_program(router, "resident", tokens=2_000, status=ProgramStatus.REASONING,
                     backend_url="http://backend0")
-        # Waiting tier: no origin_backend on the queue entry.
+        # Waiting tier: no origin_backend on the queue entry; the stale
+        # Program-level origin points at the loose backend and must not pull.
         p = add_paused_program(router, "p", tokens=500, step_count=3,
                                status=ProgramStatus.REASONING)
+        p.origin_backend = "http://backend1"
 
         await router._greedy_resume()
 
         assert p.state == ProgramState.ACTIVE
-        assert p.backend_url == "http://backend1"
+        assert p.backend_url == "http://backend0"
         await router.client.aclose()
     run(body())
 
@@ -1591,5 +1595,147 @@ def test_released_program_is_recreated_on_next_request():
         ok = await router.update_program_before_request("p1", revived, PAYLOAD)
         assert ok
         assert revived.backend_url == "http://backend0"
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Retired reservations (release while a request is in flight)
+# -----------------------------------------------------------------------------
+
+def test_release_mid_flight_keeps_capacity_reserved_until_finalize():
+    """Release cannot cancel the backend-side request: unregistering alone
+    frees fictional capacity and the kick resumes queued work into KV the
+    released request still physically occupies. The retired reservation must
+    hold until the last in-flight request finalizes."""
+    async def body():
+        router = make_router(capacity=1_100)
+        backend = router.backends["http://backend0"]
+        a = add_program(router, "a", tokens=900, status=ProgramStatus.REASONING,
+                        backend_url="http://backend0")
+        a.in_flight = 1  # a request is decoding on the backend
+        b = add_paused_program(router, "b", tokens=900, step_count=2,
+                               status=ProgramStatus.REASONING)
+
+        assert await router.release_program("a")
+        assert backend.retired_tokens == 900
+        assert backend.retired_count == 1
+
+        # The queued 900-token program must NOT resume into the reservation.
+        await router._greedy_resume()
+        assert b.state == ProgramState.PAUSED
+
+        # The released request finishes: the app layer decrements in_flight,
+        # then finalizes through update_program_after_request.
+        a.in_flight = 0
+        router.update_program_after_request("a", a, 900)
+        assert backend.retired_tokens == 0
+        assert backend.retired_count == 0
+
+        await router._greedy_resume()
+        assert b.state == ProgramState.ACTIVE
+        assert b.backend_url == "http://backend0"
+        await router.client.aclose()
+    run(body())
+
+
+def test_retired_reservation_waits_for_last_in_flight_request():
+    """With several in-flight requests on one program (tool fan-out), the KV
+    is shared: one reservation, dropped only when the LAST request ends."""
+    async def body():
+        router = make_router(capacity=1_100)
+        backend = router.backends["http://backend0"]
+        a = add_program(router, "a", tokens=900, status=ProgramStatus.REASONING,
+                        backend_url="http://backend0")
+        a.in_flight = 2
+
+        assert await router.release_program("a")
+        assert backend.retired_tokens == 900
+
+        a.in_flight = 1
+        router.update_program_after_request("a", a, 900)
+        assert backend.retired_tokens == 900  # a sibling is still decoding
+
+        a.in_flight = 0
+        router.update_program_after_request("a", a, 900)
+        assert backend.retired_tokens == 0
+        # Repeat finalizations (cancellation + teardown both firing) no-op.
+        router.update_program_after_request("a", a, 900)
+        assert backend.retired_tokens == 0
+        assert backend.retired_count == 0
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Cross-replica packing
+# -----------------------------------------------------------------------------
+
+def test_size_policy_packs_best_fit_decreasing():
+    """Two 1,000-token replicas, candidates needing [200, 300, 700, 800]
+    (tokens + buffer): ascending order onto the most-free backend admits only
+    three and strands the largest behind fragmentation; BFD packs all four."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000, victim_policy="size")
+        sizes = {"p200": 100, "p300": 200, "p700": 600, "p800": 700}
+        for pid, tokens in sizes.items():
+            add_paused_program(router, pid, tokens=tokens, step_count=2,
+                               status=ProgramStatus.REASONING)
+
+        await router._greedy_resume()
+
+        for pid in sizes:
+            assert router.programs[pid].state == ProgramState.ACTIVE, pid
+        await router.client.aclose()
+    run(body())
+
+
+def test_idleness_policy_keeps_priority_order_over_size():
+    """Under the idleness policy the promotion order is MORI priority (least
+    idle first), never size: when only one candidate fits, the busy small
+    program beats the near-dead large one BFD would have placed first."""
+    async def body():
+        router = make_router(capacity=700, victim_policy="idleness")
+        busy = add_paused_program(router, "busy", tokens=200, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        idle = add_paused_program(router, "idle", tokens=500, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        busy.step_windows.append([10.0, 0.1])  # mostly reasoning -> low idleness
+        idle.step_windows.append([0.1, 10.0])  # mostly tool time -> high idleness
+
+        await router._greedy_resume()
+
+        assert busy.state == ProgramState.ACTIVE
+        assert idle.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Idle lease vs. the weight-sync barrier
+# -----------------------------------------------------------------------------
+
+def test_lease_ignores_request_parked_at_sync_barrier():
+    """A request parked at the entry barrier is an active client: it must
+    count as liveness. Before the fix it registered neither waiters nor a
+    last_activity refresh, so a program idle since before the sync began was
+    lease-collected out from under its own waiting request (503)."""
+    async def body():
+        router = make_router(scheduling_enabled=False, program_lease_seconds=60.0)
+        p1 = router.get_or_create_program("p1")
+        p1.last_activity = time.time() - 3600  # idle since long before the sync
+
+        await router.begin_weight_sync()
+        task = asyncio.create_task(
+            router.update_program_before_request("p1", p1, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+
+        # Lease GC fires while the request is held at the barrier.
+        await router._release_expired_programs()
+        assert "p1" in router.programs
+
+        await router.end_weight_sync()
+        assert await asyncio.wait_for(task, timeout=2.0)
         await router.client.aclose()
     run(body())

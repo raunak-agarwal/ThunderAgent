@@ -46,9 +46,12 @@ def main() -> int:
                          "Deliberately ON here (the stock CLI defaults to 0): our "
                          "clients never call /programs/release. Tool or human waits "
                          "longer than the lease cost one re-prefill on return")
-    ap.add_argument("--metrics", action="store_true", default=True)
+    # BooleanOptionalAction so the on-by-default flags are actually
+    # disableable (--no-metrics / --no-profile); store_true with default=True
+    # made them immutable no-ops.
+    ap.add_argument("--metrics", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--metrics-interval", type=float, default=5.0)
-    ap.add_argument("--profile", action="store_true", default=True)
+    ap.add_argument("--profile", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--profile-dir", default="/data/local/ai/ta-profiles")
     ap.add_argument("--no-require-capacity", dest="require_capacity",
                     action="store_false", default=True)
