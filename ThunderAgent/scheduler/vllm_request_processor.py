@@ -184,10 +184,14 @@ async def forward_streaming_request(
     # not disable internal accounting (the program would stay tracked at the
     # char-ratio estimate forever). The client still gets the stream it asked
     # for — the usage-only frame it explicitly declined is stripped from the
-    # forwarded bytes below. continuous_usage_stats stays setdefault: an
-    # explicit client opt-out is honored (some engines reject the option),
-    # and progress then falls back to event counting — a lower bound the
-    # forced final usage corrects at completion.
+    # forwarded bytes below, and continuous_usage_stats is then NOT defaulted
+    # on either: continuous mode attaches cumulative usage to every regular
+    # content frame, which cannot be stripped without rewriting the client's
+    # bytes, so an opted-out stream instead falls back to event-count
+    # progress (a lower bound the forced final usage corrects at completion).
+    # For everyone else continuous_usage_stats stays setdefault: an explicit
+    # client value — either way — always wins (some engines reject the
+    # option; some clients want per-chunk usage themselves).
     suppress_usage_frames = False
     if on_usage is not None or on_token_progress is not None:
         stream_options = payload.get("stream_options")
@@ -201,7 +205,7 @@ async def forward_streaming_request(
                 stream_options["include_usage"] = True
             else:
                 stream_options.setdefault("include_usage", True)
-            if on_token_progress is not None:
+            if on_token_progress is not None and not suppress_usage_frames:
                 stream_options.setdefault("continuous_usage_stats", True)
 
     resp_cm = client.stream("POST", url, json=payload)

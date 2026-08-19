@@ -285,7 +285,10 @@ def test_client_usage_optout_cannot_disable_internal_accounting():
     router: without the engine's final totals the program stays tracked at
     the char-ratio estimate forever (live repro: an 80-token generation held
     at 27). Usage is forced upstream for accounting, and the usage-only
-    frame the client explicitly declined is stripped from the wire."""
+    frame the client explicitly declined is stripped from the wire. With the
+    production token-progress callback present, continuous_usage_stats must
+    NOT be defaulted on either — it would attach cumulative usage to every
+    regular content frame the client receives."""
     async def body():
         seen_payloads = []
         calls, on_usage = collect_usage()
@@ -302,15 +305,63 @@ def test_client_usage_optout_cannot_disable_internal_accounting():
             resp = await forward_streaming_request(
                 client, "http://backend/v1/chat/completions",
                 {"stream": True, "stream_options": {"include_usage": False}},
-                on_usage=on_usage)
+                on_usage=on_usage, on_token_progress=lambda d: None)
             client_bytes = b""
             async for chunk in resp.body_iterator:
                 client_bytes += chunk
         assert seen_payloads[0]["stream_options"]["include_usage"] is True
+        assert "continuous_usage_stats" not in seen_payloads[0]["stream_options"]
         assert calls == [(16, 10, 6, None)]          # accounting still exact
         assert b'"usage"' not in client_bytes        # declined frame stripped
         assert b'"content": "hi"' in client_bytes    # content frames intact
         assert b"data: [DONE]" in client_bytes
+    run(body())
+
+
+def test_usage_optout_keeps_regular_frames_usage_free_on_wire():
+    """Reviewer repro: a client sending ONLY include_usage=false, through the
+    production callbacks. The upstream mock behaves like vLLM — cumulative
+    usage rides on every regular frame iff continuous_usage_stats was
+    requested — so this pins the wire contract itself: no usage object may
+    reach the opted-out client on ANY frame, while internal totals stay
+    exact and fallback progress still counts events."""
+    async def body():
+        calls, on_usage = collect_usage()
+        progress = []
+
+        def handler(request):
+            opts = json.loads(request.content).get("stream_options") or {}
+            continuous = bool(opts.get("continuous_usage_stats"))
+            def u(completion):
+                return {"total_tokens": 10 + completion, "prompt_tokens": 10,
+                        "completion_tokens": completion}
+            frames = [
+                {"choices": [{"delta": {"reasoning": "hm"}}],
+                 **({"usage": u(3)} if continuous else {})},
+                {"choices": [{"delta": {"content": "hi"}}],
+                 **({"usage": u(6)} if continuous else {})},
+                {"choices": [], "usage": u(6)},
+            ]
+            return streaming_response(sse(*frames))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions",
+                {"stream": True, "stream_options": {"include_usage": False}},
+                on_usage=on_usage, on_token_progress=progress.append,
+                token_progress_interval=2)
+            client_bytes = b""
+            async for chunk in resp.body_iterator:
+                client_bytes += chunk
+        assert b'"usage"' not in client_bytes   # zero usage-bearing frames
+        assert b'"reasoning": "hm"' in client_bytes
+        assert b'"content": "hi"' in client_bytes
+        assert b"data: [DONE]" in client_bytes
+        assert calls == [(16, 10, 6, None)]     # forced final frame, internal only
+        # Event-count fallback reports 2 events mid-stream; the forced final
+        # usage then corrects progress to the true 6 tokens (delta 4) before
+        # on_usage replaces the totals outright — never a double count.
+        assert progress == [2, 4]
     run(body())
 
 
