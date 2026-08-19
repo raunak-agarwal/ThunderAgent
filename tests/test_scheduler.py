@@ -1912,6 +1912,93 @@ def test_barrier_parked_program_not_a_swap_victim():
     run(body())
 
 
+def test_packing_plan_never_strands_higher_priority_candidate():
+    """Greedy commit-as-you-pack cannot roll back: three 1,000-token replicas
+    with requirements [200, 300, 400, 500, 600, 900] pack fully as
+    [900][600+400][500+300+200], but most-available placement dead-ends with
+    100 free everywhere and the 200 — the best MORI priority here — still
+    queued, unswappable because the five just-resumed programs are
+    REASONING. The plan must be built against shadow capacities and trimmed
+    lowest-priority-first, so the committed set always contains the
+    highest-priority candidates."""
+    async def body():
+        router = make_router(num_backends=3, capacity=1_000,
+                             victim_policy="idleness")
+        sizes = {"p200": (100, 0.1), "p300": (200, 0.5), "p400": (300, 1.0),
+                 "p500": (400, 2.0), "p600": (500, 4.0), "p900": (800, 10.0)}
+        for pid, (tokens, tool_s) in sizes.items():
+            p = add_paused_program(router, pid, tokens=tokens, step_count=3,
+                                   status=ProgramStatus.REASONING)
+            p.step_windows.append([10.0, tool_s])  # ι ascending with size
+
+        await router._greedy_resume()
+
+        for pid in ("p200", "p300", "p400", "p500", "p600"):
+            assert router.programs[pid].state == ProgramState.ACTIVE, pid
+        # The lowest-priority candidate is the one trimmed, not the highest.
+        assert router.programs["p900"].state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_barrier_cancel_releases_abandoned_program():
+    """A client disconnect while parked at the weight-sync barrier abandons
+    a program that arrival already flipped to REASONING — full, non-decaying
+    capacity weight with no finalization path (nothing was proxied, so
+    in_flight never increments). The last waiter with no in-flight sibling
+    must release it, like the queued-path disconnect rule; leaking it holds
+    the reservation until the idle lease, or forever with the lease off."""
+    async def body():
+        router = make_router(capacity=1_000)
+        backend = router.backends["http://backend0"]
+        a = add_program(router, "a", tokens=700, status=ProgramStatus.ACTING,
+                        backend_url="http://backend0")
+        a.step_count = 2
+
+        await router.begin_weight_sync()
+        task = asyncio.create_task(
+            router.update_program_before_request("a", a, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert "a" not in router.programs
+        assert "a" not in backend._programs
+        assert backend.remaining_capacity() == 1_000  # nothing leaked
+        await router.end_weight_sync()
+        await router.client.aclose()
+    run(body())
+
+
+def test_barrier_cancel_with_inflight_sibling_keeps_program():
+    """Guard for the other side: with a sibling request still decoding, the
+    cancelled barrier waiter must NOT tear the program down — the sibling's
+    own finalization restores the phase when it finishes."""
+    async def body():
+        router = make_router(capacity=1_000)
+        a = add_program(router, "a", tokens=700, status=ProgramStatus.ACTING,
+                        backend_url="http://backend0")
+        a.step_count = 2
+        a.in_flight = 1  # sibling decoding
+
+        await router.begin_weight_sync()
+        task = asyncio.create_task(
+            router.update_program_before_request("a", a, PAYLOAD))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        assert router.programs.get("a") is a  # survives: sibling is live
+        assert a.status == ProgramStatus.REASONING
+        a.in_flight = 0
+        router.update_program_after_request("a", a, 700)
+        assert a.status == ProgramStatus.ACTING  # sibling finalize restores
+        await router.end_weight_sync()
+        await router.client.aclose()
+    run(body())
+
+
 def test_maintenance_defers_to_backend_monitor_for_metrics():
     """With --metrics enabled each backend's monitor loop already scrapes at
     metrics_interval; the maintenance loop fetching again every scheduler

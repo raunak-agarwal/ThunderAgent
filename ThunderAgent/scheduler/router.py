@@ -530,6 +530,25 @@ class MultiBackendRouter:
             state.waiters += 1
             try:
                 await self._await_weight_sync_barrier()
+            except asyncio.CancelledError:
+                # The client disconnected while parked. Arrival already
+                # flipped the program REASONING — full, non-decaying
+                # capacity weight — and no request was ever proxied, so no
+                # finalization path will ever run for this coroutine:
+                # abandoning the program here leaks its reservation until
+                # the idle lease (forever, with the lease disabled). Mirror
+                # _wait_for_resume_or_release: the last waiter with no
+                # in-flight sibling releases the program (a returning
+                # client recreates it at the cost of one re-prefill); with
+                # live siblings, their own finalization restores the phase.
+                # waiters still includes this coroutine (the finally below
+                # decrements after this block): 1 means we are the last.
+                if state.waiters == 1 and state.in_flight == 0:
+                    logger.info(
+                        f"Client for program {program_id} disconnected at "
+                        f"weight-sync barrier; releasing")
+                    await self.release_program(program_id)
+                raise
             finally:
                 state.waiters -= 1
             if self.programs.get(program_id) is not state:
@@ -1314,14 +1333,15 @@ class MultiBackendRouter:
         evidence (a metrics blip) and never destroys residency.
         Waiting-tier and new candidates promote in three phases under both
         policies: selection in priority order (S_restore = 1/c under size,
-        ι under idleness) within the aggregate capacity budget, then
-        largest-first packing of the selected set onto the most-available
-        fitting replica (MORI §4.3.1 specifies BFD for waiting-queue
-        promotions; packing order cannot weaken priority because every
-        placement lands before any waiter's coroutine runs), then — under
-        idleness only — a swap fallback in ι order over everything still
-        unplaced (see _selection_order / _select_within_capacity /
-        _packing_order / _choose_replica / _demote_to_fit).
+        ι under idleness) within the aggregate capacity budget; then a
+        largest-first packing PLAN of the selected set onto the
+        most-available fitting replica, built against shadow capacities and
+        trimmed lowest-priority-first until it fully packs, so nothing is
+        committed at a higher-ranked candidate's expense (MORI §4.3.1
+        specifies BFD for waiting-queue promotions); then — under idleness
+        only — a swap fallback in ι order over everything still unplaced
+        (see _selection_order / _select_within_capacity / _packing_order /
+        _plan_packing / _demote_to_fit).
 
         Capacities are recomputed from live backend state per candidate, so
         placements, swaps, and decay stay consistent within the pass.
@@ -1403,13 +1423,22 @@ class MultiBackendRouter:
 
             ordered = self._selection_order(waiting_ready, new_group)
             placed_ids: set = set()
-            for state, info in self._packing_order(
-                    self._select_within_capacity(ordered)):
-                target = self._choose_replica(
-                    state.total_tokens + BUFFER_PER_PROGRAM,
-                    self._healthy_backends())
-                if target is None:
-                    continue  # fragmentation defeated this one; see fallback
+            # Plan before committing: greedy packing that commits each
+            # placement immediately cannot roll back when a later candidate
+            # fails to fit, so largest-first commit order could resume every
+            # lower-priority program while stranding the highest-priority
+            # one (which the swap cannot rescue — the freshly resumed
+            # programs are REASONING, never swap victims). The plan is built
+            # against shadow capacities; if the full selected set does not
+            # pack, the LOWEST-priority candidate is trimmed and the plan
+            # rebuilt, so a lower-ranked candidate is never committed at a
+            # higher-ranked one's expense.
+            selected = self._select_within_capacity(ordered)
+            plan = self._plan_packing(selected, self._healthy_backends())
+            while plan is None:
+                selected = selected[:-1]  # priority-ordered: drop the least
+                plan = self._plan_packing(selected, self._healthy_backends())
+            for (state, info), target in plan:
                 _place(state, target)
                 placed_ids.add(state.program_id)
                 _count_resumed(state)
@@ -1499,18 +1528,53 @@ class MultiBackendRouter:
         self, selected: List[Tuple[Program, PausedInfo]],
     ) -> List[Tuple[Program, PausedInfo]]:
         """Packing phase order for an already-selected set: largest first
-        (with most-available placement, per _choose_replica) under both
-        policies — MORI §4.3.1 specifies Best-Fit-Decreasing bin packing
-        for waiting-queue promotions as well. Placing in priority order
-        instead strands large candidates behind fragmentation the small
-        ones cause: two 1,000-token replicas and a selected set needing
-        [200, 300, 700, 800] place only three that way (the 800 fits
-        nowhere), while largest-first packs all four. The order is pure
-        placement mechanics — selection already decided who resumes, and
-        every placement lands before any waiter's coroutine runs, so
-        packing order cannot weaken promotion priority.
+        (with most-available placement) under both policies — MORI §4.3.1
+        specifies Best-Fit-Decreasing bin packing for waiting-queue
+        promotions as well. Placing in priority order instead strands large
+        candidates behind fragmentation the small ones cause: two
+        1,000-token replicas and a selected set needing [200, 300, 700, 800]
+        place only three that way (the 800 fits nowhere), while largest-first
+        packs all four. The order is pure placement mechanics — selection
+        already decided who resumes, and _plan_packing guarantees packing
+        order cannot weaken promotion priority: a set that does not fully
+        pack is trimmed lowest-priority-first before anything is committed.
         """
         return sorted(selected, key=lambda c: -c[0].total_tokens)
+
+    def _plan_packing(
+        self,
+        selected: List[Tuple[Program, PausedInfo]],
+        backends: List[BackendState],
+    ) -> Optional[List[Tuple[Tuple[Program, PausedInfo], BackendState]]]:
+        """Pack the whole selected set against SHADOW capacities, committing
+        nothing: largest candidate first onto the shadow-most-available
+        fitting replica. Returns the placement plan only if EVERY candidate
+        places; None otherwise, so the caller can trim the lowest-priority
+        candidate and retry rather than commit a partial packing. Committing
+        greedily instead resumed every lower-priority program while
+        stranding a higher-priority one: three 1,000-token replicas with
+        requirements [200, 300, 400, 500, 600, 900] pack fully as
+        [900][600+400][500+300+200], but greedy most-available placement
+        dead-ends with 100 free on every replica and the 200 — the
+        highest-priority candidate — still queued, unswappable because the
+        five just-resumed programs are REASONING. (The planner is still a
+        heuristic, not a bin-packing solver: it can miss exotic packings,
+        but it never trades a higher-ranked candidate for lower-ranked
+        ones.)
+        """
+        from ..backend.state import BUFFER_PER_PROGRAM
+
+        shadow = {b.url: self._resume_capacity(b) for b in backends}
+        plan: List[Tuple[Tuple[Program, PausedInfo], BackendState]] = []
+        for state, info in self._packing_order(selected):
+            required = state.total_tokens + BUFFER_PER_PROGRAM
+            fitting = [b for b in backends if shadow[b.url] >= required]
+            if not fitting:
+                return None
+            target = max(fitting, key=lambda b: shadow[b.url])
+            shadow[target.url] -= required
+            plan.append(((state, info), target))
+        return plan
 
     def _choose_replica(
         self, required_tokens: float, backends: List[BackendState],
