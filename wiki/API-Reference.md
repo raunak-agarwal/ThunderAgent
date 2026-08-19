@@ -34,7 +34,7 @@ Main inference endpoint. Proxies chat completion requests to the assigned backen
 - In TR mode, may pause the request until capacity is available
 - Updates program token counts from the response usage info
 - Transitions program status from `REASONING` to `ACTING` after response
-- Streaming requests always carry `stream_options.include_usage` upstream — the router's capacity accounting needs the engine's final totals, so an explicit client opt-out is overridden internally and the usage-only frame is stripped from the client-facing stream instead. `stream_options.continuous_usage_stats` (added by default for mid-stream progress) remains client-overridable.
+- Streaming requests always carry `stream_options.include_usage` upstream — the router's capacity accounting needs the engine's final totals, so an explicit client opt-out is overridden internally and the usage-only frame is stripped from the client-facing stream instead. That opt-out also suppresses the `stream_options.continuous_usage_stats` default (otherwise every regular content frame would carry the cumulative usage the client declined); in all other cases the continuous default remains client-overridable.
 
 ### `GET /v1/models`
 
