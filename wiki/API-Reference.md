@@ -103,6 +103,8 @@ Releases a program and frees its tracked resources.
 }
 ```
 
+Releasing a program whose request is still in flight does not cancel the backend-side request: the router keeps a **retired capacity reservation** on the backend (visible in `/metrics` as `retired_program_tokens` / `retired_program_count`) until that request finishes, and the request keeps counting in `requests_in_flight`.
+
 ## Weight Sync
 
 ### `POST /weight_sync/begin`
@@ -186,6 +188,8 @@ Returns backend metrics from all backends.
       "acting_program_tokens": 20000,
       "active_program_count": 8,
       "active_program_tokens_ratio": 0.4,
+      "retired_program_tokens": 0,
+      "retired_program_count": 0,
       "cache_config": {
         "block_size": 16,
         "num_gpu_blocks": 27283,

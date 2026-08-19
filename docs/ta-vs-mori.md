@@ -114,8 +114,11 @@ origin cannot be made to fit this tick, it **stays in the CPU queue** (the
 paper's CPU queue is persistent; failing to promote is not evidence the
 DRAM copy was evicted) and retries next tick. Residency is destroyed only
 by release or by the origin leaving the configuration, which reclassifies
-the entry to the waiting tier; waiting and new programs place most-free. Selection and placement are a single pass, so an unplaceable
-program never starves placeable ones. Under the idleness policy a ready
+the entry to the waiting tier; waiting and new programs place cross-replica
+onto the tightest-fitting backend (best fit), in ι order — the idleness
+policy never reorders by size, unlike the size policy's BFD, because the
+promotion order *is* MORI's priority. Selection and placement are a single
+pass, so an unplaceable program never starves placeable ones. Under the idleness policy a ready
 program that fits nowhere can **swap**: ACTING residents strictly more idle
 than it are demoted, most idle first, until it fits — MORI's displacement,
 made thrash-free by the strict inequality; the candidate leaves the pool

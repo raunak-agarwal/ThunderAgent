@@ -82,7 +82,7 @@ The entry point for all HTTP traffic. Defines routes for:
 The central orchestrator. Responsibilities:
 - **Program lifecycle**: Create, track, pause, resume, and release programs
 - **Backend assignment**: Assign new programs to backends based on capacity
-- **Capacity scheduling** (TR mode): Periodic scheduler that pauses overloaded backends and resumes waiting programs using Best Fit Decreasing (BFD) bin-packing
+- **Capacity scheduling** (TR mode): Event-driven scheduler that pauses overloaded backends and resumes waiting programs — Best Fit Decreasing (BFD) bin-packing under the `size` policy; under the `idleness` policy, MORI priority order (least idle first) with best-fit placement
 - **Request proxying**: Forward requests to the assigned backend, handle streaming/non-streaming responses
 - **Token estimation**: Maintain a global `char_to_token_ratio` for estimating token counts from payload size
 
