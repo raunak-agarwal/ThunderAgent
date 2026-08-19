@@ -1789,6 +1789,129 @@ def test_retired_reservation_grows_with_streaming_progress():
     run(body())
 
 
+def test_idleness_policy_packs_selected_set_largest_first():
+    """MORI §4.3.1 specifies BFD for waiting-queue promotions: ι order picks
+    the winning set, but placing IN ι order fragments the replicas — two
+    1,000-token replicas with required sizes [200, 300, 700, 800] (ι
+    ascending with size here) admit only three that way, stranding the 800.
+    Selecting in ι order then packing largest-first places all four; packing
+    order cannot weaken priority since placement completes synchronously
+    before any waiter runs."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000,
+                             victim_policy="idleness")
+        sizes = {"p200": (100, 0.1), "p300": (200, 1.0),
+                 "p700": (600, 5.0), "p800": (700, 10.0)}
+        for pid, (tokens, tool_s) in sizes.items():
+            p = add_paused_program(router, pid, tokens=tokens, step_count=3,
+                                   status=ProgramStatus.REASONING)
+            p.step_windows.append([10.0, tool_s])  # ι ascending with size
+
+        await router._greedy_resume()
+
+        for pid in sizes:
+            assert router.programs[pid].state == ProgramState.ACTIVE, pid
+        await router.client.aclose()
+    run(body())
+
+
+def test_swap_targets_most_available_replica_first():
+    """The swap fallback must follow the same replica-choice rule as direct
+    placement (most available first), not configuration order: with replica0
+    full (900-token idle resident) and replica1 half-free (400-token idle
+    resident), a 600-token candidate should displace the 400 on replica1,
+    not the 900 on replica0."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000,
+                             victim_policy="idleness",
+                             use_acting_token_decay=False)
+        big = add_program(router, "big", tokens=900, status=ProgramStatus.ACTING,
+                          backend_url="http://backend0")
+        small = add_program(router, "small", tokens=400, status=ProgramStatus.ACTING,
+                            backend_url="http://backend1")
+        big.step_windows.append([0.1, 10.0])    # both residents idle
+        small.step_windows.append([0.1, 10.0])
+        c = add_paused_program(router, "c", tokens=600, step_count=3,
+                               status=ProgramStatus.REASONING)  # ι = 0, busy
+
+        await router._greedy_resume()
+
+        assert c.state == ProgramState.ACTIVE
+        assert c.backend_url == "http://backend1"  # least eviction, most free
+        assert small.state == ProgramState.PAUSED
+        assert big.state == ProgramState.ACTIVE    # 900 tokens NOT evicted
+        await router.client.aclose()
+    run(body())
+
+
+def test_barrier_hold_not_counted_as_tool_time():
+    """A weight-sync hold is scheduler-imposed, not program behavior: the
+    previous step's tool call ends at request ARRIVAL, before the barrier.
+    Closing the acting interval only after the barrier recorded the whole
+    hold as tool time (live: ι 0.018 → 0.876 across a 2s barrier), leaving
+    the program falsely idle for several MORI windows."""
+    async def body():
+        router = make_router(victim_policy="idleness")
+        a = add_program(router, "a", tokens=100, status=ProgramStatus.ACTING,
+                        backend_url="http://backend0", acting_age=0.05)
+        a.step_windows.append([1.0, 0.0])  # open window from the last step
+
+        await router.begin_weight_sync()
+        task = asyncio.create_task(
+            router.update_program_before_request("a", a, PAYLOAD))
+        await asyncio.sleep(0.3)
+        assert not task.done()
+        # While parked: the tool interval is already closed at ~0.05s (the
+        # real tool gap), the program is REASONING (request pending), and no
+        # ongoing-acting time accrues — so idleness stays honest mid-hold.
+        assert a.status == ProgramStatus.REASONING
+        assert 0.0 < a.step_windows[-1][1] < 0.2
+        assert a.idleness() < 0.2
+
+        sync_end = time.time()
+        await router.end_weight_sync()
+        assert await asyncio.wait_for(task, timeout=2.0)
+        assert a.step_windows[-1][1] < 0.2      # hold never leaked in later
+        assert a.reasoning_since >= sync_end    # nor counted as reasoning
+        await router.client.aclose()
+    run(body())
+
+
+def test_barrier_parked_program_not_a_swap_victim():
+    """Race at sync exit: the scheduler can reconcile before a barrier-held
+    request's coroutine resumes. The resident must not be pause/swap
+    fodder in that window — its request already arrived. Before the fix it
+    was still ACTING with waiters > 0, and a competing program displaced
+    it before its own held request ran."""
+    async def body():
+        router = make_router(capacity=1_000, victim_policy="idleness",
+                             use_acting_token_decay=False)
+        a = add_program(router, "a", tokens=600, status=ProgramStatus.ACTING,
+                        backend_url="http://backend0")
+        a.step_windows.append([0.1, 10.0])  # looks idle by history
+        b = add_paused_program(router, "b", tokens=500, step_count=3,
+                               status=ProgramStatus.REASONING)  # needs a swap
+
+        await router.begin_weight_sync()
+        task = asyncio.create_task(
+            router.update_program_before_request("a", a, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+
+        # Simulate the exit race: sync flagged inactive (scheduler runs)
+        # while a's coroutine is still parked at the barrier event.
+        router._weight_sync_active = False
+        await router._greedy_resume()
+        assert a.state == ProgramState.ACTIVE   # not displaced
+        assert b.state == ProgramState.PAUSED   # swap correctly found no victim
+
+        router._weight_sync_active = True
+        await router.end_weight_sync()
+        assert await asyncio.wait_for(task, timeout=2.0)
+        await router.client.aclose()
+    run(body())
+
+
 def test_maintenance_defers_to_backend_monitor_for_metrics():
     """With --metrics enabled each backend's monitor loop already scrapes at
     metrics_interval; the maintenance loop fetching again every scheduler

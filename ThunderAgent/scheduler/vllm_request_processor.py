@@ -183,15 +183,16 @@ async def forward_streaming_request(
     # accounting needs the engine's final totals, and a client opt-out must
     # not disable internal accounting (the program would stay tracked at the
     # char-ratio estimate forever). The client still gets the stream it asked
-    # for — the usage-only frame it explicitly declined is stripped from the
-    # forwarded bytes below, and continuous_usage_stats is then NOT defaulted
-    # on either: continuous mode attaches cumulative usage to every regular
-    # content frame, which cannot be stripped without rewriting the client's
-    # bytes, so an opted-out stream instead falls back to event-count
-    # progress (a lower bound the forced final usage corrects at completion).
-    # For everyone else continuous_usage_stats stays setdefault: an explicit
-    # client value — either way — always wins (some engines reject the
-    # option; some clients want per-chunk usage themselves).
+    # for — every usage the engine sends is stripped from the forwarded
+    # bytes below: the usage-only final frame is dropped whole, and regular
+    # frames have their "usage" property removed (rewritten JSON, deltas
+    # untouched). continuous_usage_stats therefore stays defaulted on even
+    # for opted-out clients — falling back to event counting there was NOT
+    # safe capacity accounting: batched/speculative decoding under-counts
+    # several-fold mid-stream, so a decoding opted-out stream looked small
+    # enough to admit more work into KV it already occupied. An explicit
+    # client continuous_usage_stats value still wins (some engines reject
+    # the option; some clients want per-chunk usage themselves).
     suppress_usage_frames = False
     if on_usage is not None or on_token_progress is not None:
         stream_options = payload.get("stream_options")
@@ -205,7 +206,7 @@ async def forward_streaming_request(
                 stream_options["include_usage"] = True
             else:
                 stream_options.setdefault("include_usage", True)
-            if on_token_progress is not None and not suppress_usage_frames:
+            if on_token_progress is not None:
                 stream_options.setdefault("continuous_usage_stats", True)
 
     resp_cm = client.stream("POST", url, json=payload)
@@ -270,18 +271,26 @@ async def forward_streaming_request(
             async for chunk in resp.aiter_raw():
                 buffer += chunk
                 # With suppression on, forwarding switches from raw chunks
-                # to reassembled frames (event + b"\n\n" is byte-identical
-                # to the original) so the usage-only frame the client
-                # explicitly declined can be dropped from the wire.
+                # to reassembled frames (lines rejoined with the same b"\n"
+                # they were split on, so untouched frames are byte-identical)
+                # so every usage the client declined can be removed from the
+                # wire: the usage-only final frame is dropped whole, and a
+                # regular frame carrying continuous usage is re-serialized
+                # without its "usage" property, deltas untouched.
                 forward = bytearray() if suppress_usage_frames else None
                 while b"\n\n" in buffer:
                     event, buffer = buffer.split(b"\n\n", 1)
                     drop_event = False
+                    out_lines = [] if forward is not None else None
                     for line in event.split(b"\n"):
                         if not line.startswith(b"data:"):
+                            if out_lines is not None:
+                                out_lines.append(line)
                             continue
                         data = line[5:].strip()
                         if not data or data == b"[DONE]":
+                            if out_lines is not None:
+                                out_lines.append(line)
                             continue
 
                         try:
@@ -300,7 +309,9 @@ async def forward_streaming_request(
 
                         # Token timing callbacks fire only for chunks that
                         # carry output (an unparseable chunk is assumed to).
-                        if payload_obj is None or _delta_carries_tokens(payload_obj):
+                        carries_tokens = (payload_obj is None
+                                          or _delta_carries_tokens(payload_obj))
+                        if carries_tokens:
                             token_events += 1
                             if not first_token_seen:
                                 first_token_seen = True
@@ -308,14 +319,28 @@ async def forward_streaming_request(
                                     on_first_token()
                             if on_token is not None:
                                 on_token()
-                        elif (suppress_usage_frames
-                              and isinstance(payload_obj, dict)
-                              and payload_obj.get("usage") is not None
-                              and not payload_obj.get("choices")):
-                            # The usage-only frame exists because the router
-                            # forced include_usage over the client's explicit
-                            # opt-out; the client never asked for it.
-                            drop_event = True
+
+                        if (suppress_usage_frames
+                                and isinstance(payload_obj, dict)
+                                and "usage" in payload_obj):
+                            if (not carries_tokens
+                                    and payload_obj.get("usage") is not None
+                                    and not payload_obj.get("choices")):
+                                # The usage-only frame exists because the
+                                # router forced include_usage over the
+                                # client's explicit opt-out; drop it whole.
+                                drop_event = True
+                            else:
+                                # Regular frame: remove the usage property
+                                # the client declined, keep everything else.
+                                stripped = {k: v for k, v in payload_obj.items()
+                                            if k != "usage"}
+                                line = b"data: " + json.dumps(
+                                    stripped, ensure_ascii=False,
+                                    separators=(",", ":")).encode("utf-8")
+
+                        if out_lines is not None:
+                            out_lines.append(line)
 
                         if on_token_progress is not None:
                             progress = (usage_completion
@@ -328,7 +353,7 @@ async def forward_streaming_request(
                                 on_token_progress(progress - last_reported)
                                 last_reported = progress
                     if forward is not None and not drop_event:
-                        forward += event + b"\n\n"
+                        forward += b"\n".join(out_lines) + b"\n\n"
                 if forward is None:
                     yield chunk
                 elif forward:

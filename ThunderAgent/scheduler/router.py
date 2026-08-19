@@ -502,16 +502,31 @@ class MultiBackendRouter:
         
         Returns: True if can proceed
         """
+        # Capture arrival BEFORE any barrier wait: the previous step's tool
+        # call factually ends when its next request arrives, and from that
+        # moment the program is REASONING (request pending). Closing the
+        # acting interval only after the barrier recorded the whole
+        # weight-sync hold as tool time — a 2s barrier measured ι
+        # 0.018 → 0.876 live, leaving the program falsely "idle" for
+        # several MORI windows — and the still-ACTING program was a legal
+        # pause/swap victim while its own request waited at the barrier.
+        arrival = time.time()
+        if (state.status == ProgramStatus.ACTING and state.acting_since is not None
+                and state.step_windows):
+            state.step_windows[-1][1] = arrival - state.acting_since
+        state.status = ProgramStatus.REASONING
+        state.acting_since = None
+        state.last_activity = arrival
+
         # Block if weight sync is in progress - new data-plane requests wait here
         if not self._weight_sync_event.is_set():
             logger.debug(f"Program {program_id} waiting for weight sync to complete")
             # A request parked at the barrier IS liveness: count it as a
             # waiter (the idle lease exempts waiters, and a pending sibling
-            # request must keep the program REASONING) and refresh
-            # last_activity — otherwise a program idle since before the sync
-            # began looks lease-expired while an active client's request is
-            # held here, and gets collected out from under it (503).
-            state.last_activity = time.time()
+            # request must keep the program REASONING) — otherwise a program
+            # idle since before the sync began looks lease-expired while an
+            # active client's request is held here, and gets collected out
+            # from under it (503).
             state.waiters += 1
             try:
                 await self._await_weight_sync_barrier()
@@ -523,14 +538,11 @@ class MultiBackendRouter:
                 # backend accounting; refuse and let the client retry.
                 return False
 
-        arrival = time.time()
-        # Close the previous step's acting interval (tool-call duration) for
-        # idleness tracking; the wait below (if any) counts toward neither side.
-        if (state.status == ProgramStatus.ACTING and state.acting_since is not None
-                and state.step_windows):
-            state.step_windows[-1][1] = arrival - state.acting_since
-        state.reasoning_since = arrival  # re-set after any pause wait
-        state.last_activity = arrival
+        # Reasoning starts when the request actually proceeds: barrier time
+        # counts toward neither side of the idleness signal. (Re-set again
+        # after any pause wait below, for the same reason.)
+        state.reasoning_since = time.time()
+        state.last_activity = state.reasoning_since
         state.step_count += 1
         is_new_program = state.step_count == 1
         
@@ -888,13 +900,21 @@ class MultiBackendRouter:
 
     def _get_acting_programs_sorted(self, backend_url: str, ascending: bool = True) -> List[Tuple[str, Program]]:
         """Get ACTING programs on a backend, sorted by total_tokens.
-        
+
+        Programs with live waiters are excluded: a waiter means a request
+        has already arrived and is merely held (resume queue, weight-sync
+        barrier) — pausing it as an "idle" victim evicts work that is about
+        to run. (Arrival also flips status to REASONING, so this filter is
+        defense in depth against any ACTING-with-waiters window.)
+
         Args:
             ascending: If True, smallest first. If False, largest first.
         """
         programs = [
             (pid, state) for pid, state in self.programs.items()
-            if state.backend_url == backend_url and state.status == ProgramStatus.ACTING
+            if state.backend_url == backend_url
+            and state.status == ProgramStatus.ACTING
+            and state.waiters == 0
         ]
         return self._sort_pause_victims(programs, ascending)
 
@@ -1292,15 +1312,16 @@ class MultiBackendRouter:
         entirely — then the DRAM copy is unreachable and the candidate is
         reclassified to the waiting tier. An unhealthy origin is transient
         evidence (a metrics blip) and never destroys residency.
-        Waiting-tier and new candidates place cross-replica onto the
-        most-available fitting backend (_choose_replica), then (idleness
-        policy) a swap on any backend. Under the size policy, selection and
-        packing are separate phases (the paper's S_restore = 1/c selects
-        smallest-first within a capacity budget; the selected set is then
-        packed largest-first — see _selection_order / _select_within_capacity
-        / _packing_order); under idleness the ι priority order is walked in
-        a single pass and a candidate that fits nowhere is skipped without
-        blocking later ones.
+        Waiting-tier and new candidates promote in three phases under both
+        policies: selection in priority order (S_restore = 1/c under size,
+        ι under idleness) within the aggregate capacity budget, then
+        largest-first packing of the selected set onto the most-available
+        fitting replica (MORI §4.3.1 specifies BFD for waiting-queue
+        promotions; packing order cannot weaken priority because every
+        placement lands before any waiter's coroutine runs), then — under
+        idleness only — a swap fallback in ι order over everything still
+        unplaced (see _selection_order / _select_within_capacity /
+        _packing_order / _choose_replica / _demote_to_fit).
 
         Capacities are recomputed from live backend state per candidate, so
         placements, swaps, and decay stay consistent within the pass.
@@ -1364,21 +1385,52 @@ class MultiBackendRouter:
                 cpu_resumed += 1
 
             # --- Waiting-tier and new candidates: cross-replica ---
-            candidates = self._selection_order(waiting_ready, new_group)
-            if self.victim_policy != "idleness":
-                candidates = self._packing_order(
-                    self._select_within_capacity(candidates))
-            for state, info in candidates:
-                target = self._find_placement(
-                    state, info, now, self._healthy_backends())
-                if target is None:
-                    continue  # fits nowhere; never blocks later candidates
-                _place(state, target)
+            # Both policies: select the winning set in priority order (1/c
+            # or ι) within the aggregate budget, then pack it largest-first
+            # onto the most-available replica — MORI specifies BFD for
+            # waiting-queue promotions too, and packing order cannot weaken
+            # promotion priority because every placement here lands before
+            # any waiter's coroutine runs.
+            from ..backend.state import BUFFER_PER_PROGRAM
+
+            def _count_resumed(state: Program) -> None:
+                nonlocal resumed_count, waiting_resumed, new_resumed
                 resumed_count += 1
                 if state.step_count == 1:
                     new_resumed += 1
                 else:
                     waiting_resumed += 1
+
+            ordered = self._selection_order(waiting_ready, new_group)
+            placed_ids: set = set()
+            for state, info in self._packing_order(
+                    self._select_within_capacity(ordered)):
+                target = self._choose_replica(
+                    state.total_tokens + BUFFER_PER_PROGRAM,
+                    self._healthy_backends())
+                if target is None:
+                    continue  # fragmentation defeated this one; see fallback
+                _place(state, target)
+                placed_ids.add(state.program_id)
+                _count_resumed(state)
+
+            if self.victim_policy == "idleness":
+                # MORI swap fallback, in ι priority order, over whatever the
+                # packing pass did not place — selected-but-fragmented and
+                # budget-passed-over candidates alike: direct placement is
+                # retried (cheap, and earlier placements may have shifted
+                # capacity), then displacement of strictly-more-idle ACTING
+                # residents. Under the size policy there is no swap and the
+                # unplaced budget stays reserved (anti-starvation).
+                for state, info in ordered:
+                    if state.program_id in placed_ids:
+                        continue
+                    target = self._find_placement(
+                        state, info, now, self._healthy_backends())
+                    if target is None:
+                        continue
+                    _place(state, target)
+                    _count_resumed(state)
 
             if resumed_count > 0:
                 logger.info(
@@ -1406,20 +1458,24 @@ class MultiBackendRouter:
     def _select_within_capacity(
         self, candidates: List[Tuple[Program, PausedInfo]],
     ) -> List[Tuple[Program, PausedInfo]]:
-        """Selection phase (size policy): walk candidates in priority order,
-        admitting each while the cumulative requirement fits the aggregate
-        remaining capacity. Distinct from packing: one 1,000-token backend
-        with candidates needing [500, 500, 800] must admit both 500s (the
-        1/c priority), not the 800 a largest-first walk would take.
+        """Selection phase: walk candidates in priority order (1/c under
+        size, ι under idleness), admitting each while the cumulative
+        requirement fits the aggregate remaining capacity. Distinct from
+        packing: one 1,000-token backend with candidates needing
+        [500, 500, 800] must admit both 500s (the 1/c priority), not the
+        800 a largest-first walk would take.
 
-        Budget consumed by a higher-priority candidate is reserved for it
-        even if fragmentation later defeats its placement — that reservation
-        is deliberate: it is what keeps a large program from being starved
-        forever by a stream of smaller late arrivals leapfrogging it. The
-        one exception is a candidate larger than every replica's TOTAL
-        capacity: no amount of freed memory ever fits it, so reserving for
-        it would starve everyone behind it permanently (the queue-wait
-        timeout is its only escape) — it is skipped without being charged.
+        Under the size policy, budget consumed by a higher-priority
+        candidate is reserved for it even if fragmentation later defeats
+        its placement — that reservation is deliberate: it is what keeps a
+        large program from being starved forever by a stream of smaller
+        late arrivals leapfrogging it. The one exception is a candidate
+        larger than every replica's TOTAL capacity: no amount of freed
+        memory ever fits it, so reserving for it would starve everyone
+        behind it permanently (the queue-wait timeout is its only escape) —
+        it is skipped without being charged. (Under idleness the swap
+        fallback re-walks unplaced candidates, so nothing placeable is
+        reserved against.)
         """
         from ..backend.state import BUFFER_PER_PROGRAM
 
@@ -1443,18 +1499,17 @@ class MultiBackendRouter:
         self, selected: List[Tuple[Program, PausedInfo]],
     ) -> List[Tuple[Program, PausedInfo]]:
         """Packing phase order for an already-selected set: largest first
-        (with most-available placement, per _choose_replica). Placing in
-        ascending order strands large candidates behind fragmentation the
-        small ones cause: two 1,000-token replicas and a selected set
-        needing [200, 300, 700, 800] place only three that way (the 800
-        fits nowhere), while largest-first packs all four. The order is
-        pure placement mechanics — selection already decided who resumes.
-
-        Under the idleness policy the priority order IS the packing order
-        (MORI never reorders promotions by size): identity.
+        (with most-available placement, per _choose_replica) under both
+        policies — MORI §4.3.1 specifies Best-Fit-Decreasing bin packing
+        for waiting-queue promotions as well. Placing in priority order
+        instead strands large candidates behind fragmentation the small
+        ones cause: two 1,000-token replicas and a selected set needing
+        [200, 300, 700, 800] place only three that way (the 800 fits
+        nowhere), while largest-first packs all four. The order is pure
+        placement mechanics — selection already decided who resumes, and
+        every placement lands before any waiter's coroutine runs, so
+        packing order cannot weaken promotion priority.
         """
-        if self.victim_policy == "idleness":
-            return selected
         return sorted(selected, key=lambda c: -c[0].total_tokens)
 
     def _choose_replica(
@@ -1528,19 +1583,25 @@ class MultiBackendRouter:
 
         Strict inequality makes the swap thrash-free: a displaced program is
         paused-ACTING, hence not request-ready, so it cannot turn around and
-        displace its displacer. Residents with a request still in flight are
-        never victims. Returns the backend that now fits the candidate, or
-        None (having demoted nothing) if no backend can free enough.
+        displace its displacer. Residents with a request in flight or a live
+        waiter are never victims (a waiter means a request has arrived and
+        is merely held). Backends are tried most-available first — the same
+        replica-choice rule as direct placement — so the swap lands where it
+        evicts the least (a config-order scan demoted a 900-token resident
+        on a full replica while another replica needed only a 400-token
+        demotion). Returns the backend that now fits the candidate, or None
+        (having demoted nothing) if no backend can free enough.
         """
         from ..backend.state import BUFFER_PER_PROGRAM
 
         candidate_idleness = candidate.idleness(now)
-        for backend in backends:
+        for backend in sorted(backends, key=self._resume_capacity, reverse=True):
             victims = [
                 (pid, s) for pid, s in self.programs.items()
                 if s.backend_url == backend.url
                 and s.status == ProgramStatus.ACTING
                 and s.in_flight == 0
+                and s.waiters == 0
                 and s.idleness(now) > candidate_idleness
             ]
             if not victims:

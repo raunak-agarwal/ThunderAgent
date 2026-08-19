@@ -286,9 +286,11 @@ def test_client_usage_optout_cannot_disable_internal_accounting():
     the char-ratio estimate forever (live repro: an 80-token generation held
     at 27). Usage is forced upstream for accounting, and the usage-only
     frame the client explicitly declined is stripped from the wire. With the
-    production token-progress callback present, continuous_usage_stats must
-    NOT be defaulted on either — it would attach cumulative usage to every
-    regular content frame the client receives."""
+    production token-progress callback present, continuous_usage_stats stays
+    defaulted ON — event-count fallback under-counts batched decoding
+    several-fold mid-stream, which over-admitted work while an opted-out
+    stream was decoding; the per-frame usage it produces is stripped from
+    the forwarded bytes instead (see the wire test below)."""
     async def body():
         seen_payloads = []
         calls, on_usage = collect_usage()
@@ -309,8 +311,8 @@ def test_client_usage_optout_cannot_disable_internal_accounting():
             client_bytes = b""
             async for chunk in resp.body_iterator:
                 client_bytes += chunk
-        assert seen_payloads[0]["stream_options"]["include_usage"] is True
-        assert "continuous_usage_stats" not in seen_payloads[0]["stream_options"]
+        assert seen_payloads[0]["stream_options"] == {
+            "include_usage": True, "continuous_usage_stats": True}
         assert calls == [(16, 10, 6, None)]          # accounting still exact
         assert b'"usage"' not in client_bytes        # declined frame stripped
         assert b'"content": "hi"' in client_bytes    # content frames intact
@@ -322,9 +324,11 @@ def test_usage_optout_keeps_regular_frames_usage_free_on_wire():
     """Reviewer repro: a client sending ONLY include_usage=false, through the
     production callbacks. The upstream mock behaves like vLLM — cumulative
     usage rides on every regular frame iff continuous_usage_stats was
-    requested — so this pins the wire contract itself: no usage object may
-    reach the opted-out client on ANY frame, while internal totals stay
-    exact and fallback progress still counts events."""
+    requested — so this pins both halves of the contract at once: continuous
+    usage MUST still be requested (event-count fallback under-counted
+    batched decoding several-fold, over-admitting work mid-stream), and no
+    usage may reach the opted-out client on ANY frame — regular frames are
+    re-serialized without their usage property, deltas intact."""
     async def body():
         calls, on_usage = collect_usage()
         progress = []
@@ -353,15 +357,20 @@ def test_usage_optout_keeps_regular_frames_usage_free_on_wire():
             client_bytes = b""
             async for chunk in resp.body_iterator:
                 client_bytes += chunk
-        assert b'"usage"' not in client_bytes   # zero usage-bearing frames
-        assert b'"reasoning": "hm"' in client_bytes
-        assert b'"content": "hi"' in client_bytes
+
+        assert b'"usage"' not in client_bytes   # nothing usage-shaped at all
         assert b"data: [DONE]" in client_bytes
+        frames = [json.loads(line[5:]) for line in client_bytes.split(b"\n")
+                  if line.startswith(b"data:") and b"[DONE]" not in line]
+        deltas = [c["delta"] for f in frames for c in f["choices"]]
+        assert {"reasoning": "hm"} in deltas    # rewritten frames stay valid
+        assert {"content": "hi"} in deltas      # JSON with deltas untouched
+        assert all("usage" not in f for f in frames)
+        # Mid-stream accounting is token-true from the continuous usage the
+        # client never sees: cumulative 3 then 6 (deltas 3, 3) — not the
+        # 2-event count a fallback would report while decoding.
+        assert progress == [3, 3]
         assert calls == [(16, 10, 6, None)]     # forced final frame, internal only
-        # Event-count fallback reports 2 events mid-stream; the forced final
-        # usage then corrects progress to the true 6 tokens (delta 4) before
-        # on_usage replaces the totals outright — never a double count.
-        assert progress == [2, 4]
     run(body())
 
 
