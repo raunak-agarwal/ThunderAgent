@@ -38,9 +38,7 @@ def test_get_program_id_resolution_order():
 
 def make_app(backend_handler, config=None):
     cfg = config if config is not None else Config()
-    # Mirror production wiring (_create_router): the transition gate lives on
-    # the router, not in the routes.
-    router = make_router(track_in_flight=cfg.track_in_flight)
+    router = make_router()
     router.client = httpx.AsyncClient(transport=httpx.MockTransport(backend_handler))
     app = FastAPI()
     register_routes(app, router, cfg)
@@ -172,7 +170,7 @@ def test_parallel_requests_transition_only_after_all_complete():
                 "usage": usage,
             })
 
-        app, router = make_app(handler, config=Config(track_in_flight=True))
+        app, router = make_app(handler)
         transport = httpx.ASGITransport(app=app)
         payload = {"program_id": "p1", "messages": [{"role": "user", "content": "hi"}]}
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -212,7 +210,7 @@ def test_parent_and_child_both_generating_shared_id():
                 "usage": usage,
             })
 
-        app, router = make_app(handler, config=Config(track_in_flight=True))
+        app, router = make_app(handler)
         transport = httpx.ASGITransport(app=app)
         parent = {"program_id": "fam", "messages": [{"role": "user", "content": "parent " * 100}]}
         child = {"program_id": "fam", "messages": [{"role": "user", "content": "sub"}]}
@@ -247,9 +245,11 @@ def test_parent_and_child_both_generating_shared_id():
     run(body())
 
 
-def test_in_flight_tracking_disabled_restores_first_response_wins():
-    """With track_in_flight=False the first finished response flips the
-    program to ACTING even while a second request is still running."""
+def test_first_finished_response_never_flips_program_with_sibling_decoding():
+    """Regression: first-response-wins flipped the shared program to ACTING
+    while a sibling request was still decoding, making it eligible for decay
+    and pause — freeing capacity whose KV was physically live. The barrier
+    is unconditional now (there is no flag to turn it off)."""
     async def body():
         gate: asyncio.Queue = asyncio.Queue()
 
@@ -260,7 +260,7 @@ def test_in_flight_tracking_disabled_restores_first_response_wins():
                 "usage": usage,
             })
 
-        app, router = make_app(handler, config=Config(track_in_flight=False))
+        app, router = make_app(handler)
         transport = httpx.ASGITransport(app=app)
         payload = {"program_id": "p1", "messages": [{"role": "user", "content": "hi"}]}
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -268,18 +268,129 @@ def test_in_flight_tracking_disabled_restores_first_response_wins():
             t2 = asyncio.create_task(client.post("/v1/chat/completions", json=payload))
             await asyncio.sleep(0.05)
             state = router.programs["p1"]
-            # The counter is always maintained (lease/accounting rely on it);
-            # the flag only gates the phase transition below.
             assert state.in_flight == 2
 
             await gate.put({"total_tokens": 500, "prompt_tokens": 400, "completion_tokens": 100})
             done, pending = await asyncio.wait({t1, t2}, timeout=2.0,
                                                return_when=asyncio.FIRST_COMPLETED)
             assert done and pending
-            assert state.status == ProgramStatus.ACTING  # pre-flag behavior
+            # Sibling still decoding: the program must not leave REASONING,
+            # and must not be a pause victim.
+            assert state.status == ProgramStatus.REASONING
+            assert router._get_acting_programs_sorted("http://backend0") == []
 
             await gate.put({"total_tokens": 300, "prompt_tokens": 250, "completion_tokens": 50})
             await asyncio.wait_for(list(pending)[0], timeout=2.0)
+            assert state.status == ProgramStatus.ACTING
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Pre-response client disconnects
+# -----------------------------------------------------------------------------
+
+def make_asgi_channel(path="/v1/chat/completions", payload=None):
+    """Drive the app as a raw ASGI callable so http.disconnect can be
+    injected — httpx's ASGITransport cannot simulate a client vanishing
+    mid-request. Returns (scope, receive, send, inbox, sent)."""
+    body = json.dumps(payload or {}).encode()
+    inbox: asyncio.Queue = asyncio.Queue()
+    sent = []
+
+    async def receive():
+        return await inbox.get()
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode())],
+        "client": ("127.0.0.1", 41000),
+        "server": ("testserver", 80),
+    }
+    inbox.put_nowait({"type": "http.request", "body": body, "more_body": False})
+    return scope, receive, send, inbox, sent
+
+
+def test_pre_response_disconnect_releases_queued_program():
+    """Uvicorn never cancels a handler that has not started its response, so
+    a client that gives up while its request waits in the resume queue used
+    to leave a zombie waiter: lease-exempt, and later resumed into a full
+    generation for nobody. The disconnect watcher must release the program
+    and abandon the request."""
+    async def body():
+        def handler(request):
+            raise AssertionError("request must never reach the backend")
+
+        app, router = make_app(handler)
+        # Tiny fake capacity: any new program is queued, not admitted.
+        from ThunderAgent.backend.vllm_metrics import VLLMCacheConfig
+        for backend in router.backends.values():
+            backend.metrics_client.cache_config = VLLMCacheConfig(
+                block_size=1, num_gpu_blocks=10)
+        big = {"program_id": "gone",
+               "messages": [{"role": "user", "content": "x" * 5000}]}
+        scope, receive, send, inbox, sent = make_asgi_channel(payload=big)
+
+        task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.sleep(0.1)
+        state = router.programs["gone"]
+        assert state.waiters == 1  # parked in the resume queue
+
+        await inbox.put({"type": "http.disconnect"})
+        await asyncio.wait_for(task, timeout=2.0)
+
+        # 499 recorded (never delivered), program released, nothing leaked.
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        assert start["status"] == 499
+        assert "gone" not in router.programs
+        assert router.requests_in_flight == 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_pre_response_disconnect_releases_program_at_weight_sync_barrier():
+    """Same zombie, different parking spot: a request held at the weight-sync
+    entry barrier whose client disconnects must not be proxied to the backend
+    after /weight_sync/end (verified live: the orphan ran a full generation)."""
+    async def body():
+        reached = []
+
+        def handler(request):
+            reached.append(request)
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"total_tokens": 3, "prompt_tokens": 2, "completion_tokens": 1},
+            })
+
+        app, router = make_app(handler)
+        await router.begin_weight_sync()
+        scope, receive, send, inbox, sent = make_asgi_channel(
+            payload={"program_id": "zombie",
+                     "messages": [{"role": "user", "content": "hi"}]})
+        task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.sleep(0.1)
+        assert router.programs["zombie"].waiters == 1  # parked at the barrier
+
+        await inbox.put({"type": "http.disconnect"})
+        await asyncio.wait_for(task, timeout=2.0)
+        assert "zombie" not in router.programs
+
+        await router.end_weight_sync()
+        await asyncio.sleep(0.05)
+        assert reached == []  # the orphan was never proxied
+        assert router.requests_in_flight == 0
         await router.client.aclose()
     run(body())
 
@@ -318,13 +429,12 @@ def test_cli_import_order_honors_set_config():
         "from ThunderAgent.config import Config, set_config\n"
         "set_config(Config(backends=['http://flagged:9'], router_mode='default',\n"
         "                  program_lease_seconds=42.0, victim_policy='idleness',\n"
-        "                  track_in_flight=True, cpu_cache_tokens=7777))\n"
+        "                  cpu_cache_tokens=7777))\n"
         "from ThunderAgent.app import router\n"
         "assert list(router.backends) == ['http://flagged:9'], list(router.backends)\n"
         "assert router.scheduling_enabled is False\n"
         "assert router.program_lease_seconds == 42.0\n"
         "assert router.victim_policy == 'idleness'\n"
-        "assert router.track_in_flight is True\n"
         "assert router.cpu_cache_tokens == 7777\n"
     )
     repo_root = Path(__file__).resolve().parent.parent

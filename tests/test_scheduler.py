@@ -1313,7 +1313,7 @@ def test_cached_tokens_never_expand_capacity_after_source_release():
 
 def test_concurrent_finalize_stays_reasoning_until_last_request():
     async def body():
-        router = make_router(track_in_flight=True)
+        router = make_router()
         state = add_program(router, "p", tokens=10, status=ProgramStatus.REASONING,
                             backend_url="http://backend0")
         state.in_flight = 2
@@ -1330,6 +1330,108 @@ def test_concurrent_finalize_stays_reasoning_until_last_request():
         assert state.status == ProgramStatus.ACTING
         assert state.total_tokens == 500  # max across branches, not last-writer
         await router.client.aclose()
+    run(body())
+
+
+def test_pause_victim_selection_skips_program_with_request_in_flight():
+    """Regression: _get_acting_programs_sorted filtered waiters but not
+    in_flight, so _pause_until_safe could pause a program whose sibling
+    request was still decoding — unregistering tokens whose KV is physically
+    live (the swap path already filtered both)."""
+    async def body():
+        router = make_router(capacity=1_000)
+        backend = router.backends["http://backend0"]
+        busy = add_program(router, "busy", tokens=800, status=ProgramStatus.ACTING,
+                           backend_url="http://backend0")
+        busy.in_flight = 1  # a sibling branch is still decoding
+        idle = add_program(router, "idle", tokens=700, status=ProgramStatus.ACTING,
+                           backend_url="http://backend0")
+
+        assert backend.capacity_overflow() > 0
+        await router._pause_until_safe(backend)
+
+        assert idle.state == ProgramState.PAUSED  # the safe victim
+        assert busy.state == ProgramState.ACTIVE  # never a victim while decoding
+        assert busy.backend_url == "http://backend0"
+        assert "busy" not in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+def test_pause_program_refuses_live_work():
+    """Defense in depth at the choke point: whatever path reaches
+    _pause_program, a program with a request decoding or held must never be
+    unregistered."""
+    async def body():
+        router = make_router(capacity=1_000)
+        backend = router.backends["http://backend0"]
+        state = add_program(router, "p", tokens=500, status=ProgramStatus.ACTING,
+                            backend_url="http://backend0")
+        state.in_flight = 1
+
+        router._pause_program("p", state)
+        assert state.state == ProgramState.ACTIVE
+        assert "p" in backend._programs
+        assert "p" not in router.global_waiting_queue
+
+        state.in_flight = 0
+        state.waiters = 1
+        router._pause_program("p", state)
+        assert state.state == ProgramState.ACTIVE
+
+        state.waiters = 0
+        router._pause_program("p", state)
+        assert state.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_marked_program_pause_waits_for_last_in_flight_request():
+    """A REASONING program marked for pause whose branches are still decoding
+    must keep its mark (and its pledged future_paused_tokens) until the LAST
+    request finalizes; first-response-wins used to pause it under a live
+    sibling."""
+    async def body():
+        router = make_router(capacity=1_000)
+        backend = router.backends["http://backend0"]
+        state = add_program(router, "p", tokens=500, status=ProgramStatus.REASONING,
+                            backend_url="http://backend0")
+        state.in_flight = 2
+        router._mark_program_for_pause("p", state)
+        assert backend.future_paused_tokens == 500
+
+        # First branch finishes: sibling still decoding — no flip, no pause.
+        state.in_flight -= 1
+        router.update_program_after_request("p", state, total_tokens=500, prompt_tokens=0)
+        assert state.status == ProgramStatus.REASONING
+        assert state.marked_for_pause is True
+        assert state.state == ProgramState.ACTIVE
+        assert backend.future_paused_tokens == 500  # pledge intact
+
+        # Last branch finishes: now the deferred pause lands.
+        state.in_flight -= 1
+        router.update_program_after_request("p", state, total_tokens=500, prompt_tokens=0)
+        assert state.state == ProgramState.PAUSED
+        assert state.marked_for_pause is False
+        assert backend.future_paused_tokens == 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_fetch_metrics_probes_health_without_monitor_client():
+    """Regression: with --metrics disabled fetch_metrics() returned before
+    touching the network, so the maintenance loop's health probe was a no-op
+    and a dead replica stayed healthy=True forever. Without a monitor-owned
+    client it must create a temporary one (like fetch_cache_config) and let
+    the transport result drive `healthy`."""
+    async def body():
+        from ThunderAgent.backend.vllm_metrics import VLLMMetricsClient
+        client = VLLMMetricsClient("http://127.0.0.1:9")  # discard port: refused
+        assert client.healthy is True  # optimistic default
+        assert client._client is None  # no monitor running
+        ok = await client.fetch_metrics()
+        assert ok is False
+        assert client.healthy is False
     run(body())
 
 
@@ -1489,8 +1591,8 @@ def test_lease_releases_idle_program_and_spares_live_ones():
         dead = add_program(router, "dead", tokens=50, status=ProgramStatus.ACTING,
                            backend_url=url, acting_age=200.0)
         dead.last_activity = time.time() - 200.0
-        fresh = add_program(router, "fresh", tokens=50, status=ProgramStatus.ACTING,
-                            backend_url=url, acting_age=1.0)
+        add_program(router, "fresh", tokens=50, status=ProgramStatus.ACTING,
+                    backend_url=url, acting_age=1.0)
 
         # A program with a client coroutine blocked waiting for resume is
         # exempt even when stale.

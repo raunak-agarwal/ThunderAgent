@@ -1,10 +1,11 @@
 """ThunderAgent FastAPI application entry point."""
 import asyncio
+import contextlib
 import logging
 from typing import Any, Dict, Mapping, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from .config import Config, get_config
 from .scheduler import MultiBackendRouter
@@ -72,18 +73,70 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         if program_state.profile:
             program_state.profile.on_request_arrive()
 
-        # Update state: check capacity, may pause and wait (max 30 min, then force resume)
-        ok = await ta_router.update_program_before_request(program_id, program_state, payload)
+        async def _client_disconnected() -> None:
+            # The body was fully read by request.json(), so the next message
+            # on the receive channel is http.disconnect when the client goes
+            # away (any stray http.request frames are skipped defensively).
+            while True:
+                message = await request.receive()
+                if message["type"] == "http.disconnect":
+                    return
+
+        # Update state: check capacity, may pause and wait (max 30 min, then
+        # force resume). The admission wait races a disconnect watcher:
+        # Uvicorn never cancels a handler that has not started its response,
+        # so a client that gives up while parked here (resume queue,
+        # weight-sync barrier) would otherwise leave a zombie waiter — the
+        # lease exempts waiters, and the scheduler would later resume the
+        # program and run a full generation for a client that is gone.
+        # Cancelling the gate task triggers the same CancelledError cleanup
+        # a mid-flight disconnect does (the last waiter releases the
+        # program). The watcher runs ONLY during admission: it is torn down
+        # before proxying so it never competes with the response's own
+        # receive-channel handling.
+        gate = asyncio.create_task(
+            ta_router.update_program_before_request(program_id, program_state, payload))
+        watcher = asyncio.create_task(_client_disconnected())
+        try:
+            await asyncio.wait({gate, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            gate.cancel()
+            raise
+        finally:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+        if not gate.done():
+            # The watcher finished first. Only a CLEAN return means the
+            # client disconnected — a watcher failure (exotic ASGI server)
+            # must not abandon a live client's request, so fall back to
+            # plainly awaiting admission in that case.
+            if watcher.cancelled() or watcher.exception() is not None:
+                logger.warning(
+                    f"disconnect watcher failed for program {program_id}; "
+                    f"proceeding without disconnect detection")
+                ok = await gate
+            else:
+                gate.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await gate
+                logger.info(f"Client for program {program_id} disconnected "
+                            f"during admission; abandoning request")
+                # 499 (client closed request); never delivered, but visible
+                # in access logs.
+                return Response(status_code=499)
+        else:
+            ok = gate.result()
         if not ok:
             # The program was torn down while this request was queued
             # (released or lease-expired). Refuse rather than silently
             # proxying outside scheduler accounting; a retry recreates it.
             raise HTTPException(status_code=503,
                                 detail=f"program {program_id} was released; retry")
-        # Always counted (the idle lease and concurrent-arrival accounting rely
-        # on it); track_in_flight only gates the ACTING-transition behavior.
-        # The router-global counter moves in lockstep but outlives program
-        # deletion (release while in flight) — the quiescence poll reads it.
+        # Always counted (the idle lease, concurrent-arrival accounting, and
+        # the ACTING-transition barrier rely on it). The router-global
+        # counter moves in lockstep but outlives program deletion (release
+        # while in flight) — the quiescence poll reads it.
         program_state.in_flight += 1
         ta_router.requests_in_flight += 1
 
@@ -298,7 +351,6 @@ def _create_router() -> MultiBackendRouter:
         acting_token_weight=config.acting_token_weight,
         use_acting_token_decay=config.use_acting_token_decay,
         acting_token_halflife=config.acting_token_halflife,
-        track_in_flight=config.track_in_flight,
         program_lease_seconds=config.program_lease_seconds,
         victim_policy=config.victim_policy,
         cpu_cache_tokens=config.cpu_cache_tokens,

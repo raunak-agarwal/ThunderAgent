@@ -228,11 +228,20 @@ class SGLangMetricsClient(MetricsClient):
                 await client.aclose()
 
     async def fetch_metrics(self) -> bool:
-        """Fetch and update metrics from SGLang /metrics endpoint."""
-        if not self._client:
-            return False
+        """Fetch and update metrics from SGLang /metrics endpoint.
+
+        Works with monitoring off too: the router's maintenance loop uses
+        this as its health probe when --metrics is disabled, so without a
+        monitor-owned client a temporary one is created (mirroring
+        fetch_cache_config).
+        """
+        client = self._client
+        close_client = False
+        if client is None:
+            client = httpx.AsyncClient(timeout=10.0)
+            close_client = True
         try:
-            resp = await self._client.get(self.metrics_url)
+            resp = await client.get(self.metrics_url)
             if resp.status_code == 200:
                 metrics = SGLangMetrics.from_prometheus_text(resp.text)
                 self.metrics_history.append(metrics)
@@ -246,6 +255,9 @@ class SGLangMetricsClient(MetricsClient):
             logger.debug("Failed to fetch metrics from %s: %s", self.url, exc)
             self.healthy = False
             return False
+        finally:
+            if close_client:
+                await client.aclose()
 
     def to_dict(self) -> dict:
         """Convert metrics state to dict for API response."""

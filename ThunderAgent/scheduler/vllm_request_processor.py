@@ -271,18 +271,33 @@ async def forward_streaming_request(
             async for chunk in resp.aiter_raw():
                 buffer += chunk
                 # With suppression on, forwarding switches from raw chunks
-                # to reassembled frames (lines rejoined with the same b"\n"
-                # they were split on, so untouched frames are byte-identical)
-                # so every usage the client declined can be removed from the
-                # wire: the usage-only final frame is dropped whole, and a
-                # regular frame carrying continuous usage is re-serialized
-                # without its "usage" property, deltas untouched.
+                # to reassembled frames (lines rejoined with the same
+                # separator they were split on, so untouched frames are
+                # byte-identical) so every usage the client declined can be
+                # removed from the wire: the usage-only final frame is
+                # dropped whole, and a regular frame carrying continuous
+                # usage is re-serialized without its "usage" property,
+                # deltas untouched.
                 forward = bytearray() if suppress_usage_frames else None
-                while b"\n\n" in buffer:
-                    event, buffer = buffer.split(b"\n\n", 1)
+                while True:
+                    # SSE frames may be LF- or CRLF-terminated (both are
+                    # valid per spec; vLLM emits LF). Take whichever
+                    # delimiter occurs first so a CRLF stream is parsed —
+                    # not buffered whole until EOF with its usage invisible
+                    # to accounting (and unstripped for opted-out clients).
+                    lf = buffer.find(b"\n\n")
+                    crlf = buffer.find(b"\r\n\r\n")
+                    if crlf != -1 and (lf == -1 or crlf < lf):
+                        event, buffer = buffer[:crlf], buffer[crlf + 4:]
+                        line_sep = b"\r\n"
+                    elif lf != -1:
+                        event, buffer = buffer[:lf], buffer[lf + 2:]
+                        line_sep = b"\n"
+                    else:
+                        break
                     drop_event = False
                     out_lines = [] if forward is not None else None
-                    for line in event.split(b"\n"):
+                    for line in event.split(line_sep):
                         if not line.startswith(b"data:"):
                             if out_lines is not None:
                                 out_lines.append(line)
@@ -353,7 +368,7 @@ async def forward_streaming_request(
                                 on_token_progress(progress - last_reported)
                                 last_reported = progress
                     if forward is not None and not drop_event:
-                        forward += b"\n".join(out_lines) + b"\n\n"
+                        forward += line_sep.join(out_lines) + line_sep + line_sep
                 if forward is None:
                     yield chunk
                 elif forward:

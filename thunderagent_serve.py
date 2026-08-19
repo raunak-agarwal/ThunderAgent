@@ -27,15 +27,18 @@ def main() -> int:
                     help="Decay half-life in seconds, weight=2^(-t/halflife) "
                          "(default: one scheduler tick; 1.0 = old 2^-t behavior)")
     ap.add_argument("--in-flight-tracking", dest="track_in_flight",
-                    action="store_true", default=False,
-                    help="Transition to ACTING only when the last in-flight request of a "
-                         "program finishes (for parallel calls under one program_id). "
-                         "Fixes only the phase transition — capacity still tracks the "
-                         "largest branch; subagents should use their own program_id")
+                    action="store_true", default=True,
+                    help="DEPRECATED no-op: in-flight tracking is always on now (a "
+                         "program transitions to ACTING only when its last concurrent "
+                         "request finishes — the off state let a still-decoding program "
+                         "be decayed or paused). Capacity still tracks the largest "
+                         "branch; subagents should use their own program_id")
     ap.add_argument("--cpu-cache-tokens", type=int, default=0,
-                    help="Modeled per-backend CPU DRAM budget in TOKENS, not GiB. Convert "
-                         "LMCache's max_local_cpu_size (GiB): tokens = GiB*2^30 / "
-                         "(2*num_layers*num_kv_heads*head_dim*dtype_bytes). A demotion "
+                    help="Modeled per-backend CPU DRAM budget in TOKENS, not GiB. "
+                         "Convert LMCache's L1 size via bytes/token measured "
+                         "empirically (prefill a known prompt on an empty cache, read "
+                         "LMCache /status memory_used_bytes) — GLM-5.2-NVFP4 FP8 "
+                         "measures ~50,784 B/token, so 800 GiB ~= 16900000. A demotion "
                          "enters the CPU tier only if it fits and then keeps origin "
                          "affinity (0 = no offloading modeled, demotions are discarded)")
     ap.add_argument("--victim-policy", default="size", choices=["size", "idleness"],
@@ -84,7 +87,6 @@ def main() -> int:
         acting_token_weight=args.acting_token_weight,
         use_acting_token_decay=args.decay,
         acting_token_halflife=args.acting_token_halflife,
-        track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
@@ -105,7 +107,6 @@ def main() -> int:
         acting_token_weight=args.acting_token_weight,
         use_acting_token_decay=args.decay,
         acting_token_halflife=args.acting_token_halflife,
-        track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
@@ -138,7 +139,6 @@ def main() -> int:
         print(f"router={args.router} victim_policy={args.victim_policy} decay={args.decay} "
               f"halflife={router.acting_token_halflife:.1f}s "
               f"lease={args.program_lease_seconds:.0f}s "
-              f"in_flight_tracking={args.track_in_flight} "
               f"cpu_cache_tokens={args.cpu_cache_tokens} "
               f"acting_token_weight={args.acting_token_weight} profile={args.profile}", flush=True)
         try:

@@ -7,7 +7,7 @@ from .metrics_base import MetricsClient
 from .vllm_metrics import VLLMMetricsClient
 
 if TYPE_CHECKING:
-    from ..program.state import Program, ProgramState
+    from ..program.state import Program
 
 from ..program.state import ProgramStatus
 

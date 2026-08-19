@@ -374,6 +374,74 @@ def test_usage_optout_keeps_regular_frames_usage_free_on_wire():
     run(body())
 
 
+def sse_crlf(*events: dict) -> bytes:
+    """CRLF-framed SSE — valid per spec; some stacks emit it (vLLM uses LF)."""
+    body = b""
+    for e in events:
+        body += b"data: " + json.dumps(e).encode() + b"\r\n\r\n"
+    return body + b"data: [DONE]\r\n\r\n"
+
+
+def test_crlf_framed_stream_parses_usage():
+    """Reviewer repro: the parser only recognized LF-LF frame boundaries, so
+    a valid CRLF-framed stream produced no usage callback at all — the
+    program fell back to the char-ratio estimate and mid-flight progress
+    went blind."""
+    async def body():
+        calls, on_usage = collect_usage()
+        payload_bytes = sse_crlf(
+            {"choices": [{"delta": {"content": "hi"}}]},
+            {"usage": {"total_tokens": 42, "prompt_tokens": 40, "completion_tokens": 2}},
+        )
+
+        def handler(request):
+            return streaming_response(payload_bytes)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions", {"stream": True},
+                on_usage=on_usage)
+            async for _ in resp.body_iterator:
+                pass
+        assert calls == [(42, 40, 2, None)]
+    run(body())
+
+
+def test_crlf_framed_stream_usage_optout_strips_usage_on_wire():
+    """Second half of the reviewer repro: with suppression on, an unparsed
+    CRLF stream was buffered whole and flushed at EOF with the client's
+    declined usage still in it. Stripped frames must be re-emitted with the
+    stream's own CRLF framing."""
+    async def body():
+        calls, on_usage = collect_usage()
+
+        def handler(request):
+            return streaming_response(sse_crlf(
+                {"choices": [{"delta": {"content": "hi"}}],
+                 "usage": {"total_tokens": 13, "prompt_tokens": 10,
+                           "completion_tokens": 3}},
+                {"choices": [], "usage": {"total_tokens": 16, "prompt_tokens": 10,
+                                          "completion_tokens": 6}},
+            ))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions",
+                {"stream": True, "stream_options": {"include_usage": False}},
+                on_usage=on_usage)
+            client_bytes = b""
+            async for chunk in resp.body_iterator:
+                client_bytes += chunk
+
+        assert b'"usage"' not in client_bytes
+        assert b"data: [DONE]\r\n\r\n" in client_bytes  # framing preserved
+        frames = [json.loads(line[5:]) for line in client_bytes.split(b"\r\n")
+                  if line.startswith(b"data:") and b"[DONE]" not in line]
+        assert [c["delta"] for f in frames for c in f["choices"]] == [{"content": "hi"}]
+        assert calls == [(16, 10, 6, None)]  # internal accounting still exact
+    run(body())
+
+
 def test_client_continuous_usage_optout_is_honored():
     """continuous_usage_stats stays client-overridable (some engines reject
     the option); progress then falls back to event counting and the forced

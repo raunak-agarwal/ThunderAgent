@@ -60,9 +60,10 @@ class Program:
     last_activity: float = field(default_factory=time.time)
     # Number of requests currently in flight for this program. Programs whose
     # clients issue parallel LLM calls (subagents / tool fan-out sharing a
-    # program_id) only transition to ACTING when this reaches 0 (when the
-    # router's track_in_flight is on; the counter itself is always maintained
-    # and also guards the idle lease and concurrent-arrival accounting).
+    # program_id) only transition to ACTING when this reaches 0 — while any
+    # request is decoding the program is never a decay or pause candidate.
+    # The counter also guards the idle lease and concurrent-arrival
+    # accounting.
     in_flight: int = 0
     # Number of request coroutines currently blocked in _wait_for_resume for
     # this program. A cancelled waiter only releases the program when it is

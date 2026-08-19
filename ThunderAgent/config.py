@@ -28,26 +28,29 @@ class Config:
     acting_token_weight: float = 1.0  # weight for acting tokens in capacity calculation
     use_acting_token_decay: bool = False  # use exponential decay for acting tokens in resume logic
     # Half-life in seconds for acting-token decay: weight = 2^(-t/halflife).
-    # None means one scheduler tick (the paper's per-tick decay). 1.0
-    # reproduces the old hardcoded 2^-t behavior.
+    # None means one scheduler tick. The paper's f(t) = 2^-t leaves t's
+    # units open (Thm. F.1 admits both wall-clock time and monitor ticks);
+    # we read it per tick. 1.0 reproduces the old hardcoded 2^-t behavior.
     acting_token_halflife: Optional[float] = None
-    # Count in-flight requests per program so programs with parallel LLM calls
-    # (subagent fan-out sharing a program_id) only transition to ACTING when
-    # the last request finishes. Off by default (first-response-wins).
-    # Fixes only the phase transition: capacity still tracks the largest
-    # branch (max, not the prefix+suffixes sum), so same-ID fan-out remains
-    # under-counted — subagents should use their own program_id.
-    track_in_flight: bool = False
-    # Modeled per-backend CPU DRAM budget in TOKENS. LMCache's
-    # max_local_cpu_size is in GiB, not tokens — convert:
-    #   tokens ≈ GiB * 2^30 / bytes_per_token,
-    #   bytes_per_token = 2 (K,V) * num_layers * num_kv_heads * head_dim
-    #                     * dtype_bytes.
-    # A demotion enters the CPU tier only if it fits (MORI §4.3.1; residents
-    # are never displaced) and then keeps origin affinity and top resume
-    # priority. 0 (default) models no offloading layer: every demotion is
-    # discarded to the waiting tier — nothing is presumed CPU-resident
-    # without evidence.
+    # In-flight requests per program are always counted, and a program only
+    # transitions to ACTING when its last concurrent request finishes —
+    # a premature flip made a still-decoding program eligible for decay and
+    # pause (fictional capacity). Not configurable: capacity still tracks
+    # the largest branch (max, not the prefix+suffixes sum), so same-ID
+    # fan-out remains under-counted — subagents should use their own
+    # program_id.
+    # Modeled per-backend CPU DRAM budget in TOKENS. LMCache sizes its L1
+    # in GiB, not tokens — convert via bytes/token, measured EMPIRICALLY
+    # (prefill a known prompt on an empty cache, read LMCache /status
+    # memory_used_bytes; the dense-geometry formula can be far off for
+    # MoE/MLA models). GLM-5.2-NVFP4 FP8 measures ≈50,784 B/token, so
+    # 800 GiB ≈ 16.9M tokens.
+    # A demotion enters the CPU tier only if it fits, else it goes to the
+    # waiting tier (MORI §4.3.1's admission rule; the overflow never
+    # displaces a CPU resident) and then keeps origin affinity and top
+    # resume priority. 0 (default) models no offloading layer: every
+    # demotion is discarded to the waiting tier — nothing is presumed
+    # CPU-resident without evidence.
     cpu_cache_tokens: int = 0
     # Victim selection for pause/resume ordering:
     #   "size"     — smallest context first (ThunderAgent paper)

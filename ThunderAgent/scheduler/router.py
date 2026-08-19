@@ -74,7 +74,6 @@ class MultiBackendRouter:
         acting_token_weight: float = 1.0,
         use_acting_token_decay: bool = False,
         acting_token_halflife: Optional[float] = None,
-        track_in_flight: bool = False,
         program_lease_seconds: float = 0.0,
         victim_policy: str = "size",
         cpu_cache_tokens: int = 0,
@@ -145,14 +144,15 @@ class MultiBackendRouter:
         # launchers opt in explicitly.
         self.program_lease_seconds = program_lease_seconds
 
-        # When True, a program stays REASONING until its last concurrent
-        # request finishes (in_flight is always counted regardless; this flag
-        # only gates the phase-transition behavior).
-        self.track_in_flight = track_in_flight
-
+        # Upstream Accept-Encoding is pinned to identity: the streaming
+        # proxy parses raw SSE bytes for usage (load-bearing for capacity
+        # accounting), and a compressed stream would forward fine but parse
+        # as nothing. vLLM never compresses SSE today; this makes the
+        # invariant explicit rather than incidental.
         self.client = httpx.AsyncClient(
             timeout=900.0,
             limits=httpx.Limits(max_connections=None, max_keepalive_connections=None),
+            headers={"accept-encoding": "identity"},
         )
         
         # Scheduler task (event-driven reconcile) and maintenance task
@@ -724,11 +724,14 @@ class MultiBackendRouter:
             state.total_tokens = max(total_tokens, state.branch_peak_tokens)
             state.branch_peak_tokens = 0
 
-        if state.waiters > 0 or (self.track_in_flight and state.in_flight > 0):
-            # More requests are live. With tracking on, parallel requests
-            # (subagents / tool fan-out sharing a program_id) keep the
-            # program REASONING until the last one finishes. A queued sibling
-            # (waiters) set status REASONING before blocking, and
+        if state.waiters > 0 or state.in_flight > 0:
+            # More requests are live: parallel requests (subagents / tool
+            # fan-out sharing a program_id) keep the program REASONING until
+            # the last one finishes. Unconditional — a premature ACTING flip
+            # while a sibling is still decoding makes the program eligible
+            # for decay and pause, freeing capacity whose KV is physically
+            # live (first-response-wins was exactly that bug). A queued
+            # sibling (waiters) set status REASONING before blocking, and
             # _greedy_resume only promotes request-ready programs — flipping
             # to ACTING here would strand it until the wait timeout.
             return
@@ -920,11 +923,15 @@ class MultiBackendRouter:
     def _get_acting_programs_sorted(self, backend_url: str, ascending: bool = True) -> List[Tuple[str, Program]]:
         """Get ACTING programs on a backend, sorted by total_tokens.
 
-        Programs with live waiters are excluded: a waiter means a request
-        has already arrived and is merely held (resume queue, weight-sync
-        barrier) — pausing it as an "idle" victim evicts work that is about
-        to run. (Arrival also flips status to REASONING, so this filter is
-        defense in depth against any ACTING-with-waiters window.)
+        Programs with live waiters or in-flight requests are excluded: a
+        waiter means a request has already arrived and is merely held
+        (resume queue, weight-sync barrier) — pausing it as an "idle" victim
+        evicts work that is about to run — and an in-flight request means a
+        sibling is still decoding, so the program's KV is physically live
+        and unregistering it would free fictional capacity. (Arrival flips
+        status to REASONING and the ACTING transition now waits for the last
+        in-flight request, so both filters are defense in depth against any
+        ACTING-with-live-work window; _demote_to_fit applies the same pair.)
 
         Args:
             ascending: If True, smallest first. If False, largest first.
@@ -934,6 +941,7 @@ class MultiBackendRouter:
             if state.backend_url == backend_url
             and state.status == ProgramStatus.ACTING
             and state.waiters == 0
+            and state.in_flight == 0
         ]
         return self._sort_pause_victims(programs, ascending)
 
@@ -967,10 +975,20 @@ class MultiBackendRouter:
 
     def _pause_program(self, program_id: str, state: Program) -> None:
         """Pause a program: remove from active and total, add to global paused pool.
-        
+
         Only call this for ACTING programs. REASONING programs should be marked instead.
         Sets backend_url to None and saves origin_backend for resume.
         """
+        if state.in_flight > 0 or state.waiters > 0:
+            # Final choke-point guard (victim selection already filters
+            # both): a request is decoding or held for this program, so its
+            # KV is physically live — unregistering it here would hand the
+            # scheduler fictional capacity. Refuse; the program is paused
+            # normally once its last request finalizes and it is re-chosen.
+            logger.warning(
+                f"Refusing to pause program {program_id} with live work "
+                f"(in_flight={state.in_flight}, waiters={state.waiters})")
+            return
         backend = self.backends.get(state.backend_url)
         if not backend:
             return
@@ -1411,7 +1429,6 @@ class MultiBackendRouter:
             # waiting-queue promotions too, and packing order cannot weaken
             # promotion priority because every placement here lands before
             # any waiter's coroutine runs.
-            from ..backend.state import BUFFER_PER_PROGRAM
 
             def _count_resumed(state: Program) -> None:
                 nonlocal resumed_count, waiting_resumed, new_resumed

@@ -35,18 +35,20 @@ def main() -> int:
                         help="Half-life in seconds for acting-token decay, weight=2^(-t/halflife) "
                              "(default: one scheduler tick; 1.0 reproduces the old 2^-t)")
     parser.add_argument("--in-flight-tracking", dest="track_in_flight",
-                        action="store_true", default=False,
-                        help="Only transition a program to ACTING when its last in-flight "
-                             "request finishes (for clients making parallel calls under one "
-                             "program_id); off by default. Fixes only the phase transition — "
-                             "capacity still tracks the largest branch, so subagents should "
-                             "use their own program_id")
+                        action="store_true", default=True,
+                        help="DEPRECATED no-op: in-flight tracking is always on now (a "
+                             "program transitions to ACTING only when its last concurrent "
+                             "request finishes). Capacity still tracks the largest branch, "
+                             "so subagents should use their own program_id")
     parser.add_argument("--cpu-cache-tokens", type=int, default=0,
-                        help="Modeled per-backend CPU DRAM budget in TOKENS, not GiB. Convert "
-                             "LMCache's max_local_cpu_size (GiB): tokens = GiB*2^30 / "
-                             "(2*num_layers*num_kv_heads*head_dim*dtype_bytes). A demotion "
-                             "enters the CPU tier only if it fits and then keeps origin "
-                             "affinity (0 = no offloading modeled, demotions are discarded)")
+                        help="Modeled per-backend CPU DRAM budget in TOKENS, not GiB. "
+                             "Convert LMCache's L1 size via bytes/token measured "
+                             "empirically (prefill a known prompt on an empty cache, "
+                             "read LMCache /status memory_used_bytes) — GLM-5.2-NVFP4 "
+                             "FP8 measures ~50,784 B/token, so 800 GiB ~= 16900000. A "
+                             "demotion enters the CPU tier only if it fits and then "
+                             "keeps origin affinity (0 = no offloading modeled, "
+                             "demotions are discarded)")
     parser.add_argument("--victim-policy", default="size", choices=["size", "idleness"],
                         help="Pause/resume ordering: 'size' = smallest context first "
                              "(ThunderAgent paper), 'idleness' = most idle first on pause, "
@@ -75,7 +77,6 @@ def main() -> int:
         acting_token_weight=args.acting_token_weight,
         use_acting_token_decay=args.use_acting_token_decay,
         acting_token_halflife=args.acting_token_halflife,
-        track_in_flight=args.track_in_flight,
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
@@ -93,7 +94,7 @@ def main() -> int:
         print(f"⏱️  Scheduler interval: {args.scheduler_interval}s")
         print(f"⚖️  Acting token weight: {args.acting_token_weight}")
         if args.use_acting_token_decay:
-            print(f"📉 Acting token decay: enabled (2^-t)")
+            print("📉 Acting token decay: enabled (2^-t)")
 
     # Import uvicorn here to avoid import errors if not installed
     try:

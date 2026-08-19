@@ -175,10 +175,16 @@ class SkyRLMetricsClient(MetricsClient):
                 await client.aclose()
 
     async def fetch_metrics(self) -> bool:
-        if not self._client:
-            return False
+        """Fetch metrics; usable with monitoring off (temporary client) —
+        the router's maintenance loop relies on this as its health probe
+        when --metrics is disabled."""
+        client = self._client
+        close_client = False
+        if client is None:
+            client = httpx.AsyncClient(timeout=10.0)
+            close_client = True
         try:
-            resp = await self._client.get(self.metrics_url)
+            resp = await client.get(self.metrics_url)
             if resp.status_code != 200:
                 self.healthy = False
                 return False
@@ -223,6 +229,9 @@ class SkyRLMetricsClient(MetricsClient):
             logger.debug("Failed to fetch SkyRL metrics from %s: %s", self.url, e)
             self.healthy = False
             return False
+        finally:
+            if close_client:
+                await client.aclose()
 
     def to_dict(self) -> dict:
         result = {
