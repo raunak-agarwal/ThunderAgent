@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ThunderAgent"
-version = "0.1.0"
+version = "0.2.0"
 description = "agentic scheduler with program state tracking"
 requires-python = ">=3.10"
 dependencies = [
@@ -31,6 +31,11 @@ py-modules = ["thunderagent_serve", "mori_serve"]
 
 [tool.setuptools.packages.find]
 include = ["ThunderAgent*"]
+
+[tool.pytest.ini_options]
+# examples/ vendors third-party code whose test suites need their own
+# dependencies; a bare `pytest` must collect only the first-party tests.
+testpaths = ["tests"]
 
 [tool.ruff]
 target-version = "py310"

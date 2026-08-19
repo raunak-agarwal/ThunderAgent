@@ -114,7 +114,7 @@ Per-program timing instrumentation tracking:
 
 1. Client sends `POST /v1/chat/completions` with `program_id` in the payload
 2. `app.py` extracts `program_id` and calls `router.get_or_create_program()`
-3. `router.update_program_before_request()` handles:
+3. `router.admit_request()` — admission plus the in-flight count, committed in the same event-loop slice so nothing (weight sync, release) can ever observe an admitted-but-uncounted request. At entry it re-verifies the registry still holds the route's own Program object — a release can land in the one-turn gap after `get_or_create_program()` — and refuses (503, client retries) rather than resurrect a terminated object into backend accounting. The same identity pinning guards every internal release: a stale waiter's disconnect cleanup can never tear down a program that was released and recreated under the same id. Admission itself (`update_program_before_request`) handles:
    - **Default mode**: Assigns to least-loaded backend, no capacity checks
    - **TR mode**: Checks capacity, may pause the program and wait for the scheduler to resume it
 4. Request is forwarded to the assigned backend via `proxy_request()`

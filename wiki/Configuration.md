@@ -19,7 +19,7 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 | `--scheduler-interval` | `5.0` | Interval in seconds between scheduler checks |
 | `--acting-token-weight` | `1.0` | Weight for acting tokens in capacity calculation |
 | `--use-acting-token-decay` | disabled | Exponential decay on acting tokens in resume capacity |
-| `--acting-token-halflife` | scheduler interval | Decay half-life in seconds: weight = `2^(-t/halflife)`. `1.0` reproduces the old `2^(-t)` |
+| `--acting-token-halflife` | scheduler interval | Decay half-life in seconds: weight = `2^(-t/halflife)`. `1.0` reproduces the old `2^(-t)`; `thunderagent_serve.py` pins `1.0` for production parity with `main` (see the canary runbook) |
 | `--victim-policy` | `size` | Pause/resume ordering: `size` (smallest context first) or `idleness` (MORI-style, see [Scheduler](Scheduler.md)) |
 | `--program-lease-seconds` | `0` (disabled) | Auto-release programs after this much inactivity. Off by default -- programs persist until released, so long tool/human waits are safe; `thunderagent_serve.py` opts in at 1800s. Works in both router modes; never fires while a request is in flight or queued |
 | `--in-flight-tracking` | always on | DEPRECATED no-op: a program transitions to ACTING only when its last concurrent request finishes, unconditionally (the off state let a still-decoding program be decayed or paused). This fixes only the phase transition -- capacity still tracks the largest branch, not the prefix+suffixes sum, so subagents should use their own `program_id` |
