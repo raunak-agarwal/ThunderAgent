@@ -16,13 +16,18 @@ support that vLLM does not have yet — see docs/ta-vs-mori.md.
 """
 import sys
 
-from thunderagent_serve import main
+from thunderagent_serve import main as _ta_main
 
-if __name__ == "__main__":
+
+def main() -> int:
     if not any(a == "--victim-policy" or a.startswith("--victim-policy=")
                for a in sys.argv[1:]):
         sys.argv.append("--victim-policy=idleness")
     if not any(a in ("--use-acting-token-decay", "--no-acting-token-decay")
                for a in sys.argv[1:]):
         sys.argv.append("--no-acting-token-decay")
+    return _ta_main()
+
+
+if __name__ == "__main__":
     sys.exit(main())

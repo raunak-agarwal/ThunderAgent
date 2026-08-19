@@ -16,10 +16,29 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest",
+    "ruff",
 ]
 
 [project.scripts]
 thunderagent = "ThunderAgent.__main__:main"
+thunderagent-serve = "thunderagent_serve:main"
+mori-serve = "mori_serve:main"
+
+[tool.setuptools]
+# The production launchers live at the repo root as single-file modules;
+# without this they are absent from wheels and work only in a checkout.
+py-modules = ["thunderagent_serve", "mori_serve"]
 
 [tool.setuptools.packages.find]
 include = ["ThunderAgent*"]
+
+[tool.ruff]
+target-version = "py310"
+# examples/ vendors third-party code (SkyRL, harbor adapters, …) with its
+# own lint configs; the gate covers first-party code only.
+extend-exclude = ["examples"]
+
+[tool.ruff.lint]
+# Pin the conventional pyflakes/pycodestyle baseline so the CI gate is
+# stable across ruff releases (newer ruff versions widen their defaults).
+select = ["E4", "E7", "E9", "F"]
