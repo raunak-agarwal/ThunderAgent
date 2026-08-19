@@ -203,6 +203,10 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             "acting_count": stats["acting"],
             "paused_count": stats["paused"],
             "per_backend": stats["per_backend"],
+            # Read-only mirror of the weight-sync drain counter: the only
+            # other place it is visible is the /weight_sync/begin response,
+            # which is not a passive probe (it closes admission).
+            "requests_in_flight": ta_router.requests_in_flight,
             "profile_enabled": ta_router.profile_enabled,
         })
 

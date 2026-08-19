@@ -356,6 +356,25 @@ def test_release_endpoint_removes_program():
     run(body())
 
 
+def test_health_reports_requests_in_flight():
+    """/health mirrors the weight-sync drain counter read-only: the only
+    other place it appears is the /weight_sync/begin response, which is not
+    a passive probe (it closes admission) — a canary needs to watch the
+    counter without touching the sync state."""
+    async def body():
+        def handler(request):
+            return httpx.Response(200, json={})
+
+        app, router = make_app(handler)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/health")).json()["requests_in_flight"] == 0
+            router.requests_in_flight = 2
+            assert (await client.get("/health")).json()["requests_in_flight"] == 2
+        await router.client.aclose()
+    run(body())
+
+
 def test_weight_sync_begin_reports_in_flight_and_is_pollable():
     """/weight_sync/begin closes admission but does not drain: it reports
     requests_in_flight, and being idempotent it can be re-POSTed to poll
