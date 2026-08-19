@@ -1,9 +1,12 @@
 """Profile state and metrics."""
 import csv
+import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def get_profile_csv_dir() -> Path:
@@ -51,6 +54,7 @@ class ProfileState:
     
     # CSV writer
     _csv_initialized: bool = False
+    _csv_write_failed: bool = False
     
     def _ensure_csv(self) -> None:
         """Ensure CSV file and header exist."""
@@ -200,9 +204,20 @@ class ProfileState:
             completed_at=now,
         )
         self.step_metrics.append(metrics)
-        
-        # Write to CSV
-        self._write_step_to_csv(metrics)
+
+        # Write to CSV. Telemetry must never fail the request path: this
+        # runs inside the response finalization funnel, so an unwritable
+        # profile dir (fresh host, permissions) would otherwise turn a
+        # successful backend response into a 500 / broken stream teardown.
+        try:
+            self._write_step_to_csv(metrics)
+        except Exception:
+            if not self._csv_write_failed:
+                self._csv_write_failed = True
+                logger.warning(
+                    "profile CSV write failed for program %s; suppressing "
+                    "further CSV write errors (in-memory profile still "
+                    "served via /profiles)", self.program_id, exc_info=True)
     
     def get_averages(self) -> dict:
         """Get average metrics across all steps (in seconds)."""

@@ -1,6 +1,9 @@
 """Scheduler behavior: admission, pause/resume, decay, release, idle lease."""
 import asyncio
+import contextlib
 import time
+
+import pytest
 
 from conftest import make_router
 
@@ -2155,4 +2158,240 @@ def test_lease_ignores_request_parked_at_sync_barrier():
         await router.end_weight_sync()
         assert await asyncio.wait_for(task, timeout=2.0)
         await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Release lifecycle transition is serialized under pause_resume_lock
+# -----------------------------------------------------------------------------
+
+def test_release_racing_lock_held_resume_does_not_leak_backend():
+    """release must re-read the program's state under pause_resume_lock: a
+    PAUSED snapshot taken before the lock, raced by a scheduler pass that
+    resumes the program while holding it, used to follow the stale paused
+    branch — deleting router state but leaving the resumed program
+    registered on its backend as a permanent counted-capacity leak."""
+    async def body():
+        router = make_router()
+        backend = router.get_default_backend()
+        state = add_program(router, "p1", tokens=123, status=ProgramStatus.ACTING,
+                            backend_url="http://backend0")
+        router._pause_program("p1", state)
+        state.status = ProgramStatus.REASONING  # request-ready, as a waiter sets it
+
+        async with router.pause_resume_lock:
+            task = asyncio.create_task(router.release_program("p1"))
+            await asyncio.sleep(0)  # release now blocks on the lock
+            # What _greedy_resume does while holding the lock:
+            router.global_waiting_queue.pop("p1", None)
+            router._resume_program(state, target_backend=backend)
+        released = await task
+
+        assert released is True
+        assert "p1" not in router.programs
+        assert "p1" not in backend._programs        # unregistered, not leaked
+        assert backend.active_program_tokens == 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_concurrent_releases_are_serialized():
+    """Two concurrent releases of the same program must yield one True and
+    one False — both used to pass the membership check, the loser dying on
+    the missing key (KeyError -> HTTP 500 through the route)."""
+    async def body():
+        router = make_router()
+        state = add_program(router, "p1", tokens=100, status=ProgramStatus.ACTING,
+                            backend_url="http://backend0")
+        router._pause_program("p1", state)
+
+        async with router.pause_resume_lock:  # both releases queue on the lock
+            t1 = asyncio.create_task(router.release_program("p1"))
+            t2 = asyncio.create_task(router.release_program("p1"))
+            await asyncio.sleep(0)
+        results = await asyncio.gather(t1, t2)
+
+        assert sorted(results) == [False, True]
+        assert "p1" not in router.programs
+        assert "p1" not in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Swap preflight reclaims in counted-capacity units
+# -----------------------------------------------------------------------------
+
+def test_swap_preflight_counts_coefficient_weighted_reclaim():
+    """With decay off, unregistering an ACTING victim frees only its
+    tool_coefficient-weighted share of counted capacity. The preflight used
+    to value victims at raw tokens, so with acting_token_weight < 1 it
+    passed, paused the victim, and still failed to fit the candidate —
+    an eviction with nothing placed."""
+    async def body():
+        router = make_router(capacity=10_000, use_acting_token_decay=False,
+                             victim_policy="idleness", acting_token_weight=0.1)
+        backend = router.get_default_backend()
+        add_program(router, "res", tokens=8_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        victim = add_program(router, "vic", tokens=1_500, status=ProgramStatus.ACTING,
+                             backend_url="http://backend0", acting_age=100.0)
+        victim.step_windows.append([1.0, 50.0])     # very idle resident
+        cand = add_paused_program(router, "cand", tokens=2_900, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        cand.step_windows.append([10.0, 0.5])       # busy, request-ready
+
+        # remaining = 10000 - (8000 + 0.1*1500 + 2*100) = 1650; the victim's
+        # eviction frees 0.1*1500 + 100 = 250, so 2900+100 can never fit.
+        assert backend.remaining_capacity() == 1_650
+        await router._greedy_resume()
+
+        assert victim.state == ProgramState.ACTIVE   # NOT evicted for nothing
+        assert "vic" in backend._programs
+        assert cand.state == ProgramState.PAUSED
+        assert "cand" in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+def test_swap_proceeds_when_coefficient_weighted_reclaim_suffices():
+    """Positive control for the preflight fix: when the coefficient-weighted
+    reclaim genuinely covers the candidate, the swap still fires."""
+    async def body():
+        router = make_router(capacity=10_000, use_acting_token_decay=False,
+                             victim_policy="idleness", acting_token_weight=0.1)
+        add_program(router, "res", tokens=8_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        victim = add_program(router, "vic", tokens=1_500, status=ProgramStatus.ACTING,
+                             backend_url="http://backend0", acting_age=100.0)
+        victim.step_windows.append([1.0, 50.0])
+        cand = add_paused_program(router, "cand", tokens=1_700, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        cand.step_windows.append([10.0, 0.5])
+
+        # remaining 1650 < required 1800 <= 1650 + reclaim 250: swap fits.
+        await router._greedy_resume()
+
+        assert cand.state == ProgramState.ACTIVE
+        assert cand.backend_url == "http://backend0"
+        assert victim.state == ProgramState.PAUSED
+        assert "vic" in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# Round-3 lifecycle blockers: stale-state resurrection and stale-id release.
+# The route resolves its Program object synchronously but admission runs in a
+# child task one event-loop turn later; anything in that turn (or during a
+# barrier/queue wait) can release the id — and possibly recreate it. Stale
+# object references must never mutate live accounting or release by name.
+# -----------------------------------------------------------------------------
+
+def test_admit_request_refuses_stale_state_after_release():
+    """A release landing between get_or_create_program and the admission
+    task's first run terminated the route's state object. Admission then
+    mutated the orphan — registering it on a backend as a permanent ghost
+    reservation. Admission must re-check identity at entry and refuse (the
+    client's retry recreates the program cleanly)."""
+    async def body():
+        router = make_router()
+        state = router.get_or_create_program("p1")
+        assert await router.release_program("p1") is True
+
+        ok = await router.admit_request("p1", state, PAYLOAD)
+
+        assert ok is False
+        assert router.requests_in_flight == 0
+        assert not router.backends["http://backend0"]._programs  # no ghost
+        assert "p1" not in router.programs
+        await router.client.aclose()
+    run(body())
+
+
+def test_cancelled_barrier_waiter_ignores_recreated_program():
+    """CancelledError cleanup at the weight-sync barrier released by string
+    id. If the id was explicitly released and then recreated while the old
+    waiter was parked, cancelling the old waiter deleted the NEW program.
+    The cleanup must release only if the registry still holds ITS object."""
+    async def body():
+        router = make_router()
+        s1 = router.get_or_create_program("p1")
+        await router.begin_weight_sync()
+        gate = asyncio.create_task(router.admit_request("p1", s1, PAYLOAD))
+        await asyncio.sleep(0)  # gate parks at the entry barrier
+        assert s1.waiters == 1
+
+        assert await router.release_program("p1") is True
+        s2 = router.get_or_create_program("p1")  # same id, new program
+
+        gate.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await gate
+
+        assert router.programs.get("p1") is s2  # survived the stale cleanup
+        await router.end_weight_sync()
+        await router.client.aclose()
+    run(body())
+
+
+def test_cancelled_queue_waiter_ignores_recreated_program():
+    """Same defect on the resume path (_wait_for_resume_or_release). The
+    reachable interleaving is the post-resume barrier hold: the waiter is
+    resumed into an active weight sync and parks at the barrier RECHECK —
+    which an explicit release does not signal (a plain queue wait wakes on
+    release and takes the identity-check refusal instead). Release the id
+    there, recreate it, then let the parked client disconnect: the stale
+    waiter's cleanup released the NEW program."""
+    async def body():
+        router = make_router(capacity=1_000)
+        add_program(router, "big", tokens=900, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+
+        s1 = router.get_or_create_program("p2")
+        gate = asyncio.create_task(router.admit_request("p2", s1, PAYLOAD))
+        await asyncio.sleep(0)  # no capacity: parks in the waiting queue
+        assert s1.waiters == 1
+        assert "p2" in router.global_waiting_queue
+
+        # Resume decision races weight-sync begin: the waiter wakes into an
+        # active sync and holds at the barrier recheck.
+        await router.begin_weight_sync()
+        claimed = await router._claim_specific_paused("p2")
+        router._resume_program(claimed, target_backend=router.backends["http://backend0"])
+        await asyncio.sleep(0.05)  # waiter wakes, parks at the barrier recheck
+        assert s1.waiters == 1
+        assert not gate.done()
+
+        assert await router.release_program("p2") is True
+        s2 = router.get_or_create_program("p2")  # same id, new program
+
+        gate.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await gate
+
+        assert router.programs.get("p2") is s2  # survived the stale cleanup
+        await router.end_weight_sync()
+        await router.client.aclose()
+    run(body())
+
+
+def test_start_fails_closed_without_capacity_in_tr_mode():
+    """tr mode with no KV capacity reading does no admission control at all
+    (remaining_capacity() is inf with no cache config): the stock CLI then
+    fails open, silently serving unscheduled. start() must refuse instead."""
+    async def body():
+        router = make_router()
+        for backend in router.backends.values():
+            backend.metrics_client.cache_config = None
+        with pytest.raises(RuntimeError, match="capacity"):
+            await router.start()
+        await router.client.aclose()
+
+        # Default (pure-proxy) mode needs no capacity and must still start.
+        router2 = make_router(scheduling_enabled=False)
+        for backend in router2.backends.values():
+            backend.metrics_client.cache_config = None
+        await router2.start()
+        await router2.stop()
     run(body())

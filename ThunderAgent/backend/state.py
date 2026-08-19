@@ -232,6 +232,31 @@ class BackendState:
         used = self.active_program_tokens + self.retired_tokens + buffer
         return self.cache_config.total_tokens_capacity - used
 
+    def counted_resume_weight(self, program: "Program", now: Optional[float] = None) -> float:
+        """Counted capacity weight of a registered program, in the units the
+        resume-side arithmetic uses (remaining_capacity_with_decay when
+        decay is on, remaining_capacity otherwise), EXCLUDING the
+        per-program buffer. For an ACTING program this is exactly what
+        unregistering it frees: the decayed value under decay, otherwise
+        tool_coefficient × tokens — NOT its raw token count. The swap
+        preflight must reclaim in these units, or with acting_token_weight
+        < 1 it overestimates what an eviction frees and demotes victims
+        without fitting the candidate.
+        """
+        if program.status != ProgramStatus.ACTING:
+            return float(program.total_tokens)
+        if self.use_acting_token_decay:
+            if program.acting_since is None:
+                # Mirrors remaining_capacity_with_decay below: an ACTING
+                # program with no timestamp contributes nothing to the
+                # decayed sum, so evicting it frees only its buffer.
+                return 0.0
+            if now is None:
+                now = time.time()
+            t = now - program.acting_since
+            return program.total_tokens * (2.0 ** (-t / self.acting_token_halflife))
+        return program.total_tokens * self.tool_coefficient
+
     def remaining_capacity_with_decay(self) -> int:
         """Remaining capacity with exponential decay on acting tokens.
 
@@ -246,9 +271,8 @@ class BackendState:
         now = time.time()
         acting_decayed = 0.0
         for p in self._programs.values():
-            if p.status == ProgramStatus.ACTING and p.acting_since is not None:
-                t = now - p.acting_since
-                acting_decayed += p.total_tokens * (2.0 ** (-t / self.acting_token_halflife))
+            if p.status == ProgramStatus.ACTING:
+                acting_decayed += self.counted_resume_weight(p, now)
         # Retired reservations never decay: they cover requests that are
         # actively decoding (REASONING-like), just for a deleted program.
         effective_tokens = int(self.reasoning_program_tokens + acting_decayed

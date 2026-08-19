@@ -23,9 +23,13 @@ def main() -> int:
     ap.add_argument("--acting-token-weight", type=float, default=1.0)
     ap.add_argument("--use-acting-token-decay", dest="decay", action="store_true", default=True)
     ap.add_argument("--no-acting-token-decay", dest="decay", action="store_false")
-    ap.add_argument("--acting-token-halflife", type=float, default=None,
-                    help="Decay half-life in seconds, weight=2^(-t/halflife) "
-                         "(default: one scheduler tick; 1.0 = old 2^-t behavior)")
+    ap.add_argument("--acting-token-halflife", type=float, default=1.0,
+                    help="Decay half-life in seconds, weight=2^(-t/halflife). "
+                         "Default 1.0 = main's original 2^-t curve, pinned for "
+                         "production parity (5s of tool time counts ~3.1%% of the "
+                         "tokens, vs 50%% at the paper-tick halflife) until the C48 "
+                         "A/B in the canary runbook says otherwise. Pass 0 for the "
+                         "paper-tick default (one scheduler interval).")
     ap.add_argument("--in-flight-tracking", dest="track_in_flight",
                     action="store_true", default=True,
                     help="DEPRECATED no-op: in-flight tracking is always on now (a "
@@ -110,6 +114,9 @@ def main() -> int:
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
+        # router.start() now also fails closed without a capacity reading in
+        # tr mode; keep --no-require-capacity working as the escape hatch.
+        require_capacity=args.require_capacity,
     )
 
     def caps():

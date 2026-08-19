@@ -77,6 +77,7 @@ class MultiBackendRouter:
         program_lease_seconds: float = 0.0,
         victim_policy: str = "size",
         cpu_cache_tokens: int = 0,
+        require_capacity: bool = True,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
@@ -84,9 +85,15 @@ class MultiBackendRouter:
         # MORI-style — pause the most idle, resume the least idle, with
         # context size as tie-break.
         self.victim_policy = victim_policy
+        # start() fails closed in tr mode without a KV capacity reading;
+        # False is the deliberate, launcher-level escape hatch
+        # (thunderagent-serve --no-require-capacity).
+        self.require_capacity = require_capacity
         # Support single URL string or list of URLs
         if isinstance(backend_urls, str):
             backend_urls = [url.strip() for url in backend_urls.split(",") if url.strip()]
+        if not backend_urls:
+            raise ValueError("at least one backend URL is required")
 
         # Weight for acting tokens in capacity calculation
         self.acting_token_weight = acting_token_weight
@@ -194,7 +201,27 @@ class MultiBackendRouter:
         # Always fetch cache config (needed for active_program_tokens_ratio)
         for backend in self.backends.values():
             await backend.fetch_cache_config()
-        
+
+        if self.scheduling_enabled and self.require_capacity:
+            # Fail CLOSED: with no capacity reading, remaining_capacity()
+            # is infinite and tr mode silently does no admission control at
+            # all — the stock CLI then serves unscheduled while looking
+            # healthy. thunderagent-serve additionally retries the fetch
+            # before start; require_capacity=False is the explicit,
+            # launcher-level escape hatch (--no-require-capacity).
+            missing = [
+                url for url, backend in self.backends.items()
+                if not backend.cache_config
+                or backend.cache_config.total_tokens_capacity <= 0
+            ]
+            if missing:
+                raise RuntimeError(
+                    f"tr mode requires a KV capacity reading per backend; got none "
+                    f"from {missing}. Without it remaining_capacity() is infinite "
+                    f"and tr does no admission control (fails open). Check the "
+                    f"backends' metrics endpoints, or run with --router default."
+                )
+
         # Start metrics monitoring on each backend if enabled
         config = get_config()
         if config.metrics_enabled:
@@ -487,12 +514,64 @@ class MultiBackendRouter:
 
         return best_backend.url if best_backend else None
 
-    def get_backend_for_program(self, program_id: str) -> BackendState:
-        """Get the backend assigned to a program."""
-        state = self.programs.get(program_id)
+    def get_backend_for_program(
+        self, program_id: str, state: Optional[Program] = None,
+    ) -> BackendState:
+        """Get the backend assigned to a program.
+
+        state: the caller's own Program object, authoritative over the id
+        lookup. The data plane must pass it: if the program was released
+        (or released and recreated) between admission and this call, the
+        registry no longer holds the caller's object — resolving by id
+        then silently picked the DEFAULT backend while the released
+        request's retired reservation sat on the backend admission
+        actually assigned, over-admitting one replica and holding
+        fictional capacity on another. Every admission path assigns
+        state.backend_url before returning True, and release does not
+        clear it, so the orphan still names the reserved backend.
+        """
+        if state is None:
+            state = self.programs.get(program_id)
         if state and state.backend_url in self.backends:
             return self.backends[state.backend_url]
         return self.get_default_backend()
+
+    async def admit_request(self, program_id: str, state: Program, payload: Dict[str, Any]) -> bool:
+        """Admission plus the in-flight commit, atomically.
+
+        The data-plane entry point (app layer). The counters MUST move in
+        the same event-loop slice as the admission decision: everything
+        after update_program_before_request's last await (barrier wait,
+        resume wait) is synchronous, and awaiting a bare coroutine resumes
+        the caller without yielding — so no /weight_sync/begin or
+        /programs/release handler can run between the final barrier check
+        and the count. Counting in the app layer instead left a
+        one-iteration window (its disconnect-watcher teardown) in which
+        begin_weight_sync reported quiescence for a request that then
+        reached the backend, and release_program deleted a program with no
+        retired reservation for its already-admitted request.
+        """
+        if self.programs.get(program_id) is not state:
+            # The route resolved its Program object synchronously, but this
+            # task first runs one event-loop turn later — a release (or
+            # lease GC) landing in that turn terminated the object the
+            # caller holds. Admitting the orphan would resurrect it into
+            # live accounting: registered on a backend as a permanent ghost
+            # reservation (new program), or proxied with no reservation
+            # anywhere (existing program, already unregistered). Refuse;
+            # the client's retry recreates the program cleanly. Checked
+            # HERE, synchronously at task entry: the in-wait identity
+            # checks below only cover releases that land during a wait.
+            return False
+        ok = await self.update_program_before_request(program_id, state, payload)
+        if ok:
+            # Always counted (the idle lease, concurrent-arrival accounting,
+            # and the ACTING-transition barrier rely on it). The router-global
+            # counter moves in lockstep but outlives program deletion (release
+            # while in flight) — the quiescence poll reads it.
+            state.in_flight += 1
+            self.requests_in_flight += 1
+        return ok
 
     async def update_program_before_request(self, program_id: str, state: Program, payload: Dict[str, Any]) -> bool:
         """Update program state before sending request to vLLM.
@@ -547,7 +626,10 @@ class MultiBackendRouter:
                     logger.info(
                         f"Client for program {program_id} disconnected at "
                         f"weight-sync barrier; releasing")
-                    await self.release_program(program_id)
+                    # expected_state: if the id was released and RECREATED
+                    # while this waiter was parked, releasing by name would
+                    # delete the new program out from under its client.
+                    await self.release_program(program_id, expected_state=state)
                 raise
             finally:
                 state.waiters -= 1
@@ -775,6 +857,39 @@ class MultiBackendRouter:
         # queued work right now, not at the next tick.
         self.kick_scheduler()
 
+    async def rollback_abandoned_admission(self, program_id: str, state: Program) -> None:
+        """Undo an admission whose request never reached a backend.
+
+        The disconnect/cancellation paths between admit_request and
+        proxy_request land here (the app layer decrements the in-flight
+        counters first). With no live sibling (in_flight, waiters), the
+        program is RELEASED outright — however established it is.
+        Finalizing it back to ACTING instead was unsound in both
+        directions: admission overwrites total_tokens with the new
+        request's char-ratio estimate, counting on the engine's
+        authoritative usage to correct it at finalize — usage an abandoned
+        request never produces — so a small next request shrank a
+        1,000-token exact reservation to its ~13-token estimate while the
+        engine still held the KV (over-admission against real retained
+        memory); and a program promoted from the paused pool stayed
+        counted as GPU-resident though its resumed request never
+        re-prefilled anything (purely fictional occupancy). Release is
+        conservative and self-correcting: a returning client recreates the
+        program at the cost of one re-prefill (cheap under the engine's
+        prefix cache), and capacity stays sound. With live siblings, their
+        own finalization funnel owns the phase and the max()-folded totals
+        (never lowered while a sibling is live).
+        """
+        if self.programs.get(program_id) is not state:
+            # Released while abandoned: mirror the orphan finalization.
+            self._finalize_retired_reservation(state)
+            return
+        if state.in_flight == 0 and state.waiters == 0:
+            await self.release_program(program_id, expected_state=state)
+            return
+        self.update_program_after_request(
+            program_id, state, state.total_tokens, 0)
+
     def update_program_tokens_streaming(self, state: Program, delta_tokens: int) -> None:
         """Update program tokens incrementally during streaming.
         
@@ -803,52 +918,75 @@ class MultiBackendRouter:
         # idle lease never releases a program that is actively generating.
         state.last_activity = time.time()
 
-    async def release_program(self, program_id: str) -> bool:
+    async def release_program(
+        self, program_id: str, expected_state: Optional[Program] = None,
+    ) -> bool:
         """Stop a program and release its resources.
-        
-        Removes tokens from tracking. Resume of waiting programs is handled by the scheduler.
-        """
-        if program_id not in self.programs:
-            return False
-        
-        state = self.programs[program_id]
-        backend = self.backends.get(state.backend_url) if state.backend_url else None
-        
-        # Clean up based on current lifecycle state
-        if state.state == ProgramState.PAUSED:
-            # Remove from waiting queue
-            await self._remove_from_global_waiting_queue(program_id)
-            if state.waiting_event:
-                state.waiting_event.set()  # Unblock any waiting coroutine
-        elif backend and state.state == ProgramState.ACTIVE:
-            if state.in_flight > 0:
-                # Release cannot cancel the backend-side request: its KV is
-                # physically live until it finishes. Unregistering alone
-                # would free fictional capacity — the kick below could
-                # resume queued work into space the released request still
-                # occupies. Keep a retired reservation on the backend until
-                # the last in-flight request finalizes (dropped by
-                # _finalize_retired_reservation via the app layer's
-                # finalization funnel).
-                state.retired_backend = backend.url
-                state.retired_tokens = state.total_tokens
-                backend.retired_tokens += state.retired_tokens
-                backend.retired_count += 1
-            backend.unregister_program(program_id)
-        
-        # Clear mark if was marked (subtract the pledged snapshot, not the
-        # possibly-drifted current total)
-        if backend and state.marked_for_pause:
-            backend.future_paused_tokens -= state.marked_tokens
-            state.marked_tokens = 0
-            if backend.future_paused_tokens < 0:
-                backend.future_paused_tokens = 0
-            state.marked_for_pause = False
-        
-        state.state = ProgramState.TERMINATED
 
-        # Remove from programs dict
-        del self.programs[program_id]
+        Removes tokens from tracking. Resume of waiting programs is handled by the scheduler.
+
+        expected_state: internal cleanup paths (stale-waiter cancellation,
+        lease GC) release on behalf of a state object they hold. If the id
+        now names a DIFFERENT object — released and recreated while the
+        caller was parked — releasing by name would delete the new, live
+        program out from under its own client. Verified INSIDE the lock:
+        a check before awaiting the lock would reopen the same window.
+
+        The whole transition runs under pause_resume_lock with the state
+        re-read inside it: a stale PAUSED snapshot taken before the lock
+        could interleave with a scheduler pass resuming the same program —
+        release would then delete router state but leave the resumed
+        program registered on its backend, a permanent counted-capacity
+        leak (and two concurrent releases could both pass the membership
+        check, the loser dying on the missing key). Today no pass yields
+        while holding the lock, so the event loop's run-to-completion
+        already serializes these; the lock makes release correct by
+        construction instead of by accident.
+        """
+        async with self.pause_resume_lock:
+            if program_id not in self.programs:
+                return False
+
+            state = self.programs[program_id]
+            if expected_state is not None and state is not expected_state:
+                return False
+            backend = self.backends.get(state.backend_url) if state.backend_url else None
+
+            # Clean up based on current lifecycle state
+            if state.state == ProgramState.PAUSED:
+                # Remove from waiting queue (inline pop: the lock is held)
+                self.global_waiting_queue.pop(program_id, None)
+                if state.waiting_event:
+                    state.waiting_event.set()  # Unblock any waiting coroutine
+            elif backend and state.state == ProgramState.ACTIVE:
+                if state.in_flight > 0:
+                    # Release cannot cancel the backend-side request: its KV is
+                    # physically live until it finishes. Unregistering alone
+                    # would free fictional capacity — the kick below could
+                    # resume queued work into space the released request still
+                    # occupies. Keep a retired reservation on the backend until
+                    # the last in-flight request finalizes (dropped by
+                    # _finalize_retired_reservation via the app layer's
+                    # finalization funnel).
+                    state.retired_backend = backend.url
+                    state.retired_tokens = state.total_tokens
+                    backend.retired_tokens += state.retired_tokens
+                    backend.retired_count += 1
+                backend.unregister_program(program_id)
+
+            # Clear mark if was marked (subtract the pledged snapshot, not the
+            # possibly-drifted current total)
+            if backend and state.marked_for_pause:
+                backend.future_paused_tokens -= state.marked_tokens
+                state.marked_tokens = 0
+                if backend.future_paused_tokens < 0:
+                    backend.future_paused_tokens = 0
+                state.marked_for_pause = False
+
+            state.state = ProgramState.TERMINATED
+
+            # Remove from programs dict
+            self.programs.pop(program_id, None)
 
         # Freed capacity (or a vacated queue claim) may unblock queued work
         # right now, not at the next tick. Lease-GC releases fire this during
@@ -882,11 +1020,6 @@ class MultiBackendRouter:
             tier=tier,
         )
         self.global_waiting_queue[program_id] = paused_info
-
-    async def _remove_from_global_waiting_queue(self, program_id: str) -> Optional[PausedInfo]:
-        """Remove a program from the global paused pool."""
-        async with self.pause_resume_lock:
-            return self.global_waiting_queue.pop(program_id, None)
 
     def _get_paused_programs_sorted(
         self, ascending: bool = True
@@ -1264,17 +1397,26 @@ class MultiBackendRouter:
         """
         now = time.time()
         expired = [
-            pid for pid, state in self.programs.items()
+            (pid, state) for pid, state in self.programs.items()
             if state.waiters == 0
             and state.in_flight == 0
             and now - state.last_activity > self.program_lease_seconds
         ]
-        for pid in expired:
+        for pid, state in expired:
+            # Re-verify against the LIVE entry before each release: earlier
+            # iterations awaited, and an arrival (or a release-and-recreate)
+            # can land in between — the snapshot must not reap a program
+            # that just came back to life. expected_state pins the release
+            # to this object even if the lock acquisition ever yields.
+            live = self.programs.get(pid)
+            if (live is not state or live.waiters > 0 or live.in_flight > 0
+                    or now - live.last_activity <= self.program_lease_seconds):
+                continue
             logger.info(
                 f"Program {pid} idle for over {self.program_lease_seconds:.0f}s; "
                 f"lease expired, releasing"
             )
-            await self.release_program(pid)
+            await self.release_program(pid, expected_state=state)
 
     async def _pause_until_safe(self, backend: BackendState):
         """Pause programs until backend is within capacity.
@@ -1689,15 +1831,13 @@ class MultiBackendRouter:
                 continue
             victims.sort(key=lambda x: (-x[1].idleness(now), x[1].total_tokens))
             # Feasibility check before touching anything, in the same units
-            # the resume capacity uses (a decayed victim frees less counted
-            # weight than its raw tokens), so we never demote without placing.
-            reclaimable = 0.0
-            for _, victim in victims:
-                weight = victim.total_tokens
-                if backend.use_acting_token_decay and victim.acting_since is not None:
-                    t = now - victim.acting_since
-                    weight *= 2.0 ** (-t / backend.acting_token_halflife)
-                reclaimable += weight + BUFFER_PER_PROGRAM
+            # the resume capacity uses — a decayed victim frees less counted
+            # weight than its raw tokens, and with decay off an ACTING
+            # victim frees only its tool_coefficient-weighted share — so we
+            # never demote without placing.
+            reclaimable = sum(
+                backend.counted_resume_weight(victim, now) + BUFFER_PER_PROGRAM
+                for _, victim in victims)
             if self._resume_capacity(backend) + reclaimable < required_tokens:
                 continue
             for pid, victim in victims:
@@ -1746,7 +1886,12 @@ class MultiBackendRouter:
             # decrements after this block): 1 means we are the last waiter.
             if state.waiters == 1 and state.in_flight == 0:
                 logger.info(f"Client for queued program {program_id} disconnected; releasing")
-                await self.release_program(program_id)
+                # expected_state: the id may have been released and recreated
+                # while this waiter was parked (reachably: resumed into an
+                # active weight sync and held at the barrier recheck, which
+                # an explicit release does not signal). Never delete the
+                # recreated program by name.
+                await self.release_program(program_id, expected_state=state)
             raise
         finally:
             state.waiters -= 1
@@ -1836,9 +1981,10 @@ class MultiBackendRouter:
         on_first_token: Callable[[], None] | None = None,
         on_token: Callable[[], None] | None = None,
         on_token_progress: Callable[[int], None] | None = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Response:
         """Proxy request to a specific backend.
-        
+
         Args:
             backend: Target backend
             payload: Request payload
@@ -1846,9 +1992,11 @@ class MultiBackendRouter:
             on_first_token: Callback when first token is received (streaming only)
             on_token: Callback for each token (streaming only)
             on_token_progress: Callback with delta token count at intervals (streaming only)
+            headers: Extra headers forwarded upstream (e.g. X-Session-ID for
+                SkyRL's session-affinity router)
         """
         url = backend.completions_url
-        
+
         if payload.get("stream"):
             return await forward_streaming_request(
                 self.client,
@@ -1858,6 +2006,7 @@ class MultiBackendRouter:
                 on_first_token=on_first_token,
                 on_token=on_token,
                 on_token_progress=on_token_progress,
+                headers=headers,
             )
         else:
             return await forward_non_streaming_request(
@@ -1865,6 +2014,7 @@ class MultiBackendRouter:
                 url,
                 payload,
                 on_usage=on_usage,
+                headers=headers,
             )
 
     async def proxy_get(self, backend_url: str, path: str) -> Response:

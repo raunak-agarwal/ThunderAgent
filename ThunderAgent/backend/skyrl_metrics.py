@@ -21,6 +21,7 @@ SkyRL /metrics response format:
 """
 import asyncio
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import List, Optional
@@ -152,12 +153,15 @@ class SkyRLMetricsClient(MetricsClient):
             if num_engines == 0:
                 return False
 
-            # We cannot determine exact token capacity from SkyRL's JSON.
-            # Use a configurable default per engine. The scheduler will still
-            # work because it primarily uses kv_cache_usage_perc for decisions.
-            # Default: 200,000 tokens per engine (typical for 14B with 0.8 gpu_mem_util).
-            DEFAULT_TOKENS_PER_ENGINE = 200_000
-            total_cap = num_engines * DEFAULT_TOKENS_PER_ENGINE
+            # We cannot determine exact token capacity from SkyRL's JSON —
+            # this backend's capacity model is EXPERIMENTAL. The default of
+            # 200,000 tokens per engine suits a typical 14B at 0.8
+            # gpu_mem_util; override it for your engines via
+            # THUNDERAGENT_SKYRL_TOKENS_PER_ENGINE, or tr-mode admission is
+            # tuned to the wrong pool size.
+            tokens_per_engine = int(os.environ.get(
+                "THUNDERAGENT_SKYRL_TOKENS_PER_ENGINE", "200000"))
+            total_cap = num_engines * tokens_per_engine
             self.cache_config = SkyRLCacheConfig(
                 total_tokens_capacity=total_cap,
                 num_engines=num_engines,

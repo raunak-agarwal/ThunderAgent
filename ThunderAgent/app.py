@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import logging
+import time
 from typing import Any, Dict, Mapping, Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -25,12 +26,21 @@ def get_program_id(payload: Dict[str, Any], headers: Optional[Mapping[str, str]]
          SkyRL) reuse the session id as the ThunderAgent program id without
          needing to inject ``program_id`` into the payload.
       4. ``"default"`` as a last-resort fallback.
+
+    Empty and null ids are treated as absent and fall through (the release
+    endpoint applies the same rule): honoring ``program_id: ""`` (or turning
+    ``null`` into the literal program ``"None"``) would create a program no
+    client can ever release by name. Falsy-but-real ids (``0``) survive
+    str() normalization on both endpoints.
     """
-    if "program_id" in payload:
-        return str(payload["program_id"])
+    pid = payload.get("program_id")
+    if pid is not None and str(pid) != "":
+        return str(pid)
     extra_body = payload.get("extra_body", {})
-    if isinstance(extra_body, dict) and "program_id" in extra_body:
-        return str(extra_body["program_id"])
+    if isinstance(extra_body, dict):
+        pid = extra_body.get("program_id")
+        if pid is not None and str(pid) != "":
+            return str(pid)
     if headers is not None:
         session_id = headers.get("X-Session-ID") or headers.get("x-session-id")
         if session_id:
@@ -65,92 +75,30 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             payload = await request.json()
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+        if not isinstance(payload, dict):
+            # Valid JSON that is not an object (null, a list) is the
+            # client's error, not a 500.
+            raise HTTPException(status_code=400, detail="Payload must be a JSON object")
         # Get or create program state (new programs go to waiting queue)
         program_id = get_program_id(payload, request.headers)
         program_state = ta_router.get_or_create_program(program_id)
+        # Stamp arrival liveness NOW, synchronously: admission runs in a
+        # child task one event-loop turn from here, and in that turn the
+        # lease GC would still see the pre-arrival last_activity — reaping
+        # an idle-looking program whose request has already arrived (the
+        # admission task's identity check then refuses a live client, 503).
+        program_state.last_activity = time.time()
 
         # Profile: record request arrival BEFORE pause check (for accurate tool_call_time)
         if program_state.profile:
             program_state.profile.on_request_arrive()
 
-        async def _client_disconnected() -> None:
-            # The body was fully read by request.json(), so the next message
-            # on the receive channel is http.disconnect when the client goes
-            # away (any stray http.request frames are skipped defensively).
-            while True:
-                message = await request.receive()
-                if message["type"] == "http.disconnect":
-                    return
-
-        # Update state: check capacity, may pause and wait (max 30 min, then
-        # force resume). The admission wait races a disconnect watcher:
-        # Uvicorn never cancels a handler that has not started its response,
-        # so a client that gives up while parked here (resume queue,
-        # weight-sync barrier) would otherwise leave a zombie waiter — the
-        # lease exempts waiters, and the scheduler would later resume the
-        # program and run a full generation for a client that is gone.
-        # Cancelling the gate task triggers the same CancelledError cleanup
-        # a mid-flight disconnect does (the last waiter releases the
-        # program). The watcher runs ONLY during admission: it is torn down
-        # before proxying so it never competes with the response's own
-        # receive-channel handling.
-        gate = asyncio.create_task(
-            ta_router.update_program_before_request(program_id, program_state, payload))
-        watcher = asyncio.create_task(_client_disconnected())
-        try:
-            await asyncio.wait({gate, watcher}, return_when=asyncio.FIRST_COMPLETED)
-        except asyncio.CancelledError:
-            gate.cancel()
-            raise
-        finally:
-            watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watcher
-        if not gate.done():
-            # The watcher finished first. Only a CLEAN return means the
-            # client disconnected — a watcher failure (exotic ASGI server)
-            # must not abandon a live client's request, so fall back to
-            # plainly awaiting admission in that case.
-            if watcher.cancelled() or watcher.exception() is not None:
-                logger.warning(
-                    f"disconnect watcher failed for program {program_id}; "
-                    f"proceeding without disconnect detection")
-                ok = await gate
-            else:
-                gate.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await gate
-                logger.info(f"Client for program {program_id} disconnected "
-                            f"during admission; abandoning request")
-                # 499 (client closed request); never delivered, but visible
-                # in access logs.
-                return Response(status_code=499)
-        else:
-            ok = gate.result()
-        if not ok:
-            # The program was torn down while this request was queued
-            # (released or lease-expired). Refuse rather than silently
-            # proxying outside scheduler accounting; a retry recreates it.
-            raise HTTPException(status_code=503,
-                                detail=f"program {program_id} was released; retry")
-        # Always counted (the idle lease, concurrent-arrival accounting, and
-        # the ACTING-transition barrier rely on it). The router-global
-        # counter moves in lockstep but outlives program deletion (release
-        # while in flight) — the quiescence poll reads it.
-        program_state.in_flight += 1
-        ta_router.requests_in_flight += 1
-
-        # Profile: record request start AFTER pause (captures pause_time)
-        if program_state.profile:
-            program_state.profile.on_request_start()
-
-        # Resolve backend after any pause/resume to honor migrations.
-        backend = ta_router.get_backend_for_program(program_id)
-
-        # Callback to update state after response. total_tokens is None when
-        # the response carried no usage (backend error, client disconnect);
-        # fall back to the current estimate so the program still transitions
-        # to ACTING and can be reached by decay and the idle lease.
+        # Callback to update state after response, defined before admission:
+        # the abandoned-after-admission path below needs it. total_tokens is
+        # None when the response carried no usage (backend error, client
+        # disconnect); fall back to the current estimate so the program
+        # still transitions to ACTING and can be reached by decay and the
+        # idle lease.
         finalized = False
 
         async def on_usage(
@@ -181,9 +129,147 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
                     cached_tokens=cached_tokens,
                 )
 
+        async def abandon_admitted() -> None:
+            # The admitted request never reached a backend (disconnect or
+            # handler cancellation during admission): undo the admission
+            # instead of recording a completed step — with no live sibling
+            # the program is released outright, because admission already
+            # overwrote the exact reservation with this request's estimate
+            # and no engine usage will ever correct it (see
+            # rollback_abandoned_admission). Shares on_usage's once-only
+            # flag: whichever finalizer runs first owns the decrement.
+            nonlocal finalized
+            if finalized:
+                return
+            finalized = True
+            program_state.in_flight = max(0, program_state.in_flight - 1)
+            ta_router.requests_in_flight = max(0, ta_router.requests_in_flight - 1)
+            await ta_router.rollback_abandoned_admission(program_id, program_state)
+
+        async def _client_disconnected() -> None:
+            # The body was fully read by request.json(), so the next message
+            # on the receive channel is http.disconnect when the client goes
+            # away (any stray http.request frames are skipped defensively).
+            while True:
+                message = await request.receive()
+                if message["type"] == "http.disconnect":
+                    return
+
+        # Update state: check capacity, may pause and wait (max 30 min, then
+        # force resume). The admission wait races a disconnect watcher:
+        # Uvicorn never cancels a handler that has not started its response,
+        # so a client that gives up while parked here (resume queue,
+        # weight-sync barrier) would otherwise leave a zombie waiter — the
+        # lease exempts waiters, and the scheduler would later resume the
+        # program and run a full generation for a client that is gone.
+        # Cancelling the gate task triggers the same CancelledError cleanup
+        # a mid-flight disconnect does (the last waiter releases the
+        # program). The watcher runs ONLY during admission: it is torn down
+        # before proxying so it never competes with the response's own
+        # receive-channel handling.
+        gate = asyncio.create_task(
+            ta_router.admit_request(program_id, program_state, payload))
+        watcher = asyncio.create_task(_client_disconnected())
+        try:
+            try:
+                await asyncio.wait({gate, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                # Tear down the watcher via asyncio.wait, NOT a bare await:
+                # wait() absorbs the child's cancellation and stores a
+                # receive-channel failure on the task (the fallback below
+                # exists precisely for a failed watcher), while a
+                # CancelledError raised at THIS await can only be the
+                # handler's own cancellation (server shutdown, ASGI
+                # teardown) and propagates to the handler below. A bare
+                # await under suppress(CancelledError) conflated the two —
+                # swallowing the handler's cancellation outright, then
+                # proxying a full generation into a torn-down connection.
+                watcher.cancel()
+                await asyncio.wait({watcher})
+        except asyncio.CancelledError:
+            gate.cancel()
+            if watcher.done() and not watcher.cancelled():
+                watcher.exception()  # retrieved; the verdict is moot now
+            if (gate.done() and not gate.cancelled()
+                    and gate.exception() is None and gate.result()):
+                # Admission already committed the in-flight count (it is
+                # atomic with the decision — see admit_request) but this
+                # handler is being torn down before proxying: roll the
+                # admission back.
+                await abandon_admitted()
+            raise
+        if not watcher.cancelled() and watcher.exception() is None:
+            # A CLEAN watcher return means the client disconnected during
+            # admission. Honor it even when admission completed in the same
+            # event-loop turn — checking only gate.done() let the tie proxy
+            # the request, and a client that sends and immediately hangs up
+            # lands exactly there (both tasks finish in their first slice).
+            # A non-streaming response is never cancelled mid-flight, so
+            # the tie burned a full generation for a client that is gone.
+            if gate.done():
+                if (not gate.cancelled() and gate.exception() is None
+                        and gate.result()):
+                    # Admission already committed the in-flight count; the
+                    # request never reached a backend, so roll the admission
+                    # back — the program must not survive on this request's
+                    # estimate (admission overwrote the exact reservation).
+                    await abandon_admitted()
+            else:
+                gate.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await gate
+            logger.info(f"Client for program {program_id} disconnected "
+                        f"during admission; abandoning request")
+            # 499 (client closed request); never delivered, but visible
+            # in access logs.
+            return Response(status_code=499)
+        if not gate.done():
+            # The watcher died (cancelled by teardown it cannot be — wait()
+            # only returned because one task finished, and it was not the
+            # gate — so it failed: exotic ASGI server). No disconnect
+            # verdict must never abandon a live client's request; fall back
+            # to plainly awaiting admission.
+            logger.warning(
+                f"disconnect watcher failed for program {program_id}; "
+                f"proceeding without disconnect detection")
+            ok = await gate
+        else:
+            ok = gate.result()
+        if not ok:
+            # The program was torn down while this request was queued
+            # (released or lease-expired). Refuse rather than silently
+            # proxying outside scheduler accounting; a retry recreates it.
+            raise HTTPException(status_code=503,
+                                detail=f"program {program_id} was released; retry")
+        # The in-flight count was committed inside admit_request, in the
+        # same event-loop slice as the admission decision — counting here
+        # instead left a one-iteration window (the watcher teardown above)
+        # where /weight_sync/begin reported quiescence for a request that
+        # then reached the backend, and /programs/release deleted a program
+        # without a retired reservation for its already-admitted request.
+
+        # Profile: record request start AFTER pause (captures pause_time)
+        if program_state.profile:
+            program_state.profile.on_request_start()
+
+        # Resolve backend after any pause/resume to honor migrations —
+        # from this handler's own state object, not the id: a release in
+        # the teardown window above deletes the registry entry, and an id
+        # lookup would silently fall back to the default backend while the
+        # retired reservation sits on the one admission assigned.
+        backend = ta_router.get_backend_for_program(program_id, program_state)
+
         # Callback for streaming token progress updates (every 20 tokens)
         def on_token_progress(delta_tokens: int) -> None:
             ta_router.update_program_tokens_streaming(program_state, delta_tokens)
+
+        # Forward X-Session-ID upstream: SkyRL's inner router keys engine
+        # affinity on it — consuming it as the program id without passing it
+        # through would round-robin successive turns onto different engines.
+        upstream_headers = None
+        session_id = request.headers.get("X-Session-ID")
+        if session_id:
+            upstream_headers = {"X-Session-ID": session_id}
 
         # Forward to vLLM (sticky unless rescheduled from the global paused pool)
         # Pass profile callbacks for token timing
@@ -194,6 +280,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
                 on_first_token=program_state.profile.on_first_token if program_state.profile else None,
                 on_token=program_state.profile.on_token if program_state.profile else None,
                 on_token_progress=on_token_progress,
+                headers=upstream_headers,
             )
         except asyncio.CancelledError:
             # Client disconnected mid-request: finalize so the program leaves
@@ -232,9 +319,14 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             payload = await request.json()
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Payload must be a JSON object")
 
+        # Same normalization as get_program_id: any id whose str() is
+        # non-empty is a real id (chat accepts program_id 0 — rejecting it
+        # here made that program unreleasable by name).
         program_id = payload.get("program_id")
-        if not program_id:
+        if program_id is None or str(program_id) == "":
             raise HTTPException(status_code=400, detail="Missing program_id")
         program_id = str(program_id)
 
@@ -294,7 +386,13 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         # Build on the /v1-normalized base, like completions — the documented
         # --backends format omits /v1, so url + "/models" would 404.
         backend = next(iter(ta_router.backends.values()))
-        return await ta_router.proxy_get(backend.api_base_url, "/models")
+        try:
+            return await ta_router.proxy_get(backend.api_base_url, "/models")
+        except Exception as exc:
+            # Transport failure reaching the backend is an upstream error
+            # (502), not an internal one (500).
+            raise HTTPException(status_code=502,
+                                detail=f"backend request failed: {exc}") from exc
 
     @app.get("/metrics")
     async def get_metrics():

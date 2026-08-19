@@ -176,8 +176,16 @@ class VLLMMetricsClient(MetricsClient):
     
     @property
     def metrics_url(self) -> str:
-        """Prometheus metrics endpoint."""
-        return f"{self.url}/metrics"
+        """Prometheus metrics endpoint.
+
+        vLLM serves /metrics at the server root, never under /v1 — accept
+        backend URLs given with the OpenAI-style /v1 suffix (which work for
+        inference) instead of probing the nonexistent /v1/metrics.
+        """
+        base = self.url.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3].rstrip("/")
+        return f"{base}/metrics"
     
     @property
     def latest_metrics(self) -> Optional[VLLMMetrics]:

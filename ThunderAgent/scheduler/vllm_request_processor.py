@@ -147,6 +147,7 @@ async def forward_streaming_request(
     on_token: Callable[[], None] | None = None,
     on_token_progress: Callable[[int], None] | None = None,
     token_progress_interval: int = DEFAULT_TOKEN_PROGRESS_INTERVAL,
+    headers: Optional[Dict[str, str]] = None,
 ) -> StreamingResponse:
     """Forward a streaming request to vLLM and return a StreamingResponse.
     
@@ -201,7 +202,12 @@ async def forward_streaming_request(
             payload["stream_options"] = stream_options
         if isinstance(stream_options, dict):
             if on_usage is not None:
-                if stream_options.get("include_usage") is False:
+                if stream_options.get("include_usage") is not True:
+                    # OpenAI's default for include_usage is FALSE: an
+                    # omitted option must behave exactly like an explicit
+                    # false — the internally forced usage frames are
+                    # stripped from the forwarded bytes either way. Only an
+                    # explicit true opts the client in.
                     suppress_usage_frames = True
                 stream_options["include_usage"] = True
             else:
@@ -209,7 +215,7 @@ async def forward_streaming_request(
             if on_token_progress is not None:
                 stream_options.setdefault("continuous_usage_stats", True)
 
-    resp_cm = client.stream("POST", url, json=payload)
+    resp_cm = client.stream("POST", url, json=payload, headers=headers)
     resp = await resp_cm.__aenter__()
     headers = filtered_headers(resp.headers)
     status = resp.status_code
@@ -428,6 +434,7 @@ async def forward_non_streaming_request(
     payload: Dict[str, Any],
     *,
     on_usage: Callable[[Optional[int], Optional[int], Optional[int], Optional[int]], Awaitable[None]] | None = None,
+    headers: Optional[Dict[str, str]] = None,
 ) -> Response:
     """Forward a non-streaming request to vLLM and return a Response.
     
@@ -443,7 +450,7 @@ async def forward_non_streaming_request(
     # Remove program_id before forwarding
     payload = remove_program_id(payload)
     
-    resp = await client.post(url, json=payload)
+    resp = await client.post(url, json=payload, headers=headers)
     
     # Extract usage info
     total_tokens: Optional[int] = None
