@@ -910,10 +910,12 @@ def test_swap_disabled_under_size_policy():
 
 
 def test_unplaceable_candidate_does_not_block_smaller_ones():
-    """Selection and placement are a single pass: a program too large for
-    every backend must not consume an aggregate budget that starves later,
-    placeable candidates (two 1K replicas summing to 2K fit no 1.5K program,
-    but must still admit a 0.8K one)."""
+    """A program larger than every replica's TOTAL capacity is permanently
+    unplaceable: no amount of freed memory ever fits it, so it must not
+    consume the selection budget and starve placeable candidates behind it
+    (two 1K replicas summing to 2K fit no 1.5K program, but must still
+    admit a 0.8K one). Candidates that COULD fit later keep their budget
+    reservation — that is the anti-starvation rule this exception carves."""
     async def body():
         router = make_router(num_backends=2, capacity=1_000)
         huge = add_paused_program(router, "huge", tokens=1_500, step_count=3,
@@ -1149,24 +1151,25 @@ def test_cpu_candidate_reclassified_when_origin_leaves_config():
     run(body())
 
 
-def test_spilled_program_placed_best_fit_not_affinity():
+def test_spilled_program_placed_most_available_not_affinity():
     """A waiting-tier (spilled/discarded) program has no resident KV, so
-    stickiness buys nothing: placement is pure best fit — here the TIGHTER
-    backend, even though the program's stale origin is the emptier one."""
+    stickiness buys nothing: placement is the papers' most-available rule —
+    here the EMPTIER backend, even though the program's stale origin is the
+    loaded one (which also fits and which a tightest-fit rule would pick)."""
     async def body():
         router = make_router(num_backends=2, capacity=10_000)
         add_program(router, "resident", tokens=2_000, status=ProgramStatus.REASONING,
                     backend_url="http://backend0")
         # Waiting tier: no origin_backend on the queue entry; the stale
-        # Program-level origin points at the loose backend and must not pull.
+        # Program-level origin points at the loaded backend and must not pull.
         p = add_paused_program(router, "p", tokens=500, step_count=3,
                                status=ProgramStatus.REASONING)
-        p.origin_backend = "http://backend1"
+        p.origin_backend = "http://backend0"
 
         await router._greedy_resume()
 
         assert p.state == ProgramState.ACTIVE
-        assert p.backend_url == "http://backend0"
+        assert p.backend_url == "http://backend1"
         await router.client.aclose()
     run(body())
 
@@ -1671,10 +1674,12 @@ def test_retired_reservation_waits_for_last_in_flight_request():
 # Cross-replica packing
 # -----------------------------------------------------------------------------
 
-def test_size_policy_packs_best_fit_decreasing():
+def test_size_policy_packs_largest_first_across_replicas():
     """Two 1,000-token replicas, candidates needing [200, 300, 700, 800]
-    (tokens + buffer): ascending order onto the most-free backend admits only
-    three and strands the largest behind fragmentation; BFD packs all four."""
+    (tokens + buffer): PLACING in ascending order strands the largest behind
+    fragmentation the small ones cause (only three fit that way); selecting
+    all four within the aggregate budget and then packing largest-first onto
+    the most-available replica places all four."""
     async def body():
         router = make_router(num_backends=2, capacity=1_000, victim_policy="size")
         sizes = {"p200": 100, "p300": 200, "p700": 600, "p800": 700}
@@ -1707,6 +1712,106 @@ def test_idleness_policy_keeps_priority_order_over_size():
 
         assert busy.state == ProgramState.ACTIVE
         assert idle.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_size_policy_selects_smallest_first_when_not_all_fit():
+    """Restore priority is the paper's S_restore = 1/c: when the backend
+    cannot hold everyone, the two 500-token candidates resume, not the one
+    800-token candidate a largest-first walk would admit. Selection priority
+    and packing order are separate phases — packing largest-first must never
+    decide WHO resumes."""
+    async def body():
+        router = make_router(capacity=1_600, victim_policy="size")
+        big = add_paused_program(router, "big", tokens=800, step_count=2,
+                                 status=ProgramStatus.REASONING)
+        s1 = add_paused_program(router, "s1", tokens=500, step_count=2,
+                                status=ProgramStatus.REASONING)
+        s2 = add_paused_program(router, "s2", tokens=500, step_count=2,
+                                status=ProgramStatus.REASONING)
+
+        await router._greedy_resume()
+
+        assert s1.state == ProgramState.ACTIVE
+        assert s2.state == ProgramState.ACTIVE
+        assert big.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_cross_replica_placement_prefers_most_available():
+    """Replica choice is the papers' most-available rule (TA §4.3.2, MORI
+    §4.3.1): a candidate goes to the empty replica, not packed tightest onto
+    the already-loaded one — cross-replica load balancing is the objective."""
+    async def body():
+        router = make_router(num_backends=2, capacity=2_000)
+        add_program(router, "resident", tokens=1_000, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        p = add_paused_program(router, "p", tokens=300, step_count=2,
+                               status=ProgramStatus.REASONING)
+
+        await router._greedy_resume()
+
+        assert p.state == ProgramState.ACTIVE
+        assert p.backend_url == "http://backend1"
+        await router.client.aclose()
+    run(body())
+
+
+def test_retired_reservation_grows_with_streaming_progress():
+    """A program released mid-stream keeps decoding on the backend: its KV
+    grows past the release-time snapshot, so the retired reservation must
+    grow with the stream's progress callbacks or the fictional-capacity bug
+    returns in delta form. Finalization drops the grown total exactly."""
+    async def body():
+        router = make_router(capacity=2_000)
+        backend = router.backends["http://backend0"]
+        a = add_program(router, "a", tokens=500, status=ProgramStatus.REASONING,
+                        backend_url="http://backend0")
+        a.in_flight = 1
+
+        assert await router.release_program("a")
+        assert backend.retired_tokens == 500
+
+        # The released stream keeps generating: progress callbacks land on
+        # the detached Program object and must reach the reservation.
+        router.update_program_tokens_streaming(a, 400)
+        assert backend.retired_tokens == 900
+        assert backend.remaining_capacity() == 2_000 - 900 - 100
+
+        # The request finishes: the grown reservation drops with no residue.
+        a.in_flight = 0
+        router.update_program_after_request("a", a, 900)
+        assert backend.retired_tokens == 0
+        assert backend.retired_count == 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_maintenance_defers_to_backend_monitor_for_metrics():
+    """With --metrics enabled each backend's monitor loop already scrapes at
+    metrics_interval; the maintenance loop fetching again every scheduler
+    tick doubles the /metrics request rate for nothing. Maintenance fetches
+    only when no monitor is running (metrics disabled)."""
+    async def body():
+        router = make_router()
+        backend = router.backends["http://backend0"]
+        calls = 0
+
+        async def counting_fetch():
+            nonlocal calls
+            calls += 1
+            return True
+        backend.metrics_client.fetch_metrics = counting_fetch
+
+        backend.metrics_client._monitor_task = object()  # monitor running
+        await router._maintenance_check()
+        assert calls == 0
+
+        backend.metrics_client._monitor_task = None  # metrics disabled
+        await router._maintenance_check()
+        assert calls == 1
         await router.client.aclose()
     run(body())
 

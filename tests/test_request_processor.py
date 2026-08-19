@@ -248,6 +248,102 @@ def test_streaming_progress_ignores_role_and_usage_only_events():
     run(body())
 
 
+def test_streaming_reasoning_deltas_count_as_output():
+    """GLM repro: the deployed model streams `{"delta": {"reasoning": ...}}`
+    chunks — a key allow-list dropped them entirely, so a reasoning-only
+    generation fired neither first-token timing (prefill/decode recorded as
+    0.0) nor fallback progress (zero events counted). Any truthy non-role
+    delta field must count as output, whatever a provider names it."""
+    async def body():
+        first, tokens, progress = [], [], []
+        payload_bytes = sse(
+            {"choices": [{"delta": {"role": "assistant", "content": ""}}]},
+            {"choices": [{"delta": {"reasoning": "thinking about it"}}]},
+            {"choices": [{"delta": {"reasoning": "still thinking"}}]},
+        )
+
+        def handler(request):
+            return streaming_response(payload_bytes)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions", {"stream": True},
+                on_first_token=lambda: first.append(1),
+                on_token=lambda: tokens.append(1),
+                on_token_progress=progress.append,
+                token_progress_interval=2)
+            async for _ in resp.body_iterator:
+                pass
+        assert first == [1]        # prefill timing has a first token
+        assert len(tokens) == 2    # both reasoning events, role-only still ignored
+        assert progress == [2]     # fallback event counting sees them too
+    run(body())
+
+
+def test_client_usage_optout_cannot_disable_internal_accounting():
+    """A client sending stream_options.include_usage=false must not blind the
+    router: without the engine's final totals the program stays tracked at
+    the char-ratio estimate forever (live repro: an 80-token generation held
+    at 27). Usage is forced upstream for accounting, and the usage-only
+    frame the client explicitly declined is stripped from the wire."""
+    async def body():
+        seen_payloads = []
+        calls, on_usage = collect_usage()
+
+        def handler(request):
+            seen_payloads.append(json.loads(request.content))
+            return streaming_response(sse(
+                {"choices": [{"delta": {"content": "hi"}}]},
+                {"choices": [], "usage": {"total_tokens": 16, "prompt_tokens": 10,
+                                          "completion_tokens": 6}},
+            ))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions",
+                {"stream": True, "stream_options": {"include_usage": False}},
+                on_usage=on_usage)
+            client_bytes = b""
+            async for chunk in resp.body_iterator:
+                client_bytes += chunk
+        assert seen_payloads[0]["stream_options"]["include_usage"] is True
+        assert calls == [(16, 10, 6, None)]          # accounting still exact
+        assert b'"usage"' not in client_bytes        # declined frame stripped
+        assert b'"content": "hi"' in client_bytes    # content frames intact
+        assert b"data: [DONE]" in client_bytes
+    run(body())
+
+
+def test_client_continuous_usage_optout_is_honored():
+    """continuous_usage_stats stays client-overridable (some engines reject
+    the option); progress then falls back to event counting and the forced
+    final usage corrects the totals at completion."""
+    async def body():
+        seen_payloads = []
+        calls, on_usage = collect_usage()
+
+        def handler(request):
+            seen_payloads.append(json.loads(request.content))
+            return streaming_response(sse(
+                {"choices": [{"delta": {"content": "hi"}}]},
+                {"choices": [], "usage": {"total_tokens": 16, "prompt_tokens": 10,
+                                          "completion_tokens": 6}},
+            ))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await forward_streaming_request(
+                client, "http://backend/v1/chat/completions",
+                {"stream": True,
+                 "stream_options": {"continuous_usage_stats": False}},
+                on_usage=on_usage, on_token_progress=lambda d: None)
+            async for _ in resp.body_iterator:
+                pass
+        assert seen_payloads[0]["stream_options"] == {
+            "continuous_usage_stats": False, "include_usage": True}
+        assert calls == [(16, 10, 6, None)]
+    run(body())
+
+
 def test_non_streaming_strips_content_encoding_after_decode():
     """httpx decodes resp.content; forwarding the upstream Content-Encoding
     with the decoded body makes clients try to un-gzip plain JSON."""

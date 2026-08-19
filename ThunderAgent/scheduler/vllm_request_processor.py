@@ -95,11 +95,16 @@ def filtered_headers(headers: httpx.Headers, *, content_decoded: bool = False) -
 def _delta_carries_tokens(payload_obj: Any) -> bool:
     """Whether a parsed SSE chunk carries generated output.
 
-    Role-only chunks (start of stream) and usage-only chunks (end of stream
-    under include_usage) carry none; counting them as tokens over-counts
-    short streams — and one event is not one token anyway once speculative
-    or batched decoding packs several tokens into a single chunk, which is
-    why event counting is only the fallback progress signal.
+    Any truthy delta field other than "role" counts: providers disagree on
+    field names (vLLM reasoning models emit `reasoning_content`, GLM emits
+    `reasoning`, OpenAI adds `refusal`) and an allow-list silently drops
+    whole streams — a reasoning-only generation would register zero output,
+    so no first-token timing and no fallback progress. Role-only chunks
+    (start of stream, content "") and usage-only chunks (end of stream
+    under include_usage, empty choices) still carry none; counting them
+    over-counts short streams — and one event is not one token anyway once
+    speculative or batched decoding packs several tokens into a single
+    chunk, which is why event counting is only the fallback progress signal.
     """
     if not isinstance(payload_obj, dict):
         return False
@@ -108,8 +113,7 @@ def _delta_carries_tokens(payload_obj: Any) -> bool:
             continue
         delta = choice.get("delta")
         if isinstance(delta, dict) and any(
-                delta.get(k) for k in
-                ("content", "reasoning_content", "tool_calls", "function_call")):
+                v for k, v in delta.items() if k != "role"):
             return True
     return False
 
@@ -173,15 +177,30 @@ async def forward_streaming_request(
     # the final chunk (needed by on_usage); continuous_usage_stats puts
     # cumulative usage in EVERY chunk — the only per-token-accurate progress
     # signal when speculative/batched decoding packs several tokens into one
-    # SSE event (needed by on_token_progress). setdefault: a client that
-    # explicitly set either key wins.
+    # SSE event (needed by on_token_progress).
+    #
+    # include_usage is FORCED when on_usage is set: the router's capacity
+    # accounting needs the engine's final totals, and a client opt-out must
+    # not disable internal accounting (the program would stay tracked at the
+    # char-ratio estimate forever). The client still gets the stream it asked
+    # for — the usage-only frame it explicitly declined is stripped from the
+    # forwarded bytes below. continuous_usage_stats stays setdefault: an
+    # explicit client opt-out is honored (some engines reject the option),
+    # and progress then falls back to event counting — a lower bound the
+    # forced final usage corrects at completion.
+    suppress_usage_frames = False
     if on_usage is not None or on_token_progress is not None:
         stream_options = payload.get("stream_options")
         if stream_options is None:
             stream_options = {}
             payload["stream_options"] = stream_options
         if isinstance(stream_options, dict):
-            stream_options.setdefault("include_usage", True)
+            if on_usage is not None:
+                if stream_options.get("include_usage") is False:
+                    suppress_usage_frames = True
+                stream_options["include_usage"] = True
+            else:
+                stream_options.setdefault("include_usage", True)
             if on_token_progress is not None:
                 stream_options.setdefault("continuous_usage_stats", True)
 
@@ -246,8 +265,14 @@ async def forward_streaming_request(
         try:
             async for chunk in resp.aiter_raw():
                 buffer += chunk
+                # With suppression on, forwarding switches from raw chunks
+                # to reassembled frames (event + b"\n\n" is byte-identical
+                # to the original) so the usage-only frame the client
+                # explicitly declined can be dropped from the wire.
+                forward = bytearray() if suppress_usage_frames else None
                 while b"\n\n" in buffer:
                     event, buffer = buffer.split(b"\n\n", 1)
+                    drop_event = False
                     for line in event.split(b"\n"):
                         if not line.startswith(b"data:"):
                             continue
@@ -279,6 +304,14 @@ async def forward_streaming_request(
                                     on_first_token()
                             if on_token is not None:
                                 on_token()
+                        elif (suppress_usage_frames
+                              and isinstance(payload_obj, dict)
+                              and payload_obj.get("usage") is not None
+                              and not payload_obj.get("choices")):
+                            # The usage-only frame exists because the router
+                            # forced include_usage over the client's explicit
+                            # opt-out; the client never asked for it.
+                            drop_event = True
 
                         if on_token_progress is not None:
                             progress = (usage_completion
@@ -290,7 +323,15 @@ async def forward_streaming_request(
                             if progress - last_reported >= token_progress_interval:
                                 on_token_progress(progress - last_reported)
                                 last_reported = progress
-                yield chunk
+                    if forward is not None and not drop_event:
+                        forward += event + b"\n\n"
+                if forward is None:
+                    yield chunk
+                elif forward:
+                    yield bytes(forward)
+            if suppress_usage_frames and buffer:
+                # Trailing bytes with no frame terminator (normally empty).
+                yield buffer
         finally:
             # Always finalize the step, even when the stream ends without usage
             # (client disconnect, backend error): total_tokens=None tells the

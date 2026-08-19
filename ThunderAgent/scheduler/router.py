@@ -744,16 +744,27 @@ class MultiBackendRouter:
     def update_program_tokens_streaming(self, state: Program, delta_tokens: int) -> None:
         """Update program tokens incrementally during streaming.
         
-        Called periodically (e.g., every 20 tokens) during streaming to 
+        Called periodically (e.g., every 20 tokens) during streaming to
         update the token counts in real-time. The program is in REASONING
         state during streaming.
-        
+
         Args:
             state: The program state
             delta_tokens: Number of new tokens since last update
         """
         # Just update program's total_tokens - backend stats are computed from program state
         state.total_tokens += delta_tokens
+        if state.retired_backend is not None:
+            # Released mid-flight: the program is unregistered, so this growth
+            # is invisible to the capacity sums unless the retired reservation
+            # grows with the stream — a released request that keeps decoding
+            # occupies real KV beyond its release-time snapshot (the original
+            # fictional-capacity bug, in delta form). _finalize_retired_
+            # reservation subtracts the grown total, so nothing is stranded.
+            state.retired_tokens += delta_tokens
+            retired_backend = self.backends.get(state.retired_backend)
+            if retired_backend is not None:
+                retired_backend.retired_tokens += delta_tokens
         # Streaming progress is the liveness heartbeat for long decodes, so the
         # idle lease never releases a program that is actively generating.
         state.last_activity = time.time()
@@ -1144,9 +1155,13 @@ class MultiBackendRouter:
         # Fetch fresh metrics (health signal + diagnostics only — capacity
         # comes from the cache config and program tracking; no capacity term
         # is ever derived from the usage gauge or from cached_tokens, see
-        # the Capacity Check rationale in backend/state.py).
+        # the Capacity Check rationale in backend/state.py). With --metrics
+        # enabled, each backend's own monitor loop is already scraping at
+        # metrics_interval and owns the same healthy flag — fetching here too
+        # would double the request rate for nothing.
         for backend in self.backends.values():
-            await backend.fetch_metrics()
+            if not backend.is_monitoring:
+                await backend.fetch_metrics()
 
         # Release programs whose idle lease has expired
         if self.program_lease_seconds > 0:
@@ -1277,13 +1292,15 @@ class MultiBackendRouter:
         entirely — then the DRAM copy is unreachable and the candidate is
         reclassified to the waiting tier. An unhealthy origin is transient
         evidence (a metrics blip) and never destroys residency.
-        Waiting-tier and new candidates place cross-replica with best fit
-        (tightest-fitting backend), ordered by _cross_replica_order — BFD
-        under the size policy, priority order under idleness — then
-        (idleness policy) a swap on any backend. Selection and placement
-        are a single pass: a candidate that fits nowhere is skipped without
-        consuming any budget, so it can never block later, smaller
-        candidates (an aggregate preselection could).
+        Waiting-tier and new candidates place cross-replica onto the
+        most-available fitting backend (_choose_replica), then (idleness
+        policy) a swap on any backend. Under the size policy, selection and
+        packing are separate phases (the paper's S_restore = 1/c selects
+        smallest-first within a capacity budget; the selected set is then
+        packed largest-first — see _selection_order / _select_within_capacity
+        / _packing_order); under idleness the ι priority order is walked in
+        a single pass and a candidate that fits nowhere is skipped without
+        blocking later ones.
 
         Capacities are recomputed from live backend state per candidate, so
         placements, swaps, and decay stay consistent within the pass.
@@ -1347,7 +1364,11 @@ class MultiBackendRouter:
                 cpu_resumed += 1
 
             # --- Waiting-tier and new candidates: cross-replica ---
-            for state, info in self._cross_replica_order(waiting_ready, new_group):
+            candidates = self._selection_order(waiting_ready, new_group)
+            if self.victim_policy != "idleness":
+                candidates = self._packing_order(
+                    self._select_within_capacity(candidates))
+            for state, info in candidates:
                 target = self._find_placement(
                     state, info, now, self._healthy_backends())
                 if target is None:
@@ -1365,35 +1386,93 @@ class MultiBackendRouter:
                     f"(cpu={cpu_resumed}, waiting={waiting_resumed}, new={new_resumed})"
                 )
 
-    def _cross_replica_order(
+    def _selection_order(
         self,
         waiting_ready: List[Tuple[Program, PausedInfo]],
         new_group: List[Tuple[Program, PausedInfo]],
     ) -> List[Tuple[Program, PausedInfo]]:
-        """Placement order for cross-replica candidates (waiting tier, then new).
-
-        Size policy: Best-Fit-Decreasing — largest candidate first, with
-        _find_placement picking the tightest-fitting backend. Placing in
-        ascending order onto the most-free backend (worst-fit increasing)
-        strands large candidates behind fragmentation the small ones cause:
-        two 1,000-token replicas and candidates needing [200, 300, 700, 800]
-        admit only three that way (the 800 fits nowhere), while BFD packs
-        all four. Descending order costs smaller candidates nothing — each
-        candidate is placed-or-skipped independently.
-
-        Idleness policy: the incoming order IS the priority (MORI §4.3,
-        least idle first) — busy programs regain the GPU before ones stuck
-        in long tool calls, and reordering by size would let a near-dead
-        large program jump a busy small one. Packing there is best-fit
-        placement only.
-
-        Tier priority (waiting-tier ready before new programs) holds under
-        both policies.
+        """Candidate priority for cross-replica promotion (who deserves the
+        GPU first). Waiting-tier ready programs come before new programs
+        under both policies. Within each group: smallest context first under
+        the size policy — the paper's restore score S_restore = 1/c, which
+        maximizes how many programs resume (and minimizes recompute) — or
+        the incoming ι order under idleness (MORI §4.3, least idle first).
         """
         if self.victim_policy == "idleness":
             return waiting_ready + new_group
-        return (sorted(waiting_ready, key=lambda c: -c[0].total_tokens)
-                + sorted(new_group, key=lambda c: -c[0].total_tokens))
+        return (sorted(waiting_ready, key=lambda c: c[0].total_tokens)
+                + sorted(new_group, key=lambda c: c[0].total_tokens))
+
+    def _select_within_capacity(
+        self, candidates: List[Tuple[Program, PausedInfo]],
+    ) -> List[Tuple[Program, PausedInfo]]:
+        """Selection phase (size policy): walk candidates in priority order,
+        admitting each while the cumulative requirement fits the aggregate
+        remaining capacity. Distinct from packing: one 1,000-token backend
+        with candidates needing [500, 500, 800] must admit both 500s (the
+        1/c priority), not the 800 a largest-first walk would take.
+
+        Budget consumed by a higher-priority candidate is reserved for it
+        even if fragmentation later defeats its placement — that reservation
+        is deliberate: it is what keeps a large program from being starved
+        forever by a stream of smaller late arrivals leapfrogging it. The
+        one exception is a candidate larger than every replica's TOTAL
+        capacity: no amount of freed memory ever fits it, so reserving for
+        it would starve everyone behind it permanently (the queue-wait
+        timeout is its only escape) — it is skipped without being charged.
+        """
+        from ..backend.state import BUFFER_PER_PROGRAM
+
+        backends = self._healthy_backends()
+        total = sum(max(0.0, self._resume_capacity(b)) for b in backends)
+        largest_replica = max(
+            (b.cache_config.total_tokens_capacity for b in backends),
+            default=0)
+        selected: List[Tuple[Program, PausedInfo]] = []
+        cumulative = 0.0
+        for state, info in candidates:
+            required = state.total_tokens + BUFFER_PER_PROGRAM
+            if required > largest_replica:
+                continue  # permanently unplaceable; never charged
+            if cumulative + required <= total:
+                selected.append((state, info))
+                cumulative += required
+        return selected
+
+    def _packing_order(
+        self, selected: List[Tuple[Program, PausedInfo]],
+    ) -> List[Tuple[Program, PausedInfo]]:
+        """Packing phase order for an already-selected set: largest first
+        (with most-available placement, per _choose_replica). Placing in
+        ascending order strands large candidates behind fragmentation the
+        small ones cause: two 1,000-token replicas and a selected set
+        needing [200, 300, 700, 800] place only three that way (the 800
+        fits nowhere), while largest-first packs all four. The order is
+        pure placement mechanics — selection already decided who resumes.
+
+        Under the idleness policy the priority order IS the packing order
+        (MORI never reorders promotions by size): identity.
+        """
+        if self.victim_policy == "idleness":
+            return selected
+        return sorted(selected, key=lambda c: -c[0].total_tokens)
+
+    def _choose_replica(
+        self, required_tokens: float, backends: List[BackendState],
+    ) -> Optional[BackendState]:
+        """Replica choice: the fitting backend with the MOST available
+        capacity — the papers' rule (ThunderAgent §4.3.2 routes a resuming
+        program "to the node with the most available capacity"; MORI §4.3.1
+        promotes waiting-queue programs "selecting the replica with the most
+        available capacity first"). Load-balances across replicas: a
+        tightest-fit rule would concentrate work on the busiest replica and
+        leave empty ones idle. Returns None if nothing fits.
+        """
+        fitting = [b for b in backends
+                   if self._resume_capacity(b) >= required_tokens]
+        if not fitting:
+            return None
+        return max(fitting, key=self._resume_capacity)
 
     def _find_placement(
         self, state: Program, info: PausedInfo, now: float,
@@ -1401,14 +1480,14 @@ class MultiBackendRouter:
     ) -> Optional[BackendState]:
         """Find a backend among `backends` that fits the candidate.
 
-        Direct placement first — best fit: the fitting backend with the
-        LEAST remaining capacity, so large holes stay whole for large
-        candidates — then, under the idleness policy, a swap (demote-to-fit):
-        the candidate may displace ACTING residents strictly more idle than
-        itself. Without the swap, an exactly-full backend never frees itself
-        for ready work — demotion alone only triggers on overflow. Under the
-        size policy the swap is disabled: its eligibility rule is inherently
-        ι-based, and acting-token decay is the paper's mechanism there.
+        Direct placement first, via _choose_replica (the fitting backend
+        with the most available capacity) — then, under the idleness policy,
+        a swap (demote-to-fit): the candidate may displace ACTING residents
+        strictly more idle than itself. Without the swap, an exactly-full
+        backend never frees itself for ready work — demotion alone only
+        triggers on overflow. Under the size policy the swap is disabled:
+        its eligibility rule is inherently ι-based, and acting-token decay
+        is the paper's mechanism there.
 
         The caller restricts `backends` (a CPU-tier candidate passes only its
         origin; waiting/new candidates pass all healthy backends). For the
@@ -1420,9 +1499,9 @@ class MultiBackendRouter:
         from ..backend.state import BUFFER_PER_PROGRAM
 
         required = state.total_tokens + BUFFER_PER_PROGRAM
-        fitting = [b for b in backends if self._resume_capacity(b) >= required]
-        if fitting:
-            return min(fitting, key=self._resume_capacity)
+        target = self._choose_replica(required, backends)
+        if target is not None:
+            return target
         if self.victim_policy != "idleness" or not backends:
             return None
         self.global_waiting_queue.pop(state.program_id, None)

@@ -91,6 +91,11 @@ class BackendState:
     def healthy(self) -> bool:
         """Whether the backend is healthy (from metrics client)."""
         return self.metrics_client.healthy
+
+    @property
+    def is_monitoring(self) -> bool:
+        """Whether the metrics client's own monitor loop is scraping."""
+        return self.metrics_client.is_monitoring
     
     @property
     def cache_config(self):
