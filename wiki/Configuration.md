@@ -22,8 +22,8 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 | `--acting-token-halflife` | scheduler interval | Decay half-life in seconds: weight = `2^(-t/halflife)`. `1.0` reproduces the old `2^(-t)` |
 | `--victim-policy` | `size` | Pause/resume ordering: `size` (smallest context first) or `idleness` (MORI-style, see [Scheduler](Scheduler.md)) |
 | `--program-lease-seconds` | `0` (disabled) | Auto-release programs after this much inactivity. Off by default -- programs persist until released, so long tool/human waits are safe; `thunderagent_serve.py` opts in at 1800s. Works in both router modes; never fires while a request is in flight or queued |
-| `--in-flight-tracking` | disabled | Transition to ACTING only when a program's last concurrent request finishes (the in-flight counter itself is always maintained). Fixes only the phase transition -- capacity still tracks the largest branch, not the prefix+suffixes sum, so subagents should use their own `program_id` |
-| `--cpu-cache-tokens` | `0` (no CPU tier) | Modeled per-backend CPU DRAM budget **in tokens** -- LMCache's `max_local_cpu_size` is GiB, so convert: `tokens ≈ GiB × 2³⁰ / (2 × num_layers × num_kv_heads × head_dim × dtype_bytes)`. A demotion enters the CPU tier only if it fits (MORI §4.3.1, residents win) and then keeps origin affinity and top resume priority; denied demotions are discarded to the waiting tier. `0` models no offloading: every demotion is discarded |
+| `--in-flight-tracking` | always on | DEPRECATED no-op: a program transitions to ACTING only when its last concurrent request finishes, unconditionally (the off state let a still-decoding program be decayed or paused). This fixes only the phase transition -- capacity still tracks the largest branch, not the prefix+suffixes sum, so subagents should use their own `program_id` |
+| `--cpu-cache-tokens` | `0` (no CPU tier) | Modeled per-backend CPU DRAM budget **in tokens** -- LMCache sizes its L1 in GiB, so convert via bytes/token, and measure that **empirically** (prefill a known prompt on an empty cache, read LMCache `/status` `memory_used_bytes`): GLM-5.2-NVFP4 FP8 measures ≈50,784 B/token, so 800 GiB ≈ 16.9M tokens. A demotion enters the CPU tier only if it fits, else the waiting tier (MORI §4.3.1's admission rule -- overflow never displaces a CPU resident) and then keeps origin affinity and top resume priority. `0` models no offloading: every demotion is discarded |
 
 ## Router Modes
 
@@ -50,7 +50,7 @@ The `--acting-token-weight` controls how acting (tool-executing) programs are we
 
 ## Acting Token Decay
 
-When `--use-acting-token-decay` is enabled, the resume logic uses exponential decay `2^(-t/halflife)` on acting token weights, where `t` is the number of seconds a program has been in ACTING state. The half-life defaults to one scheduler tick (the paper's per-tick decay); `--acting-token-halflife 1.0` reproduces the old hardcoded `2^(-t)`. This provides an optimistic estimate of available capacity for resuming paused programs.
+When `--use-acting-token-decay` is enabled, the resume logic uses exponential decay `2^(-t/halflife)` on acting token weights, where `t` is the number of seconds a program has been in ACTING state. The half-life defaults to one scheduler tick — the paper's `f(t) = 2^(-t)` leaves `t`'s units open (Thm. F.1 admits seconds or monitor ticks), and per-tick is the reading used here; `--acting-token-halflife 1.0` reproduces the old hardcoded per-second `2^(-t)`. This provides an optimistic estimate of available capacity for resuming paused programs.
 
 ## Program Lifecycle Cleanup
 
@@ -76,7 +76,6 @@ class Config:
     acting_token_halflife: float     # Decay half-life in seconds (None = one tick)
     victim_policy: str               # "size" or "idleness"
     program_lease_seconds: float     # Idle lease before auto-release (0 disables)
-    track_in_flight: bool            # Count concurrent requests per program
     cpu_cache_tokens: int            # Modeled CPU DRAM budget per backend (0 = no CPU tier)
 ```
 

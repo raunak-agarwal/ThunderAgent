@@ -12,22 +12,33 @@ SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
   flipped at request boundaries.
 - **Tick** (every Δt, default 5 s): demand = Σ reasoning tokens
   + w·Σ acting tokens + per-program buffer, compared against the backend's
-  KV pool size. (The paper's `shared_tokens` prefix-dedup correction is
-  disabled in this repo — see Status.)
+  KV pool size — exactly the paper's Eqs. 6–7, which subtract nothing. (A
+  `shared_tokens` prefix-dedup credit that this repo's `main` used to
+  subtract was a repo invention, not a paper mechanism, and is removed —
+  see Status.)
 - **Over capacity → pause**: victims are ACTING programs first, then
   REASONING; within each, **smallest context first** (minimizes Σc²
   recompute cost). REASONING victims are only *marked* and pause at their
   next request boundary. Pausing = holding the program's next HTTP request
   in the router; KV is never touched — the engine's own LRU evicts it while
   the program stays quiet.
-- **Under capacity → resume** from a global queue: priority
-  pending-REASONING > new > ACTING, smallest context first within each
-  (restore score S_restore = 1/c + I(τ=R)); placed on the node with the
-  most available capacity (§4.3.2).
+- **Under capacity → resume** from a global queue: this repo promotes in a
+  strict order pending-REASONING > new, smallest context first within each
+  group, and never resumes idle paused-ACTING programs (promotion is
+  request-ready-only). That is a deliberate deviation: the paper's restore
+  score S_restore = 1/c + I(τ=R) (Eq. 10) yields exactly **two** classes —
+  τ=R above τ=A, size-ranked within — so a small new program legitimately
+  outranks a large returning one there, and paused-ACTING programs are
+  ranked (low), not excluded. Placement goes to the node with the most
+  available capacity (App. A.3; §4.3.2 states the same rule loosely).
   Capacity is estimated optimistically by decaying each acting program's
-  tokens: weight = 2^(−t/halflife), halflife defaulting to one tick.
-  Exponential is the only memoryless form (paper Thm. F.1); the decay
-  affects *when* pressure registers, never *which* victim is chosen.
+  tokens: weight = 2^(−t/halflife), halflife defaulting to one tick (the
+  paper's f(t)=2^-t leaves t's units open — Thm. F.1 admits seconds or
+  ticks). Exponential is the only memoryless form (Thm. F.1); the decay
+  affects *when* pressure registers, never *which* victim is chosen. One
+  more deviation: the paper applies the decayed check to **both** Pause and
+  Restore (§4.3.1); this repo decays only the resume estimate — the pause
+  check stays undecayed, which pauses earlier (more conservative).
 - **Memory model is binary**: a program's KV is either on the GPU (counted)
   or discarded (full re-prefill on resume). Any offloading layer (LMCache,
   HiCache) runs underneath, uncoordinated.
@@ -43,9 +54,10 @@ SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
   sub-second tool calls), ι≈1 = idle phase (one long call: tests, human
   input, sub-agents). No decay function and no duration prediction — a
   running long tool call raises ι by itself as its elapsed time grows.
-- **Three tiers per replica**: GPU queue (KV in HBM), CPU queue (KV
-  offloaded to DRAM, requests gated until promotion), waiting queue (KV
-  discarded). **Admission control on both tiers** — DRAM is bounded too, so
+- **Three tiers**: per-replica GPU queue (KV in HBM) and CPU queue (KV
+  offloaded to DRAM, requests gated until promotion), plus **one global
+  waiting queue** shared across replicas (KV discarded; MORI §4.1).
+  **Admission control on both memory tiers** — DRAM is bounded too, so
   offloaded programs cannot thrash each other.
 - **Sticky rebalancing** each tick: demote only on a capacity violation —
   ACTING before REASONING, **highest ι first**, with *lazy demotion* for
@@ -60,9 +72,11 @@ SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
   and labels also prioritize batch admission.
 - **Multi-replica**: offloaded KV lives in one node's DRAM, so promotions
   preserve replica affinity (0.3–2.9% of programs switch replicas vs.
-  7.6–13% for ThunderAgent).
+  14–15% for ThunderAgent at 20 programs per replica; 2.0% vs. 7.6% at 80 —
+  §6.2.2).
 - **Sub-agents**: each gets its own `program_id`; the parent's wait is one
-  long tool call that raises the parent's ι.
+  long tool call that raises the parent's ι. Parallel tool calls are
+  treated as a **single gap of the maximum duration** (§3.1).
 - **Lifecycle**: nothing explicit needed — a dead program's ι → 1 and it
   sinks to DRAM, then out.
 
@@ -76,7 +90,7 @@ SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
 | Tool-time signal   | exponential decay of counted weight   | ranked idleness ratio over last 5 steps   |
 | Engine changes     | none (plain OpenAI-compatible proxy)  | +500 LoC typed-label eviction in HiCache  |
 | Dead programs      | decay + lease / explicit release      | ι → 1, sinks out naturally                |
-| Headline result    | 1.5–3.6× over vLLM/Continuum          | +20–71% throughput, −18–43% TTFT over ThunderAgent+uncoordinated offloading at 80 concurrent programs (replayed Claude Code traces on SWE-bench Pro) |
+| Headline result    | 1.5–3.6× over vLLM/Continuum          | +20–71% throughput, −18–43% TTFT over ThunderAgent+uncoordinated offloading at 80 concurrent programs **per DP replica** (replayed Claude Code traces on SWE-bench Pro) |
 
 ## Status in this repo
 
@@ -94,9 +108,11 @@ demotion already existed as `marked_for_pause`; demotion is sticky (only on
 a capacity violation). ι is exposed per program in `GET /programs`.
 
 The paused pool is **tiered**: a demoted program enters its origin backend's
-**CPU tier** only if the modeled DRAM budget still has room (MORI §4.3.1 —
-residents are never displaced by a newcomer; a demotion that does not fit is
-discarded to the **waiting tier**). The budget is `--cpu-cache-tokens`, in
+**CPU tier** only if the modeled DRAM budget still has room, else it is
+discarded to the **waiting tier** — MORI §4.3.1's admission rule ("to the
+CPU queue if CPU capacity permits, or to the Waiting queue otherwise"),
+whose consequence is that the overflow never displaces a CPU resident. The
+budget is `--cpu-cache-tokens`, in
 tokens — LMCache's `max_local_cpu_size` is GiB, convert via bytes-per-token
 (see the CLI help); `0` (default) models no offloading layer at all, so
 every demotion is discarded and nothing is presumed CPU-resident without
@@ -114,9 +130,11 @@ programs return when their next request queues or are lease-collected),
 ordered **CPU-resident > returning waiting > new** with ι order inside each
 group. Placement follows §4.3.1's affinity rule: a CPU-tier candidate lands
 **only on its origin** — directly or by an origin-local swap — and if the
-origin cannot be made to fit this tick, it **stays in the CPU queue** (the
-paper's CPU queue is persistent; failing to promote is not evidence the
-DRAM copy was evicted) and retries next tick. Residency is destroyed only
+origin cannot be made to fit this tick, it **stays in the CPU queue**
+(failing to promote is not evidence the DRAM copy was evicted) and retries
+next tick. MORI itself is inconsistent on CPU-tier persistence: §4.3.1's
+text defines no CPU→Waiting demotion, but Fig. 6's *caption* names one —
+this repo follows the section text. Residency is destroyed only
 by release or by the origin leaving the configuration, which reclassifies
 the entry to the waiting tier; waiting and new programs are selected in ι
 order within the capacity budget and the selected set is packed
@@ -128,8 +146,10 @@ anything is committed, so packing order never trades a higher-ranked
 candidate for lower-ranked ones. A ready program
 still unplaced after packing (fragmented or passed over by the budget) can
 **swap**, in ι order: ACTING residents strictly more idle than it are
-demoted, most idle first, until it fits — MORI's displacement, made
-thrash-free by the strict inequality; replicas are tried most-available
+demoted, most idle first, until it fits. The swap is a **repo addition** —
+MORI §4.3.1 defines only demote-on-overflow and promote-on-space, no
+displacement primitive — kept in the paper's spirit by the ι-eligibility
+rule and made thrash-free by the strict inequality; replicas are tried most-available
 first so the swap lands where it evicts the least, and the candidate
 leaves the pool first so its own CPU reservation never counts against its
 swap victim's admission.
@@ -137,23 +157,32 @@ swap victim's admission.
 **Known divergences (router side):** exact residency needs the engine
 coupling below — DRAM admission is modeled, not enforced against LMCache's
 real occupancy, and LMCache's own CPU cache would admit-new/evict-old (LRU)
-where the model follows the paper's residents-win rule. The ThunderAgent
-paper's shared-token dedup correction is disabled entirely (capacity counts
-every program's tokens in full — conservative): router-side data cannot
-attribute a cache hit to a currently counted resident, so any nonzero
-credit can over-admit; re-enabling it needs engine-side contributor
-attribution. The swap exists only under `--victim-policy idleness` (under
-`size`, acting-token decay is the ThunderAgent paper's mechanism). And the
-30-minute queue-wait timeout still force-registers a starved request
-regardless of capacity — a deliberate liveness escape hatch that violates
-MORI's hard GPU admission; it is also what guarantees liveness for a
-CPU-queue entry whose origin never frees up (or stays unhealthy forever).
+where the model refuses overflow instead of displacing residents. The
+`shared_tokens` dedup credit that `main` subtracted is removed entirely
+(capacity counts every program's tokens in full — conservative, and what
+the paper's Eqs. 6–7 actually specify): router-side data cannot attribute
+a cache hit to a currently counted resident, so any nonzero credit can
+over-admit; introducing one soundly needs engine-side contributor
+attribution. Pause never touches KV here (the engine's own LRU evicts
+quiet programs' blocks), where the paper's Pause "releases its KV cache
+for preemption" (§4.3.1). The swap exists only under `--victim-policy
+idleness` (under `size`, acting-token decay is the ThunderAgent paper's
+mechanism). Selection also skips a candidate that exceeds the *current*
+free aggregate without reserving for it, so under sustained small arrivals
+a large returner can wait until the timeout below — work-conservation
+chosen over strict priority. And the 30-minute queue-wait timeout still
+force-registers a starved request regardless of capacity — a deliberate
+liveness escape hatch that violates MORI's hard GPU admission; it is also
+what guarantees liveness for a CPU-queue entry whose origin never frees up
+(or stays unhealthy forever).
 
 **Future TODO (engine coupling):** MORI's other half — typed busy/idle labels
 on KV blocks steering engine eviction and DRAM retention — requires engine
 support. vLLM has none yet (open RFCs vllm-project/vllm#37003, #48501), so it
 is out of scope while this deployment is vLLM+LMCache; note that vLLM+LMCache
-under our router is exactly MORI's "TA+Offloading" baseline. When SGLang is
+under our router is *analogous to* MORI's "TA+Offloading" baseline — the
+paper's TA+O uses SGLang HiCache as the offloading backend, not LMCache
+(§6.1), so numbers do not transfer directly. When SGLang is
 adopted: SGLang ≥0.5.11 ships `--radix-eviction-policy priority`
 (request-supplied priority, settable via the `x-override-priority` header
 since v0.5.16, steers both HBM eviction and DRAM retention with LRU
@@ -167,6 +196,10 @@ insert, never re-stamped on phase change.
 
 - MORI has **no public code** (checked Aug 2026: paper, authors' GitHub,
   ThunderAgent org, SGLang PRs); adopting its ideas means reimplementing.
+- Relevant to the planned heterogeneous (B200 + MI300X) deployment: MORI
+  §7.2 sketches routing the **lowest-ι (busiest) programs to the fastest
+  replica** and higher-ι programs to slower ones — described but explicitly
+  left unimplemented in the paper.
 - Sub-agents should use their **own `program_id`**: `program_id` never
   reaches the engine (prefix-cache matching is content-based), so sharing the
   parent's ID buys no KV reuse — it only merges two programs with different

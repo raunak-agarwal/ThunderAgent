@@ -1,10 +1,11 @@
 # Deployment Canary
 
 Runbook for canarying the `program-lifecycle` router on the production GLM/vLLM
-endpoint. It covers the changes shipped in review rounds 15–19: token-true
+endpoint. It covers the changes shipped in review rounds 15–20: token-true
 streaming accounting, retired capacity reservations, plan-then-commit packing,
-weight-sync barrier semantics, client usage stripping, and the single metrics
-scraper. Run it for a few days of representative agentic load before calling
+weight-sync barrier semantics, client usage stripping, the single metrics
+scraper, the unconditional in-flight phase barrier, and admission-wait
+disconnect detection. Run it for a few days of representative agentic load before calling
 the rollout done. `$ROUTER` below is the router's base URL.
 
 ## Continuous signals
@@ -29,7 +30,8 @@ Router log, expected frequencies:
 |---|---|
 | `ERROR` / traceback | None. Any occurrence is a bug report. |
 | `lease expired, releasing` | Normal for clients that never call `/programs/release`. A spike means clients stopped releasing or the lease is too short for real tool/human waits. |
-| `disconnected at weight-sync barrier; releasing` | ≈0 on the current stack (starlette 1.6 / uvicorn 0.52 do not cancel pre-response handlers on client disconnect). If these appear after a dependency upgrade, disconnect-cancellation semantics changed — the defensive path is working as designed, but re-run the weight-sync spot check below. |
+| `disconnected during admission; abandoning request` | Normal in proportion to client-side timeouts: the route's own disconnect watcher fires it whenever a client vanishes while parked (queue or barrier) — the ASGI stack never cancels pre-response handlers, so this watcher is the only thing standing between a vanished client and a zombie waiter that later burns a full generation. A spike means clients are timing out while queued: look at queue-wait times and `paused_count`. |
+| `disconnected at weight-sync barrier; releasing` / `disconnected; releasing` (queued) | Follows the line above when the abandoned waiter was the program's last — the release half of the same event. |
 | `Swapped out idle program` | Occasional under the idleness policy = MORI displacement working. Every tick = thrash; look at the ι distribution in `/programs`. |
 | `Scheduler paused/marked N programs` | Bursts under pressure are normal; sustained repetition means capacity is chronically over-committed. |
 | 30-minute queue-wait force-register | Should be ~never. Any occurrence means a program starved for half an hour — look at what was hogging its placement domain. |
@@ -77,6 +79,43 @@ when the generation completes.
 `POST /weight_sync/end`; the parked request completes. For quiescence, re-POST
 `begin` until `requests_in_flight` is 0 (also visible read-only in `/health`).
 
+**Pre-response disconnect leaves no zombie.** `POST /weight_sync/begin`; open
+a raw connection, send a completion for a fresh `program_id`, and hard-close
+the socket ~2s later (while it is parked at the barrier — e.g. Python:
+`socket` + `SO_LINGER 0` for an RST). Within a second the log must show
+`disconnected during admission; abandoning request` and the program must be
+gone from `/programs`. Then `POST /weight_sync/end` and confirm the backend
+log shows **no** completion request for it — before this fix the orphan ran a
+full generation for a client that was long gone.
+
+## LMCache-stack validation (2026-08-19, single B200)
+
+Run once against the production vLLM+LMCache stack (800 GiB DRAM L1, 5 TB
+SSD L2), in addition to the LMCache-less spot checks above:
+
+- **Offload premise**: a 57k-token prefill cold = 2.74s; same prompt after
+  `POST /reset_prefix_cache` (HBM wiped) = 0.43s — LMCache-warm, confirmed
+  by `lmcache_mp_lookup_hit_tokens_total` advancing by exactly the prompt
+  length. Pause→evict→resume-warm holds.
+- **Bytes/token measured**: 50,784 B/token for GLM-5.2-NVFP4 FP8
+  (LMCache `/status` delta over a known prefill) → 800 GiB ≈ 16.9M tokens
+  for `--cpu-cache-tokens`.
+- **CPU-tier machinery** (shrunk believed capacity, idleness policy):
+  demotion within budget landed `tier=cpu`, budget overflow landed
+  `tier=waiting`, budget freed on resume re-admitted the next demotion, and
+  the cpu-tier program's resume after an HBM wipe prefilled ~65k tokens
+  LMCache-warm (~0.5s; its 1.1s e2e included 0.6s of deliberate
+  strict-inequality swap wait).
+- **Pressure smoke, branch vs `main`** (40 programs × ~65k tokens × 3
+  steps ≈ 1.27× KV oversubscription, identical driver): wall clock and
+  step p50s within noise of each other (132s wall both), branch step-2 tail
+  max 6.3s vs `main`'s 73.6s straggler, and — the point of the branch —
+  `capacity_overflow` stayed **0 in every sample** on the branch while
+  `main` ran up to **49,915 tokens over** in 21 of ~65 samples. `main`'s
+  `shared_tokens` credit never engaged in this short run (engine usage
+  never dropped below counted), so the credit-removal performance question
+  is still only answerable by the full C48 DeepSWE replay below.
+
 ## Rollback
 
 The router is soft-state. Rolling back is: restart on the previous commit, or
@@ -88,7 +127,7 @@ is untouched). There is nothing to migrate and no state to preserve.
 
 The single-backend deployment exercises **none** of the cross-replica code
 (most-available placement, plan-then-commit packing, swap displacement). It is
-unit-tested and randomized-tested but has never run live. When the second site
+covered by deterministic unit tests but has never run live. When the second site
 (MI300X) joins, treat bring-up as its own canary:
 
 - [ ] `/metrics` shows each backend's real `cache_config` — the two sites have
@@ -110,9 +149,11 @@ unit-tested and randomized-tested but has never run live. When the second site
 
 | Boundary | Status |
 |---|---|
-| Engine-side MORI (typed KV labels) | Not implemented; vLLM has no support. This deployment is exactly MORI's "TA+Offloading" baseline. See [ta-vs-mori](../docs/ta-vs-mori.md). |
-| Same-`program_id` parallel fan-out | Conservative accounting (largest branch, not sum of suffixes). Sub-agents should use their own `program_id`. |
+| Engine-side MORI (typed KV labels) | Not implemented; vLLM has no support. This deployment is analogous to MORI's "TA+Offloading" baseline (the paper's TA+O uses SGLang HiCache, not LMCache). See [ta-vs-mori](../docs/ta-vs-mori.md). |
+| Same-`program_id` parallel fan-out | Accepted capacity **undercount**: the router tracks the largest branch, not prefix + all suffixes. The phase transition is safe (ACTING only after the last request; never a decay/pause victim while decoding), but the reservation itself under-counts — sub-agents should use their own `program_id`. |
+| Non-streaming generations | No mid-flight growth signal: the reservation holds at the admission estimate until completion, so a small prompt with a large `max_tokens` under-counts live KV during decode. Accepted because the production client streams; `capacity_overflow` is the watch signal if non-streaming traffic grows. |
 | Client sends explicit `continuous_usage_stats: false` | Honored (some engines reject the option); mid-stream accounting for that stream falls to an event-count lower bound, final totals stay exact. |
-| Barrier-cancel release | Defensive on the current stack (no pre-response cancellation on disconnect); load-bearing under shutdown mid-sync or after ASGI stack upgrades. |
+| Promotion under tight capacity | A candidate larger than the current free aggregate is skipped without a reservation, so sustained small arrivals can leapfrog a large returner until the 30-minute timeout (work-conservation over strict priority — documented in [Scheduler](Scheduler.md)). |
+| Two concurrent *new* requests sharing a `program_id`, both parked at the sync barrier | Can race into a 503 on wake (Step 3 with no backend assigned); a client retry recovers. |
 | Packing planner | Heuristic: never trades a higher-priority candidate for lower ones, but can miss exotic packings. |
-| 30-minute queue-wait force-register | Deliberate liveness escape hatch; violates MORI's hard admission by design. |
+| 30-minute queue-wait force-register | Deliberate liveness escape hatch; violates MORI's hard admission by design, and registers regardless of capacity. |
