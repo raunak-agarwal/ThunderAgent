@@ -112,8 +112,9 @@ The paused pool is **tiered**: a demoted program enters its origin backend's
 discarded to the **waiting tier** — MORI §4.3.1's admission rule ("to the
 CPU queue if CPU capacity permits, or to the Waiting queue otherwise"),
 whose consequence is that the overflow never displaces a CPU resident. The
-budget is `--cpu-cache-tokens`, in
-tokens — LMCache's `max_local_cpu_size` is GiB, convert via bytes-per-token
+budget is `--cpu-cache-tokens`, in logical
+tokens — convert the backend's node-wide LMCache bytes using the **aggregate**
+physical bytes per logical token across every TP worker that stores a KV shard
 (see the CLI help); `0` (default) models no offloading layer at all, so
 every demotion is discarded and nothing is presumed CPU-resident without
 evidence. Prefix-dedup credit is held to the same evidence standard and

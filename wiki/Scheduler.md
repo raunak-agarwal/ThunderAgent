@@ -117,14 +117,14 @@ Every paused-pool entry carries a tier, mirroring where its KV plausibly lives:
 - **`cpu`** -- demoted from a backend within the modeled DRAM budget; its KV plausibly still sits in that node's DRAM (LMCache). Keeps origin affinity and top promotion priority.
 - **`waiting`** -- discarded: new programs that were never admitted, plus demotions denied CPU admission. No affinity (the KV is gone), full re-prefill on resume.
 
-`--cpu-cache-tokens` bounds the modeled per-backend DRAM, **in tokens**. LMCache's `max_local_cpu_size` is in **GiB** -- convert it:
+`--cpu-cache-tokens` bounds the modeled per-backend DRAM, **in logical tokens**. Convert the full backend's node-wide LMCache capacity, including every TP worker that stores a KV shard:
 
 ```
-tokens ≈ GiB × 2³⁰ / bytes_per_token
-bytes_per_token = 2 (K,V) × num_layers × num_kv_heads × head_dim × dtype_bytes
+tokens ≈ node_GiB × 2³⁰ / aggregate_bytes_per_logical_token
+aggregate_bytes_per_logical_token = bytes_per_token_per_worker × storage_workers
 ```
 
-The formula needs the model's *true* KV geometry — **verify empirically** instead of trusting config.json: prefill one prompt of known token count on an empty cache and read LMCache's `/status` (`l1_manager.memory_used_bytes ÷ tokens stored`). Measured on the production stack, GLM-5.2-NVFP4 with FP8 KV stores **≈50,784 B/token**, so the 800 GiB DRAM tier holds **≈16.9M tokens** (`--cpu-cache-tokens 16900000`) — a naive dense-geometry guess (e.g. 60 layers × 8 KV heads × head_dim 128 → 122,880 B/token) would under-size the budget 2.4×.
+The formula needs the model's *true* KV layout — **verify empirically** instead of trusting config.json: prefill one prompt of known token count on an empty cache and measure the memory delta on every storing worker. On the production GLM-5.2-NVFP4 FP8-KV stack, the measured **≈50,784 B/token was per TP worker**. With TP=8, one logical token occupies about 406,272 bytes across the node, so the full-node 800 GiB DRAM tier holds **≈2.11M logical tokens**. Use `--cpu-cache-tokens 2000000` to leave margin. The previous 16.9M recommendation omitted the TP factor and over-modeled CPU residency by 8×.
 
 Admission follows MORI §4.3.1's rule — a demotion goes "to the CPU queue if CPU capacity permits, or to the Waiting queue otherwise" — so a demoted program enters the CPU tier **only if it fits**; the consequence is that overflow never displaces a CPU resident. (LMCache's own CPU cache would admit-new/evict-old; the model refuses the newcomer instead and keeps affinity promises already made to residents -- exact residency needs the engine coupling.) `0` (default) models **no offloading layer**: every demotion is discarded, so nothing is presumed CPU-resident without evidence and resume placement stays cross-replica most-available.
 

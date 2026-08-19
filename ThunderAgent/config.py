@@ -43,8 +43,12 @@ class Config:
     # in GiB, not tokens — convert via bytes/token, measured EMPIRICALLY
     # (prefill a known prompt on an empty cache, read LMCache /status
     # memory_used_bytes; the dense-geometry formula can be far off for
-    # MoE/MLA models). GLM-5.2-NVFP4 FP8 measures ≈50,784 B/token, so
-    # 800 GiB ≈ 16.9M tokens.
+    # MoE/MLA models). On the production GLM-5.2-NVFP4 TP=8 stack, the
+    # measured ≈50,784 B/token is PER TP worker. An 800 GiB node-wide pool
+    # therefore holds 800*2^30/(50,784*8) ≈ 2.11M logical tokens; use
+    # 2,000,000 to leave margin. Always account for every TP worker that
+    # stores a KV shard rather than treating a per-worker reading as a
+    # node-wide reading.
     # A demotion enters the CPU tier only if it fits, else it goes to the
     # waiting tier (MORI §4.3.1's admission rule; the overflow never
     # displaces a CPU resident) and then keeps origin affinity and top

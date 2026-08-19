@@ -41,8 +41,10 @@ def main() -> int:
                     help="Modeled per-backend CPU DRAM budget in TOKENS, not GiB. "
                          "Convert LMCache's L1 size via bytes/token measured "
                          "empirically (prefill a known prompt on an empty cache, read "
-                         "LMCache /status memory_used_bytes) — GLM-5.2-NVFP4 FP8 "
-                         "measures ~50,784 B/token, so 800 GiB ~= 16900000. A demotion "
+                         "LMCache /status memory_used_bytes). On the production "
+                         "GLM-5.2-NVFP4 TP=8 stack, ~50,784 B/token is per TP worker, "
+                         "so an 800 GiB node-wide pool holds ~2.11M logical tokens "
+                         "(use 2000000 with margin). A demotion "
                          "enters the CPU tier only if it fits and then keeps origin "
                          "affinity (0 = no offloading modeled, demotions are discarded)")
     ap.add_argument("--victim-policy", default="size", choices=["size", "idleness"],

@@ -97,9 +97,12 @@ SSD L2), in addition to the LMCache-less spot checks above:
   `POST /reset_prefix_cache` (HBM wiped) = 0.43s — LMCache-warm, confirmed
   by `lmcache_mp_lookup_hit_tokens_total` advancing by exactly the prompt
   length. Pause→evict→resume-warm holds.
-- **Bytes/token measured**: 50,784 B/token for GLM-5.2-NVFP4 FP8
-  (LMCache `/status` delta over a known prefill) → 800 GiB ≈ 16.9M tokens
-  for `--cpu-cache-tokens`.
+- **Bytes/token measured**: 50,784 B/token **per TP worker** for
+  GLM-5.2-NVFP4 FP8 (LMCache memory delta over a known prefill). TP=8 stores
+  about 406,272 B per logical token across the full node, so the node-wide
+  800 GiB tier holds ≈2.11M logical tokens; use
+  `--cpu-cache-tokens 2000000` to leave margin. The earlier 16.9M conversion
+  omitted the TP factor.
 - **CPU-tier machinery** (shrunk believed capacity, idleness policy):
   demotion within budget landed `tier=cpu`, budget overflow landed
   `tier=waiting`, budget freed on resume re-admitted the next demotion, and
