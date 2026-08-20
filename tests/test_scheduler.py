@@ -1237,6 +1237,155 @@ def test_aged_reservation_blocks_lower_work_until_owner_released():
     run(body())
 
 
+def test_reservation_threshold_inherits_fairness_halflife_by_default():
+    router = make_router(ready_fairness_halflife=10.0)
+    assert router.ready_reservation_after == 10.0
+    run(router.client.aclose())
+
+
+def test_delayed_reservation_keeps_ta_decay_before_threshold():
+    """Fairness may reorder a waiter before T, but it must remain on TA's
+    normal decayed-capacity path instead of starting an actual-capacity
+    drain. This is the v4 split between service aging and tail rescue."""
+    async def body():
+        router = make_router(
+            capacity=1_000,
+            victim_policy="size",
+            use_acting_token_decay=True,
+            acting_token_halflife=1.0,
+            ready_fairness_halflife=10.0,
+            ready_reservation_after=30.0,
+        )
+        resident = add_program(
+            router, "resident", tokens=900,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0", acting_age=30.0)
+        waiting = add_paused_program(
+            router, "waiting", tokens=700, step_count=3,
+            status=ProgramStatus.REASONING)
+        router.global_waiting_queue["waiting"].ready_since = (
+            time.monotonic() - 15.0)
+
+        await router._greedy_resume()
+
+        assert waiting.state == ProgramState.ACTIVE
+        assert resident.state == ProgramState.ACTIVE
+        assert router._capacity_reservation is None
+        await router.client.aclose()
+    run(body())
+
+
+def test_delayed_reservation_uses_actual_capacity_at_threshold():
+    """At T, the same waiter enters the existing actual-capacity rescue and
+    drains only safe ACTING state instead of relying on optimistic decay."""
+    async def body():
+        router = make_router(
+            capacity=1_000,
+            victim_policy="size",
+            use_acting_token_decay=True,
+            acting_token_halflife=1.0,
+            ready_fairness_halflife=10.0,
+            ready_reservation_after=30.0,
+        )
+        resident = add_program(
+            router, "resident", tokens=900,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0", acting_age=30.0)
+        waiting = add_paused_program(
+            router, "waiting", tokens=700, step_count=3,
+            status=ProgramStatus.REASONING)
+        router.global_waiting_queue["waiting"].ready_since = (
+            time.monotonic() - 30.1)
+
+        await router._greedy_resume()
+
+        assert waiting.state == ProgramState.ACTIVE
+        assert resident.state == ProgramState.PAUSED
+        assert router._capacity_reservation is not None
+        assert router._capacity_reservation.state is waiting
+        await router.client.aclose()
+    run(body())
+
+
+def test_reservation_revalidates_against_separate_threshold():
+    """A surviving sibling may retain fairness debt without inheriting an
+    older sibling's stronger drain privilege."""
+    async def body():
+        router = make_router(
+            capacity=1_000,
+            victim_policy="size",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0,
+            ready_reservation_after=30.0,
+        )
+        resident = add_program(
+            router, "resident", tokens=600,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        resident.in_flight = 1
+        waiting = add_paused_program(
+            router, "waiting", tokens=500, step_count=3,
+            status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        old_key = object()
+        fresh_key = object()
+        router._mark_request_ready(
+            "waiting", ready_since=now - 31.0, waiter_key=old_key)
+        router._mark_request_ready(
+            "waiting", ready_since=now - 20.0, waiter_key=fresh_key)
+
+        await router._greedy_resume()
+        assert router._capacity_reservation is not None
+        assert router._capacity_reservation.state is waiting
+
+        router._unmark_request_ready("waiting", old_key)
+        assert router._active_capacity_reservation() is None
+        info = router.global_waiting_queue["waiting"]
+        assert router._ready_wait_seconds(info) >= 10.0
+        assert router._ready_wait_seconds(info) < 30.0
+        router._unmark_request_ready("waiting", fresh_key)
+        await router.client.aclose()
+    run(body())
+
+
+def test_zero_reservation_threshold_keeps_continuous_fairness_only():
+    async def body():
+        router = make_router(
+            capacity=1_000,
+            victim_policy="size",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0,
+            ready_reservation_after=0.0,
+        )
+        resident = add_program(
+            router, "resident", tokens=600,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        resident.in_flight = 1
+        old_large = add_paused_program(
+            router, "old-large", tokens=500, step_count=3,
+            status=ProgramStatus.REASONING)
+        fresh_small = add_paused_program(
+            router, "fresh-small", tokens=100, step_count=3,
+            status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        old_info = router.global_waiting_queue["old-large"]
+        fresh_info = router.global_waiting_queue["fresh-small"]
+        old_info.ready_since = now - 30.0
+        fresh_info.ready_since = now
+        assert router._fair_ready_order(
+            [(fresh_small, fresh_info), (old_large, old_info)], now
+        )[0][0] is old_large
+
+        await router._greedy_resume()
+
+        assert old_large.state == ProgramState.PAUSED
+        assert fresh_small.state == ProgramState.ACTIVE
+        assert router._capacity_reservation is None
+        await router.client.aclose()
+    run(body())
+
+
 def test_ready_fairness_can_override_mori_swap_after_halflife():
     """A ready user eventually receives service even when every resident is
     historically busier.  Only safe ACTING state is displaced."""
@@ -1928,6 +2077,20 @@ def test_ready_fairness_eviction_threshold_does_not_shrink_with_population():
 def test_ready_fairness_rejects_invalid_halflife(value):
     with pytest.raises(ValueError, match="ready_fairness_halflife"):
         make_router(ready_fairness_halflife=value)
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_ready_fairness_rejects_invalid_reservation_threshold(value):
+    with pytest.raises(ValueError, match="ready_reservation_after"):
+        make_router(ready_reservation_after=value)
+
+
+def test_reservation_threshold_requires_fairness_aging():
+    with pytest.raises(
+            ValueError, match="requires ready_fairness_halflife"):
+        make_router(
+            ready_fairness_halflife=0.0,
+            ready_reservation_after=30.0)
 
 
 # -----------------------------------------------------------------------------

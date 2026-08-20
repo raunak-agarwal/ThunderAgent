@@ -170,14 +170,19 @@ half-life can overcome the complete idleness range. The meaning of H does not
 change with queue length, and equal waits preserve the original policy.
 Directly placeable winners are still batch-packed largest-first across
 replicas. If a higher-ranked request needs a swap, that swap is attempted
-before lower-ranked direct work. Once an aged request has waited H but still
-cannot fit, it pins one feasible backend as a capacity reservation. Later
-arrivals cannot refill that backend; current REASONING work finishes normally,
-and each resulting safe ACTING resident is drained using the configured victim
-order until the owner fits the non-decayed scheduler ledger. Other replicas
-remain work-conserving. In-flight work is never preempted. A same-program
-arrival held behind the reservation can be moved back to the normal queue once
-its current in-flight sibling finishes.
+before lower-ranked direct work.
+
+`--ready-reservation-after T` sets the separate threshold for exclusive tail
+rescue. Before T, fairness changes ordering only: candidates continue through
+the normal decay-aware TA or MORI placement path. At T, an unplaceable request
+may pin one feasible backend as a capacity reservation. Later arrivals cannot
+refill that backend; current REASONING work finishes normally, and each
+resulting safe ACTING resident is drained using the configured victim order
+until the owner fits the non-decayed scheduler ledger. Other replicas remain
+work-conserving. In-flight work is never preempted. A same-program arrival held
+behind the reservation can be moved back to the normal queue once its current
+in-flight sibling finishes. T defaults to H to preserve the original fairness
+behavior; `T=0` disables this rescue without disabling continuous aging.
 
 This is aging plus progressive drain, not a hard deadline. An owner still
 waits for non-preemptible generations to finish, and a request larger than a

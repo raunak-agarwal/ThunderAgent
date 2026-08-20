@@ -105,13 +105,15 @@ than either policy alone.
 
 `--ready-fairness-halflife H` is independent of that choice. It adds a
 request-ready service clock to either TA or MORI: every H seconds of router
-wait halves admission cost, while tool time earns no priority. After H, an
-unplaceable request reserves one feasible backend, prevents later arrivals
-from refilling it, and progressively drains safe ACTING state using the
-selected policy's normal victim order. Existing REASONING work is never
-preempted, and unrelated replicas remain usable. This is a repo extension for
-tail latency, not part of either paper, and it does not promise a fixed wait
-bound.
+wait halves admission cost, while tool time earns no priority.
+`--ready-reservation-after T` independently controls when an unplaceable
+request may pin one feasible backend, prevent later arrivals from refilling
+it, and progressively drain safe ACTING state against non-decayed capacity.
+Before T, fairness only reorders the normal TA/MORI placement path. T defaults
+to H for backward compatibility; zero disables exclusive reservation while
+retaining aging. Existing REASONING work is never preempted, and unrelated
+replicas remain usable. These are repo extensions for tail latency, not part
+of either paper, and they do not promise a fixed wait bound.
 
 `--ready-output-reserve-tokens R` is an optional safety companion for
 long-context runs. It reserves R additional KV tokens for every live or

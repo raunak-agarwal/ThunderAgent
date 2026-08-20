@@ -66,6 +66,11 @@ class Config:
     # tool time does not count. Zero disables the overlay and preserves the
     # paper policies.
     ready_fairness_halflife: float = 0.0
+    # Wait before fairness may pin a backend and drain it using non-decayed
+    # capacity. None preserves the original fairness behavior by inheriting
+    # ready_fairness_halflife; 0 disables the exclusive reservation while
+    # retaining continuous fairness ordering.
+    ready_reservation_after: Optional[float] = None
     # Optional per-live-request KV headroom in tokens. This protects the
     # prompt reservation from output growth while a request is decoding and
     # makes simultaneous long-context returners queue by token demand rather

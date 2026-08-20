@@ -111,6 +111,7 @@ class MultiBackendRouter:
         victim_policy: str = "size",
         cpu_cache_tokens: int = 0,
         ready_fairness_halflife: float = 0.0,
+        ready_reservation_after: Optional[float] = None,
         ready_output_reserve_tokens: int = 0,
         require_capacity: bool = True,
     ) -> None:
@@ -129,6 +130,21 @@ class MultiBackendRouter:
         # wait halves the effective cost assigned by the current TA/MORI
         # ordering.  Zero preserves the original scheduler exactly.
         self.ready_fairness_halflife = ready_fairness_halflife
+        if ready_reservation_after is None:
+            ready_reservation_after = ready_fairness_halflife
+        if (not math.isfinite(ready_reservation_after)
+                or ready_reservation_after < 0):
+            raise ValueError(
+                "ready_reservation_after must be finite and >= 0, got "
+                f"{ready_reservation_after!r}")
+        if ready_fairness_halflife == 0 and ready_reservation_after > 0:
+            raise ValueError(
+                "ready_reservation_after requires "
+                "ready_fairness_halflife > 0")
+        # Keep continuous ready-wait ranking separate from the stronger,
+        # exclusive capacity drain. Inheriting H by default preserves the v3
+        # behavior; an explicit zero keeps aging but disables reservations.
+        self.ready_reservation_after = ready_reservation_after
         if (not isinstance(ready_output_reserve_tokens, int)
                 or isinstance(ready_output_reserve_tokens, bool)
                 or ready_output_reserve_tokens < 0):
@@ -662,9 +678,7 @@ class MultiBackendRouter:
             # The oldest sibling may have disconnected. A fresh surviving
             # waiter must earn the threshold itself rather than inheriting the
             # cancelled request's drain reservation.
-            if (self.ready_fairness_halflife <= 0
-                    or self._ready_wait_seconds(info)
-                    < self.ready_fairness_halflife):
+            if not self._reservation_wait_reached(info):
                 self._clear_capacity_reservation(reservation)
                 return None
             reservation.ready_since = info.ready_since
@@ -1686,6 +1700,17 @@ class MultiBackendRouter:
             now = time.monotonic()
         return max(0.0, now - info.ready_since)
 
+    def _reservation_wait_reached(
+        self, info: PausedInfo, now: Optional[float] = None,
+    ) -> bool:
+        """Whether this live ready wait has earned exclusive tail rescue."""
+        return (
+            self.ready_fairness_halflife > 0
+            and self.ready_reservation_after > 0
+            and self._ready_wait_seconds(info, now)
+            >= self.ready_reservation_after
+        )
+
     def _mark_request_ready(
         self, program_id: str, ready_since: Optional[float] = None,
         waiter_key: Optional[object] = None,
@@ -2304,14 +2329,12 @@ class MultiBackendRouter:
         backend for a lower-ranked candidate before a higher-ranked request
         that already fits has been served.
         """
-        if self.ready_fairness_halflife <= 0:
-            return None
         current = self._active_capacity_reservation()
         if current is not None:
             return current
 
         wait = self._ready_wait_seconds(info, monotonic_now)
-        if wait < self.ready_fairness_halflife:
+        if not self._reservation_wait_reached(info, monotonic_now):
             return None
         required = self._request_requirement(state)
         targets = [
@@ -2465,10 +2488,11 @@ class MultiBackendRouter:
         placements, swaps, and decay stay consistent within the pass.
 
         With ready fairness, service cost decays continuously while a request
-        waits. Once an aged head cannot fit actual KV capacity, one backend is
-        reserved and progressively drained: no later admission or resident
-        refill may consume it, in-flight work finishes normally, and only safe
-        ACTING residents are demoted by the configured victim policy. This is
+        waits. Once it reaches the separately configured reservation threshold
+        and cannot fit actual KV capacity, one backend is reserved and
+        progressively drained: no later admission or resident refill may
+        consume it, in-flight work finishes normally, and only safe ACTING
+        residents are demoted by the configured victim policy. This is
         starvation resistance, not a hard wall-clock deadline: a reservation
         still waits for non-preemptible generations to finish.
         """
@@ -2685,18 +2709,17 @@ class MultiBackendRouter:
                 for state, info in fair_order:
                     targets = _targets(state, info)
                     required = self._request_requirement(state)
-                    wait = self._ready_wait_seconds(info, monotonic_now)
 
-                    # Once a request has earned one full fairness half-life,
-                    # it is a priority barrier rather than another item in an
-                    # optimistic, decay-based batch. Commit the higher-ranked
-                    # prefix first, then try this request against actual
-                    # capacity and MORI's native strict swap. Only if both fail
-                    # does it become the persistent drain owner. This ordering
-                    # prevents a lower blocked request from jumping a higher
-                    # direct fit, while also preventing later small requests
-                    # from repeatedly consuming the owner's freed holes.
-                    if wait >= self.ready_fairness_halflife:
+                    # Continuous fairness ranking starts immediately, but the
+                    # stronger priority barrier starts only after the separate
+                    # reservation threshold. Before then, normal TA decay (or
+                    # MORI placement) stays work-conserving. At the threshold,
+                    # commit the higher-ranked prefix, try actual capacity and
+                    # MORI's native strict swap, then persistently drain only if
+                    # both fail. This prevents a permanently active reservation
+                    # convoy from turning ordinary queueing into universal TTFT.
+                    if self._reservation_wait_reached(
+                            info, monotonic_now):
                         aged_plan = _direct_batch_plan(
                             direct_batch + [(state, info)],
                             actual_capacity=True)

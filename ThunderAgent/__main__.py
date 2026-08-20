@@ -57,6 +57,10 @@ def main() -> int:
                              "least idle first on resume (MORI-style)")
     parser.add_argument("--ready-fairness-halflife", type=float, default=0.0,
                         help="Continuous ready-wait aging in seconds; 0 disables it")
+    parser.add_argument("--ready-reservation-after", type=float, default=None,
+                        help="Ready-wait seconds before exclusive capacity "
+                             "reservation (default: fairness half-life; 0 disables; "
+                             "positive values require fairness aging)")
     parser.add_argument("--ready-output-reserve-tokens", type=int, default=0,
                         help="KV headroom in tokens per live or pending request; "
                              "0 preserves the previous scheduler")
@@ -88,6 +92,7 @@ def main() -> int:
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
         ready_fairness_halflife=args.ready_fairness_halflife,
+        ready_reservation_after=args.ready_reservation_after,
         ready_output_reserve_tokens=args.ready_output_reserve_tokens,
     )
     set_config(config)

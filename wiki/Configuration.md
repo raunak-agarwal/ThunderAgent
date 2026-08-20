@@ -21,7 +21,8 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 | `--use-acting-token-decay` | disabled | Exponential decay on acting tokens in resume capacity |
 | `--acting-token-halflife` | scheduler interval | Decay half-life in seconds: weight = `2^(-t/halflife)`. `1.0` reproduces the old `2^(-t)`; `thunderagent_serve.py` pins `1.0` for production parity with `main` (see the canary runbook) |
 | `--victim-policy` | `size` | Pause/resume ordering: `size` (smallest context first) or `idleness` (MORI-style, see [Scheduler](Scheduler.md)) |
-| `--ready-fairness-halflife` | `0` (disabled) | Optional service aging for requests waiting at the router. Every H seconds halves the current TA/MORI admission cost; tool time does not count. At H, a blocked request can reserve and progressively drain one feasible backend. See [Scheduler](Scheduler.md#ready-wait-fairness) |
+| `--ready-fairness-halflife` | `0` (disabled) | Optional service aging for requests waiting at the router. Every H seconds halves the current TA/MORI admission cost; tool time does not count. See [Scheduler](Scheduler.md#ready-wait-fairness) |
+| `--ready-reservation-after` | fairness half-life | Ready-wait time before an unplaceable request may pin and progressively drain one feasible backend using non-decayed capacity. `0` disables this exclusive tail rescue while retaining fairness aging. |
 | `--ready-output-reserve-tokens` | `0` (disabled) | Extra KV-token headroom per live or backend-bound pending request. This gates by token demand, not request count; `4096` is the DeepSWE C48 starting value. |
 | `--program-lease-seconds` | `0` (disabled) | Auto-release programs after this much inactivity. Off by default -- programs persist until released, so long tool/human waits are safe; `thunderagent_serve.py` opts in at 1800s. Works in both router modes; never fires while a request is in flight or queued |
 | `--in-flight-tracking` | always on | DEPRECATED no-op: a program transitions to ACTING only when its last concurrent request finishes, unconditionally (the off state let a still-decoding program be decayed or paused). With output reserve disabled, capacity keeps the historical largest-branch estimate; enabling it conservatively sums overlapping sibling prompts. Distinct `program_id`s remain preferable when clients can provide them. |
@@ -60,12 +61,17 @@ When `--use-acting-token-decay` is enabled, the resume logic uses exponential de
 `idleness` policy. It begins when a request reaches the router and actually
 has to wait, including a weight-sync hold. It does not run while the agent is
 executing a tool. Every H seconds halves that request's effective admission
-cost, so older ready work gradually crosses the normal TA/MORI order. After
-one full H, an unplaceable request reserves one feasible backend. Later
-arrivals cannot refill that backend while current generations finish and safe
-ACTING state is progressively drained. Other replicas remain usable;
-REASONING and in-flight work is never preempted. `0` preserves the original
-policy.
+cost, so older ready work gradually crosses the normal TA/MORI order.
+
+`--ready-reservation-after T` controls the stronger tail rescue separately.
+Before T, reordered work still uses the normal TA decayed-capacity or MORI
+placement path. At T, an unplaceable request may reserve one feasible backend.
+Later arrivals cannot refill that backend while current generations finish and
+safe ACTING state is progressively drained against non-decayed capacity. Other
+replicas remain usable; REASONING and in-flight work is never preempted. If T
+is omitted it inherits H for backward compatibility. `T=0` disables only the
+exclusive reservation. A positive T requires `H>0`; omit T (or use zero) when
+fairness is disabled to preserve the original scheduler entirely.
 
 The flag improves priority aging and prevents repeated small-request
 leapfrogging, but it does not claim a strict maximum wait: the owner still
@@ -108,6 +114,8 @@ class Config:
     acting_token_halflife: float     # Decay half-life in seconds (None = one tick)
     victim_policy: str               # "size" or "idleness"
     ready_fairness_halflife: float   # Ready-wait service aging (0 disables)
+    ready_reservation_after: Optional[float] # Drain threshold (None = H)
+    ready_output_reserve_tokens: int # Per-live-request output KV headroom
     program_lease_seconds: float     # Idle lease before auto-release (0 disables)
     cpu_cache_tokens: int            # Modeled CPU DRAM budget per backend (0 = no CPU tier)
 ```

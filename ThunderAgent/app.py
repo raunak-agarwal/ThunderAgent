@@ -365,6 +365,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             "acting_count": stats["acting"],
             "paused_count": stats["paused"],
             "ready_fairness_halflife": ta_router.ready_fairness_halflife,
+            "ready_reservation_after": ta_router.ready_reservation_after,
             "ready_output_reserve_tokens": (
                 ta_router.ready_output_reserve_tokens),
             "capacity_reservation": stats["capacity_reservation"],
@@ -476,6 +477,7 @@ def _create_router() -> MultiBackendRouter:
         victim_policy=config.victim_policy,
         cpu_cache_tokens=config.cpu_cache_tokens,
         ready_fairness_halflife=config.ready_fairness_halflife,
+        ready_reservation_after=config.ready_reservation_after,
         ready_output_reserve_tokens=config.ready_output_reserve_tokens,
     )
 

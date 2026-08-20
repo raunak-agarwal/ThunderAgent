@@ -483,7 +483,8 @@ def test_cli_import_order_honors_set_config():
         "from ThunderAgent.config import Config, set_config\n"
         "set_config(Config(backends=['http://flagged:9'], router_mode='default',\n"
         "                  program_lease_seconds=42.0, victim_policy='idleness',\n"
-        "                  cpu_cache_tokens=7777, ready_fairness_halflife=15.0))\n"
+        "                  cpu_cache_tokens=7777, ready_fairness_halflife=15.0,\n"
+        "                  ready_reservation_after=45.0))\n"
         "from ThunderAgent.app import router\n"
         "assert list(router.backends) == ['http://flagged:9'], list(router.backends)\n"
         "assert router.scheduling_enabled is False\n"
@@ -491,6 +492,7 @@ def test_cli_import_order_honors_set_config():
         "assert router.victim_policy == 'idleness'\n"
         "assert router.cpu_cache_tokens == 7777\n"
         "assert router.ready_fairness_halflife == 15.0\n"
+        "assert router.ready_reservation_after == 45.0\n"
     )
     repo_root = Path(__file__).resolve().parent.parent
     proc = subprocess.run([sys.executable, "-c", code], cwd=repo_root,
@@ -537,6 +539,7 @@ def test_health_reports_requests_in_flight_and_ready_wait():
             assert initial["requests_in_flight"] == 0
             assert initial["ready_waiters"] == 0
             assert initial["oldest_ready_wait_s"] == 0.0
+            assert initial["ready_reservation_after"] == 0.0
             router.requests_in_flight = 2
             assert (await client.get("/health")).json()["requests_in_flight"] == 2
 
