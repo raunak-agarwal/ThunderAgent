@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Callable, Awaitable, Tuple
 
 import httpx
@@ -32,6 +32,17 @@ class PausedInfo:
     paused_at: float
     origin_backend: Optional[str]  # None for new programs that haven't been assigned yet
     step_count: int
+    # Monotonic timestamp for the first request currently waiting for
+    # admission.  This is deliberately distinct from paused_at: a program
+    # may sit paused while it is using a tool, and tool time must not earn
+    # service priority. Set when the first live request starts waiting and
+    # recomputed as sibling waiters arrive or leave.
+    ready_since: Optional[float] = None
+    # One arrival per live waiter. The cached minimum above is not enough on
+    # its own: if the oldest sibling disconnects, a fresh sibling must not
+    # inherit that cancelled request's age and immediately force a swap.
+    ready_waiter_times: Dict[object, float] = field(
+        default_factory=dict, repr=False)
     # "cpu": demoted from a backend within the modeled DRAM budget — KV
     # plausibly still in that node's DRAM (LMCache); keeps origin affinity
     # and top promotion priority.
@@ -77,6 +88,7 @@ class MultiBackendRouter:
         program_lease_seconds: float = 0.0,
         victim_policy: str = "size",
         cpu_cache_tokens: int = 0,
+        ready_fairness_halflife: float = 0.0,
         require_capacity: bool = True,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
@@ -85,6 +97,15 @@ class MultiBackendRouter:
         # MORI-style — pause the most idle, resume the least idle, with
         # context size as tie-break.
         self.victim_policy = victim_policy
+        if (not math.isfinite(ready_fairness_halflife)
+                or ready_fairness_halflife < 0):
+            raise ValueError(
+                "ready_fairness_halflife must be finite and >= 0, got "
+                f"{ready_fairness_halflife!r}")
+        # Optional service-aging overlay.  Every H seconds of ready queue
+        # wait halves the effective cost assigned by the current TA/MORI
+        # ordering.  Zero preserves the original scheduler exactly.
+        self.ready_fairness_halflife = ready_fairness_halflife
         # start() fails closed in tr mode without a KV capacity reading;
         # False is the deliberate, launcher-level escape hatch
         # (thunderagent-serve --no-require-capacity).
@@ -590,6 +611,17 @@ class MultiBackendRouter:
         # several MORI windows — and the still-ACTING program was a legal
         # pause/swap victim while its own request waited at the barrier.
         arrival = time.time()
+        ready_arrival = time.monotonic()
+        # A paused return may first be held by weight sync. That hold is
+        # denied service, not tool time, so register this waiter before the
+        # barrier and remove exactly its timestamp when the hold ends. New
+        # programs have no queue entry yet; their eventual entry is seeded
+        # with the same arrival timestamp below.
+        barrier_waiter_key = None
+        if (state.waiting_event is not None
+                and not self._weight_sync_event.is_set()):
+            barrier_waiter_key = self._mark_request_ready(
+                program_id, ready_arrival)
         if (state.status == ProgramStatus.ACTING and state.acting_since is not None
                 and state.step_windows):
             state.step_windows[-1][1] = arrival - state.acting_since
@@ -633,6 +665,8 @@ class MultiBackendRouter:
                 raise
             finally:
                 state.waiters -= 1
+                self._unmark_request_ready(
+                    program_id, barrier_waiter_key)
             if self.programs.get(program_id) is not state:
                 # Released while held (explicit /programs/release).
                 # Proceeding would resurrect the terminated object into
@@ -690,7 +724,8 @@ class MultiBackendRouter:
         if state.waiting_event is not None:
             state.status = ProgramStatus.REASONING
             state.acting_since = None
-            await self._wait_for_resume_or_release(program_id, state)
+            await self._wait_for_resume_or_release(
+                program_id, state, ready_since=ready_arrival)
             if self.programs.get(program_id) is not state:
                 # Released while queued (explicit /programs/release): the
                 # release set the shared waiting_event, waking us into a
@@ -723,7 +758,8 @@ class MultiBackendRouter:
                 state.state = ProgramState.PAUSED
                 self._add_to_global_waiting_queue_sync(program_id, state, backend=None)
                 logger.debug(f"Queued new program {program_id} (tokens={state.total_tokens})")
-                await self._wait_for_resume_or_release(program_id, state)
+                await self._wait_for_resume_or_release(
+                    program_id, state, ready_since=ready_arrival)
                 if self.programs.get(program_id) is not state:
                     # Released while queued: refuse instead of proxying
                     # outside scheduler accounting (see Step 1).
@@ -1020,6 +1056,120 @@ class MultiBackendRouter:
             tier=tier,
         )
         self.global_waiting_queue[program_id] = paused_info
+
+    @staticmethod
+    def _ready_wait_seconds(
+        info: PausedInfo, now: Optional[float] = None,
+    ) -> float:
+        """Seconds the current request has waited for scheduler admission.
+
+        Uses the monotonic clock and returns zero for a paused program that
+        has no pending request.  In particular, time spent in a tool call
+        before the request arrives is never counted as service wait.
+        """
+        if info.ready_since is None:
+            return 0.0
+        if now is None:
+            now = time.monotonic()
+        return max(0.0, now - info.ready_since)
+
+    def _mark_request_ready(
+        self, program_id: str, ready_since: Optional[float] = None,
+        waiter_key: Optional[object] = None,
+    ) -> Optional[object]:
+        """Start the service clock once for the current queued request.
+
+        ``ready_since`` may precede creation of the queue entry (a new
+        request can first wait at the weight-sync barrier).  Sibling
+        arrivals retain the earliest live timestamp rather than resetting
+        debt. The returned key lets cancellation remove only its own age.
+        """
+        info = self.global_waiting_queue.get(program_id)
+        if info is None:
+            return None
+        if ready_since is None:
+            ready_since = time.monotonic()
+        if waiter_key is None:
+            waiter_key = object()
+        info.ready_waiter_times[waiter_key] = ready_since
+        info.ready_since = min(info.ready_waiter_times.values())
+        return waiter_key
+
+    def _unmark_request_ready(
+        self, program_id: str, waiter_key: Optional[object],
+    ) -> None:
+        """Remove one departing waiter and recompute the live service age."""
+        if waiter_key is None:
+            return
+        info = self.global_waiting_queue.get(program_id)
+        if info is None:
+            return
+        info.ready_waiter_times.pop(waiter_key, None)
+        info.ready_since = min(
+            info.ready_waiter_times.values(), default=None)
+
+    def _fair_ready_order(
+        self,
+        base_order: List[Tuple[Program, PausedInfo]],
+        now: Optional[float] = None,
+    ) -> List[Tuple[Program, PausedInfo]]:
+        """Overlay continuous ready-wait aging on the existing policy order.
+
+        The legacy tier is a fixed power-of-two cost (CPU=1, waiting=2,
+        new=4).  Its within-tier TA/MORI score supplies a factor in [1, 2]:
+        normalized context footprint for TA, or 1+idleness for MORI.  Every
+        H seconds of ready wait halves the resulting cost.  Therefore one
+        half-life can overcome one complete policy range or tier boundary,
+        independent of how many other programs happen to be queued.  H=0
+        bypasses this helper and preserves the legacy scheduler.
+        """
+        if self.ready_fairness_halflife <= 0 or len(base_order) < 2:
+            return list(base_order)
+        if now is None:
+            now = time.monotonic()
+        from ..backend.state import BUFFER_PER_PROGRAM
+
+        max_capacity = max(1, max(
+            (backend.cache_config.total_tokens_capacity
+             for backend in self.backends.values()
+             if backend.cache_config is not None),
+            default=1,
+        ))
+        wall_now = time.time()
+        scored = []
+        for rank, item in enumerate(base_order):
+            state, info = item
+            if state.step_count == 1:
+                tier = 2  # new
+            elif info.tier == "cpu":
+                tier = 0
+            else:
+                tier = 1  # returning, but no modeled DRAM residency
+
+            if self.victim_policy == "idleness":
+                policy_fraction = min(1.0, max(0.0, state.idleness(wall_now)))
+            else:
+                required = state.total_tokens + BUFFER_PER_PROGRAM
+                policy_capacity = max_capacity
+                if info.tier == "cpu" and info.origin_backend in self.backends:
+                    origin_config = self.backends[info.origin_backend].cache_config
+                    if origin_config is not None:
+                        policy_capacity = max(
+                            1, origin_config.total_tokens_capacity)
+                policy_fraction = min(
+                    1.0, max(0.0, required / policy_capacity))
+            base_cost = (2.0 ** tier) * (1.0 + policy_fraction)
+            wait = self._ready_wait_seconds(info, now)
+            # Compare in log2 space: mathematically identical to multiplying
+            # by 2^(-wait/H), without underflow on very long waits.
+            effective_cost = (
+                math.log2(base_cost)
+                - wait / self.ready_fairness_halflife)
+            # The original rank is the final tie-break, preserving the exact
+            # TA/MORI choice when effective priorities are equal.
+            scored.append((effective_cost, rank, item))
+        scored.sort(key=lambda entry: (entry[0], entry[1]))
+        return [item for _, _, item in scored]
 
     def _get_paused_programs_sorted(
         self, ascending: bool = True
@@ -1457,9 +1607,11 @@ class MultiBackendRouter:
         if paused_count > 0:
             logger.info(f"Scheduler paused/marked {paused_count} programs on {backend.url}")
 
-    def _resume_capacity(self, backend: BackendState) -> float:
+    def _resume_capacity(
+        self, backend: BackendState, now: Optional[float] = None,
+    ) -> float:
         """Remaining capacity as the resume logic sees it (decayed if enabled)."""
-        return (backend.remaining_capacity_with_decay()
+        return (backend.remaining_capacity_with_decay(now)
                 if backend.use_acting_token_decay
                 else backend.remaining_capacity())
 
@@ -1467,7 +1619,7 @@ class MultiBackendRouter:
         return [b for b in self.backends.values() if b.healthy and b.cache_config]
 
     async def _greedy_resume(self):
-        """Promote request-ready paused programs, one at a time in priority order.
+        """Promote request-ready paused programs in priority order.
 
         Only request-ready programs (status REASONING — a pending request
         sets it before queueing) are promoted: resuming a paused ACTING
@@ -1505,11 +1657,17 @@ class MultiBackendRouter:
 
         Capacities are recomputed from live backend state per candidate, so
         placements, swaps, and decay stay consistent within the pass.
+
+        When ready_fairness_halflife is enabled, all three priority groups are
+        first expressed as the legacy global order and then receive a
+        continuous ready-wait boost.  They are placed in that effective order
+        while preserving CPU affinity and the existing capacity/swap rules.
+        This is intentionally aging-only: it does not reserve capacity for an
+        infeasible large request and therefore does not claim a hard wait bound.
         """
         if not self._healthy_backends():
             return
 
-        now = time.time()
         async with self.pause_resume_lock:
             if self._weight_sync_active:
                 # Sync began while awaiting the lock (the loop's own check
@@ -1517,6 +1675,10 @@ class MultiBackendRouter:
                 # into the sync window; the sync exit re-kicks, so nothing
                 # is stranded by returning here.
                 return
+            # Every decay and victim calculation in this pass shares one
+            # timestamp. Mixing a newer free-capacity reading with an older
+            # victim weight can overstate how much a demotion will free.
+            now = time.time()
             paused_programs = self._get_paused_programs_sorted(ascending=True)
             if not paused_programs:
                 return
@@ -1540,6 +1702,173 @@ class MultiBackendRouter:
             def _place(state: Program, target: BackendState) -> None:
                 self.global_waiting_queue.pop(state.program_id, None)
                 self._resume_program(state, target_backend=target)
+
+            if self.ready_fairness_halflife > 0:
+                from ..backend.state import BUFFER_PER_PROGRAM
+
+                # An origin removed from the configuration cannot still hold
+                # a useful DRAM copy.  Reclassify before ranking/planning so
+                # the candidate may use any healthy backend.  A merely
+                # unhealthy origin remains affinity-pinned and is retried.
+                for state, info in list(cpu_ready):
+                    if info.origin_backend not in self.backends:
+                        cpu_ready.remove((state, info))
+                        info.tier = "waiting"
+                        info.origin_backend = None
+                        state.origin_backend = None
+                        waiting_ready.append((state, info))
+
+                # Preserve today's complete policy as the bounded base order:
+                # CPU returners, then cold returners, then new requests; TA
+                # size or MORI idleness inside each group.  Aging may cross
+                # those boundaries after enough denied service.
+                base_order = cpu_ready + self._selection_order(
+                    waiting_ready, new_group)
+                fair_order = self._fair_ready_order(base_order)
+
+                healthy = self._healthy_backends()
+                placed_ids: set[str] = set()
+
+                def _targets(info: PausedInfo) -> list[BackendState]:
+                    domain = self._placement_domain(info)
+                    if not domain:
+                        return healthy
+                    origin = self.backends.get(domain[0])
+                    if (origin is None or not origin.healthy
+                            or not origin.cache_config):
+                        return []
+                    return [origin]
+
+                def _count_and_log(
+                    state: Program, info: PausedInfo, target: BackendState,
+                ) -> None:
+                    nonlocal resumed_count, cpu_resumed
+                    nonlocal waiting_resumed, new_resumed
+                    was_cpu = info.tier == "cpu" and state.step_count != 1
+                    wait = self._ready_wait_seconds(info)
+                    _place(state, target)
+                    placed_ids.add(state.program_id)
+                    resumed_count += 1
+                    if state.step_count == 1:
+                        new_resumed += 1
+                    elif was_cpu:
+                        cpu_resumed += 1
+                    else:
+                        waiting_resumed += 1
+                    logger.info(
+                        f"Fairness resumed program {state.program_id} after "
+                        f"{wait:.3f}s ready wait")
+
+                def _flush_direct_batch(
+                    batch: list[tuple[Program, PausedInfo]],
+                ) -> None:
+                    """Commit a batch already proven fully packable.
+
+                    Batching retains the legacy largest-first packing win;
+                    the construction loop below maintains the complete-plan
+                    invariant, so there are no selected-set leftovers here.
+                    """
+                    if not batch:
+                        return
+                    plan = _direct_batch_plan(batch)
+                    if plan is None:
+                        raise RuntimeError(
+                            "fairness direct batch lost its packing plan")
+                    for (state, info), target in plan:
+                        _count_and_log(state, info, target)
+
+                def _direct_batch_plan(
+                    batch: list[tuple[Program, PausedInfo]],
+                ) -> Optional[
+                    list[tuple[tuple[Program, PausedInfo], BackendState]]
+                ]:
+                    return self._plan_affinity_packing(
+                        batch, healthy, now=now)
+
+                def _shadow_after(
+                    plan: list[
+                        tuple[tuple[Program, PausedInfo], BackendState]
+                    ],
+                ) -> dict[str, float]:
+                    shadow = {backend.url: self._resume_capacity(backend, now)
+                              for backend in healthy}
+                    for (state, _), target in plan:
+                        shadow[target.url] -= (
+                            state.total_tokens + BUFFER_PER_PROGRAM)
+                    return shadow
+
+                # Keep one fair-order batch whose complete affinity-aware
+                # packing plan succeeds. If adding a candidate breaks that
+                # invariant, it becomes a priority barrier only when a
+                # dry-run proves it can fit (directly or via safe demotion)
+                # after the pending higher-ranked plan. An unswappable item
+                # stays deferred, allowing lower direct work to join the same
+                # globally packed batch rather than fragmenting around it.
+                # This avoids both failure modes: pure priority-order packing
+                # fragments replicas, while direct-plan-first can let a fresh
+                # small request destroy an old large request's valid swap.
+                direct_batch: list[tuple[Program, PausedInfo]] = []
+                deferred: list[tuple[Program, PausedInfo]] = []
+                for state, info in fair_order:
+                    targets = _targets(info)
+                    required = state.total_tokens + BUFFER_PER_PROGRAM
+                    candidate_plan = _direct_batch_plan(
+                        direct_batch + [(state, info)])
+                    if candidate_plan is not None:
+                        direct_batch.append((state, info))
+                        continue
+                    pending_plan = _direct_batch_plan(direct_batch)
+                    if pending_plan is None:
+                        raise RuntimeError(
+                            "fairness direct batch lost its packing plan")
+                    shadow = _shadow_after(pending_plan)
+                    direct_after_pending = any(
+                        shadow.get(target.url, float("-inf")) >= required
+                        for target in targets)
+                    demotion_plan = None
+                    if targets and not direct_after_pending:
+                        demotion_plan = self._plan_demotions(
+                            state, required, now, targets,
+                            ready_wait=self._ready_wait_seconds(info),
+                            available_by_backend=shadow,
+                        )
+                    if not direct_after_pending and demotion_plan is None:
+                        deferred.append((state, info))
+                        continue
+                    _flush_direct_batch(direct_batch)
+                    direct_batch = []
+                    for deferred_state, deferred_info in deferred:
+                        deferred_targets = _targets(deferred_info)
+                        if not deferred_targets:
+                            continue
+                        target = self._find_placement(
+                            deferred_state, deferred_info, now,
+                            deferred_targets)
+                        if target is not None:
+                            _count_and_log(
+                                deferred_state, deferred_info, target)
+                    deferred = []
+                    targets = _targets(info)
+                    if targets:
+                        target = self._find_placement(
+                            state, info, now, targets)
+                        if target is not None:
+                            _count_and_log(state, info, target)
+                _flush_direct_batch(direct_batch)
+                for state, info in deferred:
+                    targets = _targets(info)
+                    if not targets:
+                        continue
+                    target = self._find_placement(state, info, now, targets)
+                    if target is not None:
+                        _count_and_log(state, info, target)
+
+                if resumed_count > 0:
+                    logger.info(
+                        f"Scheduler resumed {resumed_count} programs "
+                        f"(cpu={cpu_resumed}, waiting={waiting_resumed}, "
+                        f"new={new_resumed}, fairness=on)")
+                return
 
             # --- CPU-tier candidates: origin only (direct, then swap) ---
             for state, info in cpu_ready:
@@ -1592,11 +1921,13 @@ class MultiBackendRouter:
             # pack, the LOWEST-priority candidate is trimmed and the plan
             # rebuilt, so a lower-ranked candidate is never committed at a
             # higher-ranked one's expense.
-            selected = self._select_within_capacity(ordered)
-            plan = self._plan_packing(selected, self._healthy_backends())
+            selected = self._select_within_capacity(ordered, now=now)
+            plan = self._plan_packing(
+                selected, self._healthy_backends(), now=now)
             while plan is None:
                 selected = selected[:-1]  # priority-ordered: drop the least
-                plan = self._plan_packing(selected, self._healthy_backends())
+                plan = self._plan_packing(
+                    selected, self._healthy_backends(), now=now)
             for (state, info), target in plan:
                 _place(state, target)
                 placed_ids.add(state.program_id)
@@ -1644,7 +1975,8 @@ class MultiBackendRouter:
                 + sorted(new_group, key=lambda c: c[0].total_tokens))
 
     def _select_within_capacity(
-        self, candidates: List[Tuple[Program, PausedInfo]],
+        self, candidates: List[Tuple[Program, PausedInfo]], *,
+        now: Optional[float] = None,
     ) -> List[Tuple[Program, PausedInfo]]:
         """Selection phase: walk candidates in priority order (1/c under
         size, ι under idleness), admitting each while the cumulative
@@ -1668,7 +2000,8 @@ class MultiBackendRouter:
         from ..backend.state import BUFFER_PER_PROGRAM
 
         backends = self._healthy_backends()
-        total = sum(max(0.0, self._resume_capacity(b)) for b in backends)
+        total = sum(
+            max(0.0, self._resume_capacity(b, now)) for b in backends)
         largest_replica = max(
             (b.cache_config.total_tokens_capacity for b in backends),
             default=0)
@@ -1704,6 +2037,8 @@ class MultiBackendRouter:
         self,
         selected: List[Tuple[Program, PausedInfo]],
         backends: List[BackendState],
+        *,
+        now: Optional[float] = None,
     ) -> Optional[List[Tuple[Tuple[Program, PausedInfo], BackendState]]]:
         """Pack the whole selected set against SHADOW capacities, committing
         nothing: largest candidate first onto the shadow-most-available
@@ -1723,7 +2058,7 @@ class MultiBackendRouter:
         """
         from ..backend.state import BUFFER_PER_PROGRAM
 
-        shadow = {b.url: self._resume_capacity(b) for b in backends}
+        shadow = {b.url: self._resume_capacity(b, now) for b in backends}
         plan: List[Tuple[Tuple[Program, PausedInfo], BackendState]] = []
         for state, info in self._packing_order(selected):
             required = state.total_tokens + BUFFER_PER_PROGRAM
@@ -1735,8 +2070,59 @@ class MultiBackendRouter:
             plan.append(((state, info), target))
         return plan
 
+    def _plan_affinity_packing(
+        self,
+        selected: List[Tuple[Program, PausedInfo]],
+        backends: List[BackendState],
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[List[Tuple[Tuple[Program, PausedInfo], BackendState]]]:
+        """Pack a fairness-selected set while respecting CPU affinity.
+
+        Fixed-origin CPU entries are placed against shadow capacity first;
+        flexible waiting/new entries then use the legacy largest-first,
+        most-available heuristic.  Nothing is mutated unless the complete
+        selected set has a plan.
+        """
+        from ..backend.state import BUFFER_PER_PROGRAM
+
+        by_url = {backend.url: backend for backend in backends}
+        shadow = {backend.url: self._resume_capacity(backend, now)
+                  for backend in backends}
+        plan: List[Tuple[Tuple[Program, PausedInfo], BackendState]] = []
+        flexible: List[Tuple[Program, PausedInfo]] = []
+
+        fixed = []
+        for item in selected:
+            state, info = item
+            domain = self._placement_domain(info)
+            if domain:
+                fixed.append(item)
+            else:
+                flexible.append(item)
+
+        for state, info in sorted(fixed, key=lambda item: -item[0].total_tokens):
+            origin = by_url.get(info.origin_backend)
+            required = state.total_tokens + BUFFER_PER_PROGRAM
+            if origin is None or shadow[origin.url] < required:
+                return None
+            shadow[origin.url] -= required
+            plan.append(((state, info), origin))
+
+        for state, info in self._packing_order(flexible):
+            required = state.total_tokens + BUFFER_PER_PROGRAM
+            fitting = [backend for backend in backends
+                       if shadow[backend.url] >= required]
+            if not fitting:
+                return None
+            target = max(fitting, key=lambda backend: shadow[backend.url])
+            shadow[target.url] -= required
+            plan.append(((state, info), target))
+        return plan
+
     def _choose_replica(
         self, required_tokens: float, backends: List[BackendState],
+        *, now: Optional[float] = None,
     ) -> Optional[BackendState]:
         """Replica choice: the fitting backend with the MOST available
         capacity — the papers' rule (ThunderAgent §4.3.2 routes a resuming
@@ -1747,10 +2133,11 @@ class MultiBackendRouter:
         leave empty ones idle. Returns None if nothing fits.
         """
         fitting = [b for b in backends
-                   if self._resume_capacity(b) >= required_tokens]
+                   if self._resume_capacity(b, now) >= required_tokens]
         if not fitting:
             return None
-        return max(fitting, key=self._resume_capacity)
+        return max(fitting, key=lambda backend: self._resume_capacity(
+            backend, now))
 
     def _find_placement(
         self, state: Program, info: PausedInfo, now: float,
@@ -1759,13 +2146,14 @@ class MultiBackendRouter:
         """Find a backend among `backends` that fits the candidate.
 
         Direct placement first, via _choose_replica (the fitting backend
-        with the most available capacity) — then, under the idleness policy,
-        a swap (demote-to-fit): the candidate may displace ACTING residents
-        strictly more idle than itself. Without the swap, an exactly-full
-        backend never frees itself for ready work — demotion alone only
-        triggers on overflow. Under the size policy the swap is disabled:
-        its eligibility rule is inherently ι-based, and acting-token decay
-        is the paper's mechanism there.
+        with the most available capacity) — then a swap (demote-to-fit).
+        MORI may immediately displace ACTING residents strictly more idle
+        than the candidate. With ready-wait fairness, either policy may
+        displace otherwise-safe ACTING state after the candidate has waited
+        one fairness half-life. Without either rule, an exactly-full backend
+        never frees itself for ready work — demotion alone triggers only on
+        overflow; under the size policy acting-token decay is normally the
+        paper's mechanism.
 
         The caller restricts `backends` (a CPU-tier candidate passes only its
         origin; waiting/new candidates pass all healthy backends). For the
@@ -1777,27 +2165,85 @@ class MultiBackendRouter:
         from ..backend.state import BUFFER_PER_PROGRAM
 
         required = state.total_tokens + BUFFER_PER_PROGRAM
-        target = self._choose_replica(required, backends)
+        target = self._choose_replica(required, backends, now=now)
         if target is not None:
             return target
-        if self.victim_policy != "idleness" or not backends:
+        ready_wait = self._ready_wait_seconds(info)
+        fairness_swap = self.ready_fairness_halflife > 0 and ready_wait > 0
+        if ((self.victim_policy != "idleness" and not fairness_swap)
+                or not backends):
             return None
         self.global_waiting_queue.pop(state.program_id, None)
-        target = self._demote_to_fit(state, required, now, backends)
+        target = self._demote_to_fit(
+            state, required, now, backends, ready_wait=ready_wait)
         if target is None:
             self.global_waiting_queue[state.program_id] = info
         return target
 
+    def _plan_demotions(
+        self, candidate: Program, required_tokens: int, now: float,
+        backends: List[BackendState], *, ready_wait: float = 0.0,
+        available_by_backend: Optional[Dict[str, float]] = None,
+    ) -> Optional[Tuple[BackendState, List[Tuple[str, Program]], set[str]]]:
+        """Dry-run the minimum eligible ACTING demotions needed for a fit.
+
+        ``available_by_backend`` lets the fairness batch planner reserve
+        higher-ranked direct placements before deciding whether a blocked
+        candidate is a real swap barrier. No router state is mutated.
+        """
+        from ..backend.state import BUFFER_PER_PROGRAM
+
+        def available(backend: BackendState) -> float:
+            if available_by_backend is not None:
+                return available_by_backend.get(
+                    backend.url, self._resume_capacity(backend, now))
+            return self._resume_capacity(backend, now)
+
+        candidate_idleness = candidate.idleness(now)
+        fairness_override = (
+            self.ready_fairness_halflife > 0
+            and ready_wait >= self.ready_fairness_halflife)
+        for backend in sorted(backends, key=available, reverse=True):
+            projected = available(backend)
+            victims = self._sort_pause_victims([
+                (pid, state) for pid, state in self.programs.items()
+                if state.backend_url == backend.url
+                and state.status == ProgramStatus.ACTING
+                and state.in_flight == 0
+                and state.waiters == 0
+            ], ascending=True)
+            selected: List[Tuple[str, Program]] = []
+            fairness_overrides: set[str] = set()
+            for pid, victim in victims:
+                natural_mori_swap = (
+                    self.victim_policy == "idleness"
+                    and victim.idleness(now) > candidate_idleness)
+                if not (natural_mori_swap or fairness_override):
+                    continue
+                selected.append((pid, victim))
+                if fairness_override and not natural_mori_swap:
+                    fairness_overrides.add(pid)
+                projected += (
+                    backend.counted_resume_weight(victim, now)
+                    + BUFFER_PER_PROGRAM)
+                if projected >= required_tokens:
+                    return backend, selected, fairness_overrides
+        return None
+
     def _demote_to_fit(
         self, candidate: Program, required_tokens: int, now: float,
-        backends: List[BackendState],
+        backends: List[BackendState], *, ready_wait: float = 0.0,
     ) -> Optional[BackendState]:
         """MORI swap: make room for a request-ready candidate by pausing
         ACTING residents strictly more idle than it (most idle first).
 
-        Called only by _find_placement, under the idleness victim policy —
-        the eligibility rule is inherently ι-based; under the size policy
-        decay is the paper's mechanism. The caller restricts `backends`: a
+        Normally the MORI eligibility rule admits only residents that are
+        more idle than the candidate. With ready-wait fairness enabled, a
+        candidate that has waited one complete half-life may use the whole
+        existing victim order. The absolute threshold is deliberately
+        independent of resident/queue population. This also gives the TA
+        size policy a fairness escape without changing its default
+        decay-only behavior. The caller restricts `backends`: a
         CPU-tier candidate may only swap on its origin (replica affinity,
         MORI §4.3.1), while waiting/new candidates may swap anywhere. The
         caller has already removed the candidate from the paused pool, so
@@ -1815,45 +2261,43 @@ class MultiBackendRouter:
         demotion). Returns the backend that now fits the candidate, or None
         (having demoted nothing) if no backend can free enough.
         """
-        from ..backend.state import BUFFER_PER_PROGRAM
-
         candidate_idleness = candidate.idleness(now)
-        for backend in sorted(backends, key=self._resume_capacity, reverse=True):
-            victims = [
-                (pid, s) for pid, s in self.programs.items()
-                if s.backend_url == backend.url
-                and s.status == ProgramStatus.ACTING
-                and s.in_flight == 0
-                and s.waiters == 0
-                and s.idleness(now) > candidate_idleness
-            ]
-            if not victims:
-                continue
-            victims.sort(key=lambda x: (-x[1].idleness(now), x[1].total_tokens))
-            # Feasibility check before touching anything, in the same units
-            # the resume capacity uses — a decayed victim frees less counted
-            # weight than its raw tokens, and with decay off an ACTING
-            # victim frees only its tool_coefficient-weighted share — so we
-            # never demote without placing.
-            reclaimable = sum(
-                backend.counted_resume_weight(victim, now) + BUFFER_PER_PROGRAM
-                for _, victim in victims)
-            if self._resume_capacity(backend) + reclaimable < required_tokens:
-                continue
-            for pid, victim in victims:
-                if self._resume_capacity(backend) >= required_tokens:
-                    break
-                self._pause_program(pid, victim)
+        plan = self._plan_demotions(
+            candidate, required_tokens, now, backends,
+            ready_wait=ready_wait)
+        if plan is None:
+            return None
+        backend, victims, fairness_overrides = plan
+        for pid, victim in victims:
+            self._pause_program(pid, victim)
+            if pid in fairness_overrides:
+                logger.info(
+                    f"Fairness swapped out program {pid} for ready "
+                    f"program {candidate.program_id} after "
+                    f"{ready_wait:.3f}s wait")
+            else:
                 logger.info(
                     f"Swapped out idle program {pid} (idleness="
                     f"{victim.idleness(now):.3f}) for ready program "
-                    f"{candidate.program_id} (idleness={candidate_idleness:.3f})"
-                )
-            if self._resume_capacity(backend) >= required_tokens:
-                return backend
+                    f"{candidate.program_id} "
+                    f"(idleness={candidate_idleness:.3f})")
+        # Defense in depth: never report a successful swap until the exact
+        # post-demotion ledger, evaluated at the same decay timestamp as the
+        # dry run, can hold the candidate. This should be guaranteed by
+        # _plan_demotions; retaining the check prevents a future accounting
+        # change from turning an optimistic plan into over-admission.
+        if self._resume_capacity(backend, now) >= required_tokens:
+            return backend
+        logger.error(
+            "Swap plan for %s did not free its required capacity",
+            candidate.program_id,
+        )
         return None
 
-    async def _wait_for_resume_or_release(self, program_id: str, state: Program) -> None:
+    async def _wait_for_resume_or_release(
+        self, program_id: str, state: Program,
+        ready_since: Optional[float] = None,
+    ) -> None:
         """Wait for resume; if the waiting client disconnects, release the program.
 
         A cancelled wait with no other live request means nobody will ever
@@ -1863,6 +2307,12 @@ class MultiBackendRouter:
         sibling requests still waiting (or proxying), releasing here would
         tear the program down under them — only the last one out releases.
         """
+        # Ensure the fairness clock exists now that a real request is blocked.
+        # It may already have been seeded at request arrival if weight sync
+        # held the request first. A program may have been PAUSED throughout a
+        # long tool call; that earlier time describes cache value, not denied
+        # service. Sibling waiters retain the first arrival.
+        waiter_key = self._mark_request_ready(program_id, ready_since)
         state.waiters += 1
         # A request-ready entry just joined the queue: let the very next
         # ordered pass place it (or whatever the gate held it behind) now,
@@ -1895,6 +2345,7 @@ class MultiBackendRouter:
             raise
         finally:
             state.waiters -= 1
+            self._unmark_request_ready(program_id, waiter_key)
         state.last_activity = time.time()
         # Reasoning starts now, not at arrival: queue wait is excluded
         # from the idleness signal.
@@ -1930,6 +2381,13 @@ class MultiBackendRouter:
         acting = sum(1 for p in self.programs.values() if p.status == ProgramStatus.ACTING)
         paused = len(self.global_waiting_queue)
         marked = sum(1 for p in self.programs.values() if p.marked_for_pause)
+        ready_waits = [
+            self._ready_wait_seconds(info)
+            for pid, info in self.global_waiting_queue.items()
+            if info.ready_since is not None
+            and (state := self.programs.get(pid)) is not None
+            and state.status == ProgramStatus.REASONING
+        ]
         
         # Per-backend stats
         paused_counts = self.get_paused_counts_by_backend()
@@ -1951,6 +2409,8 @@ class MultiBackendRouter:
             "acting": acting,
             "paused": paused,
             "marked_for_pause": marked,
+            "ready_waiters": len(ready_waits),
+            "oldest_ready_wait_s": max(ready_waits, default=0.0),
             "per_backend": per_backend,
         }
 

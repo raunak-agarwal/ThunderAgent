@@ -306,6 +306,11 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
                 "state": state.state.value,
                 "idleness": round(state.idleness(), 4),
             }
+            paused_info = ta_router.global_waiting_queue.get(pid)
+            if paused_info is not None:
+                program_data["tier"] = paused_info.tier
+                program_data["ready_wait_s"] = round(
+                    ta_router._ready_wait_seconds(paused_info), 3)
             # Include profile data if available
             if state.profile:
                 program_data["profile"] = state.profile.to_dict()
@@ -347,6 +352,9 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             "reasoning_count": stats["reasoning"],
             "acting_count": stats["acting"],
             "paused_count": stats["paused"],
+            "ready_fairness_halflife": ta_router.ready_fairness_halflife,
+            "ready_waiters": stats["ready_waiters"],
+            "oldest_ready_wait_s": round(stats["oldest_ready_wait_s"], 3),
             "per_backend": stats["per_backend"],
             # Read-only mirror of the weight-sync drain counter: the only
             # other place it is visible is the /weight_sync/begin response,
@@ -452,6 +460,7 @@ def _create_router() -> MultiBackendRouter:
         program_lease_seconds=config.program_lease_seconds,
         victim_policy=config.victim_policy,
         cpu_cache_tokens=config.cpu_cache_tokens,
+        ready_fairness_halflife=config.ready_fairness_halflife,
     )
 
 

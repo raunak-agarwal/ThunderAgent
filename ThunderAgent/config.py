@@ -61,6 +61,11 @@ class Config:
     #   "idleness" — most idle first on pause, least idle first on resume
     #                (MORI-style, arXiv:2606.00866; router-side half only)
     victim_policy: str = "size"
+    # Optional continuous fairness overlay for request-ready programs waiting
+    # on admission. Every H seconds halves the current TA/MORI service cost;
+    # tool time does not count. Zero disables the overlay and preserves the
+    # paper policies.
+    ready_fairness_halflife: float = 0.0
     # Auto-release programs after this many seconds without any request/response
     # activity (idle lease). Covers clients that never call /programs/release.
     # 0 (default) disables: programs persist until released, so legitimate

@@ -257,7 +257,9 @@ class BackendState:
             return program.total_tokens * (2.0 ** (-t / self.acting_token_halflife))
         return program.total_tokens * self.tool_coefficient
 
-    def remaining_capacity_with_decay(self) -> int:
+    def remaining_capacity_with_decay(
+        self, now: Optional[float] = None,
+    ) -> int:
         """Remaining capacity with exponential decay on acting tokens.
 
         Each ACTING program's tokens are weighted by 2^(-t/halflife), where t
@@ -268,7 +270,8 @@ class BackendState:
         """
         if not self.cache_config:
             return float('inf')
-        now = time.time()
+        if now is None:
+            now = time.time()
         acting_decayed = 0.0
         for p in self._programs.values():
             if p.status == ProgramStatus.ACTING:

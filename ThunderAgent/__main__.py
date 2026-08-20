@@ -55,6 +55,8 @@ def main() -> int:
                         help="Pause/resume ordering: 'size' = smallest context first "
                              "(ThunderAgent paper), 'idleness' = most idle first on pause, "
                              "least idle first on resume (MORI-style)")
+    parser.add_argument("--ready-fairness-halflife", type=float, default=0.0,
+                        help="Continuous ready-wait aging in seconds; 0 disables it")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -82,6 +84,7 @@ def main() -> int:
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
+        ready_fairness_halflife=args.ready_fairness_halflife,
     )
     set_config(config)
     

@@ -132,7 +132,7 @@ Admission follows MORI §4.3.1's rule — a demotion goes "to the CPU queue if C
 
 Only **request-ready** programs are resumed — programs with a pending request (status REASONING, set before queueing). A scheduler-paused ACTING program has no request to serve; promoting it would place idle KV straight back under the raw-capacity demotion pass (resume/pause churn every tick). It comes back when its next request arrives, or the idle lease collects it.
 
-Candidates are promoted one at a time, in priority order:
+Without the optional fairness overlay, candidates use this priority:
 
 1. **CPU-tier request-ready** -- KV still warm on the origin node
 2. **Waiting-tier request-ready** -- returning discarded programs
@@ -144,7 +144,40 @@ Waiting-tier and new candidates place cross-replica onto the backend with the **
 
 **Fast admission (between ticks):** a new program is admitted directly to a backend only if no queued *request-ready* program has a placement claim on it, using the same placement domain the scheduler uses (work conservation — the fast path and the tick must agree on feasibility). A CPU-tier entry claims only its origin: it may legitimately wait there for many ticks and must not tax unrelated new sessions a scheduler tick of TTFT when another replica has room. A waiting-tier or new ready entry places most-free, so it claims every backend. Parked ACTING entries (no pending request) claim nothing. When the gate does hold an arrival — e.g. behind a waiting-tier candidate that currently fits nowhere — enqueueing it **wakes the scheduler immediately**, and the ordered pass arbitrates: the elder is considered first and skipped only if presently unplaceable, then the newcomer is placed. The gate therefore costs one pass, never the tick interval, and never changes the outcome the tick would have produced.
 
-**Swap (demote-to-fit, `idleness` policy only):** a request-ready candidate that fits nowhere may displace ACTING residents that are *strictly more idle* than itself (most idle first; residents with a request in flight are never victims). Without this, an exactly-full backend never frees itself for ready work — demotion alone only triggers on overflow. Strictness makes the swap thrash-free: the displaced program is paused-ACTING, hence not request-ready, so it cannot displace its displacer. CPU-tier candidates swap only on their origin (affinity); waiting/new candidates may swap anywhere. The candidate leaves the paused pool before victims are admitted, so its own CPU reservation never counts against the DRAM budget its swap victim is judged by. Under the `size` policy the swap is disabled — its eligibility rule is inherently idleness-based, and acting-token decay is the paper's mechanism for full backends there.
+**Swap (demote-to-fit):** under the `idleness` policy, a request-ready candidate that fits nowhere may displace ACTING residents that are *strictly more idle* than itself (most idle first; residents with a request in flight are never victims). Without this, an exactly-full backend never frees itself for ready work — demotion alone only triggers on overflow. Strictness makes the ordinary MORI swap thrash-free: the displaced program is paused-ACTING, hence not request-ready, so it cannot turn around and displace its displacer. CPU-tier candidates swap only on their origin (affinity); waiting/new candidates may swap anywhere. The candidate leaves the paused pool before victims are admitted, so its own CPU reservation never counts against the DRAM budget its swap victim is judged by. Under the `size` policy, ordinary swaps remain disabled and acting-token decay is the paper's mechanism. The optional fairness overlay below adds a separate, time-based escape for either policy.
+
+### Ready-Wait Fairness
+
+`--ready-fairness-halflife H` is an optional service-aging overlay for both
+ThunderAgent and MORI-style scheduling. It is off by default. It uses a
+second clock that starts only when the next request is ready but blocked at
+the router; tool execution earns no service priority. A weight-sync hold does
+count, because the request has already arrived.
+
+The existing policy becomes a bounded cost. CPU, waiting, and new tiers have
+base costs 1, 2, and 4. Within each tier, TA adds the program's context
+footprint normalized by replica capacity; MORI adds idleness. Both additions
+are in `[0, 1]`. The scheduler compares:
+
+```
+effective_cost = base_cost * 2^(-ready_wait / H)   # lower runs first
+```
+
+Thus every H seconds halves a request's cost. One half-life can overcome one
+complete within-tier preference or one tier boundary, and the meaning of H
+does not change with queue length. Equal waits preserve the original policy.
+Directly placeable winners are still batch-packed largest-first across
+replicas. If a higher-ranked request needs a swap, that swap is attempted
+before lower-ranked direct work. Once a request has waited H, either policy
+may reclaim enough otherwise-safe ACTING caches to place it, using the
+original victim order. REASONING, in-flight, and request-ready residents are
+never displaced.
+
+This is aging, not a hard deadline. There is deliberately no persistent
+capacity reservation in this version: if a large request cannot fit because
+all capacity is serving REASONING work, smaller work may continue. Monitor
+`ready_wait_s` in `GET /programs`; the existing 30-minute force-resume remains
+the final liveness escape.
 
 ### Acting Token Decay
 

@@ -92,6 +92,24 @@ SGLang v0.5.10's HiCache (+500 LoC). No public code release as of Aug 2026.
 | Dead programs      | decay + lease / explicit release      | ι → 1, sinks out naturally                |
 | Headline result    | 1.5–3.6× over vLLM/Continuum          | +20–71% throughput, −18–43% TTFT over ThunderAgent+uncoordinated offloading at 80 concurrent programs **per DP replica** (replayed Claude Code traces on SWE-bench Pro) |
 
+## Hybrid and fairness modes in this repo
+
+`mori_serve.py --use-acting-token-decay` is a hybrid, not a third paper
+algorithm. ThunderAgent's decay supplies an optimistic resume-capacity
+ledger; MORI's idleness chooses resume order, pause victims, and swaps; the
+modeled CPU tier still supplies affinity and priority. A request may therefore
+enter on decayed capacity and then cause raw overflow that is repaired with
+MORI victim ordering. The same tool gap makes a context both cheap in the TA
+ledger and highly idle to MORI, so this combination can be more aggressive
+than either policy alone.
+
+`--ready-fairness-halflife H` is independent of that choice. It adds a
+request-ready service clock to either TA or MORI: every H seconds of router
+wait halves admission cost, while tool time earns no priority. After H, an
+unplaceable request may replace safe ACTING state using the selected policy's
+normal victim order. This is a repo extension for tail latency, not part of
+either paper, and it does not reserve capacity or promise a fixed wait bound.
+
 ## Status in this repo
 
 **Implemented (router-side MORI):** each program tracks its last 5 steps as
@@ -166,9 +184,9 @@ a cache hit to a currently counted resident, so any nonzero credit can
 over-admit; introducing one soundly needs engine-side contributor
 attribution. Pause never touches KV here (the engine's own LRU evicts
 quiet programs' blocks), where the paper's Pause "releases its KV cache
-for preemption" (§4.3.1). The swap exists only under `--victim-policy
-idleness` (under `size`, acting-token decay is the ThunderAgent paper's
-mechanism). Selection also skips a candidate that exceeds the *current*
+for preemption" (§4.3.1). The paper-shaped swap exists under
+`--victim-policy idleness`; the optional fairness overlay adds a separate
+time-based escape to either policy. Selection also skips a candidate that exceeds the *current*
 free aggregate without reserving for it, so under sustained small arrivals
 a large returner can wait until the timeout below — work-conservation
 chosen over strict priority. And the 30-minute queue-wait timeout still

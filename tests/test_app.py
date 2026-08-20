@@ -3,6 +3,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -430,13 +431,14 @@ def test_cli_import_order_honors_set_config():
         "from ThunderAgent.config import Config, set_config\n"
         "set_config(Config(backends=['http://flagged:9'], router_mode='default',\n"
         "                  program_lease_seconds=42.0, victim_policy='idleness',\n"
-        "                  cpu_cache_tokens=7777))\n"
+        "                  cpu_cache_tokens=7777, ready_fairness_halflife=15.0))\n"
         "from ThunderAgent.app import router\n"
         "assert list(router.backends) == ['http://flagged:9'], list(router.backends)\n"
         "assert router.scheduling_enabled is False\n"
         "assert router.program_lease_seconds == 42.0\n"
         "assert router.victim_policy == 'idleness'\n"
         "assert router.cpu_cache_tokens == 7777\n"
+        "assert router.ready_fairness_halflife == 15.0\n"
     )
     repo_root = Path(__file__).resolve().parent.parent
     proc = subprocess.run([sys.executable, "-c", code], cwd=repo_root,
@@ -467,7 +469,7 @@ def test_release_endpoint_removes_program():
     run(body())
 
 
-def test_health_reports_requests_in_flight():
+def test_health_reports_requests_in_flight_and_ready_wait():
     """/health mirrors the weight-sync drain counter read-only: the only
     other place it appears is the /weight_sync/begin response, which is not
     a passive probe (it closes admission) — a canary needs to watch the
@@ -479,9 +481,23 @@ def test_health_reports_requests_in_flight():
         app, router = make_app(handler)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            assert (await client.get("/health")).json()["requests_in_flight"] == 0
+            initial = (await client.get("/health")).json()
+            assert initial["requests_in_flight"] == 0
+            assert initial["ready_waiters"] == 0
+            assert initial["oldest_ready_wait_s"] == 0.0
             router.requests_in_flight = 2
             assert (await client.get("/health")).json()["requests_in_flight"] == 2
+
+            state = router.get_or_create_program("queued")
+            state.state = ProgramState.PAUSED
+            state.status = ProgramStatus.REASONING
+            state.waiting_event = asyncio.Event()
+            router._add_to_global_waiting_queue_sync("queued", state)
+            router.global_waiting_queue["queued"].ready_since = (
+                time.monotonic() - 0.05)
+            health = (await client.get("/health")).json()
+            assert health["ready_waiters"] == 1
+            assert health["oldest_ready_wait_s"] >= 0.05
         await router.client.aclose()
     run(body())
 

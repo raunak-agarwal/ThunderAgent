@@ -50,6 +50,10 @@ def main() -> int:
     ap.add_argument("--victim-policy", default="size", choices=["size", "idleness"],
                     help="'size' = smallest context first (paper), 'idleness' = MORI-style "
                          "most-idle-first pause / least-idle-first resume")
+    ap.add_argument("--ready-fairness-halflife", type=float, default=0.0,
+                    help="Half-life in seconds for a ready request's TA/MORI "
+                         "waiting cost. Tool time does not count; 0 disables "
+                         "fairness aging (default)")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
                     help="Auto-release programs idle for this long (0 disables). "
                          "Deliberately ON here (the stock CLI defaults to 0): our "
@@ -96,6 +100,7 @@ def main() -> int:
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
+        ready_fairness_halflife=args.ready_fairness_halflife,
     )
     set_config(cfg)
 
@@ -116,6 +121,7 @@ def main() -> int:
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
+        ready_fairness_halflife=args.ready_fairness_halflife,
         # router.start() now also fails closed without a capacity reading in
         # tr mode; keep --no-require-capacity working as the escape hatch.
         require_capacity=args.require_capacity,
@@ -149,6 +155,7 @@ def main() -> int:
               f"halflife={router.acting_token_halflife:.1f}s "
               f"lease={args.program_lease_seconds:.0f}s "
               f"cpu_cache_tokens={args.cpu_cache_tokens} "
+              f"ready_fairness_halflife={args.ready_fairness_halflife:.1f}s "
               f"acting_token_weight={args.acting_token_weight} profile={args.profile}", flush=True)
         try:
             yield

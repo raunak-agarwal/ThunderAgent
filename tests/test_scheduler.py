@@ -954,6 +954,469 @@ def test_cpu_tier_ready_promoted_before_waiting_ready():
     run(body())
 
 
+def test_ready_fairness_clock_starts_at_request_not_pause():
+    """Tool time describes cache value, not denied service.  A program may
+    remain paused/ACTING for a long time without earning fairness debt."""
+    async def body():
+        router = make_router(ready_fairness_halflife=10.0)
+        add_paused_program(router, "p", tokens=100, step_count=3,
+                           status=ProgramStatus.ACTING)
+        info = router.global_waiting_queue["p"]
+        info.paused_at -= 10_000
+
+        assert info.ready_since is None
+        assert router._ready_wait_seconds(info) == 0.0
+
+        router._mark_request_ready("p")
+        first = info.ready_since
+        assert first is not None
+        # A sibling waiter shares the first arrival; it cannot erase debt.
+        router._mark_request_ready("p")
+        assert info.ready_since == first
+        await router.client.aclose()
+    run(body())
+
+
+def test_cancelled_oldest_sibling_does_not_age_fresh_waiter():
+    """Fairness age belongs to live requests. If the oldest sibling leaves,
+    its timestamp must not let a newly arrived sibling force an early swap."""
+    async def body():
+        router = make_router(
+            capacity=1_000,
+            victim_policy="size",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0,
+        )
+        resident = add_program(
+            router, "resident", tokens=900,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0", acting_age=30.0)
+        candidate = add_paused_program(
+            router, "candidate", tokens=700, step_count=3,
+            status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        old = asyncio.create_task(router._wait_for_resume_or_release(
+            "candidate", candidate, ready_since=now - 10.1))
+        fresh = asyncio.create_task(router._wait_for_resume_or_release(
+            "candidate", candidate, ready_since=now))
+        await asyncio.sleep(0)
+        assert candidate.waiters == 2
+        assert router._ready_wait_seconds(
+            router.global_waiting_queue["candidate"]) >= 10.0
+
+        old.cancel()
+        await asyncio.gather(old, return_exceptions=True)
+
+        info = router.global_waiting_queue["candidate"]
+        assert candidate.waiters == 1
+        assert router._ready_wait_seconds(info) < 1.0
+        await router._greedy_resume()
+        assert candidate.state == ProgramState.PAUSED
+        assert resident.state == ProgramState.ACTIVE
+
+        fresh.cancel()
+        await asyncio.gather(fresh, return_exceptions=True)
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_counts_weight_sync_hold_from_request_arrival():
+    """A request held at the entry barrier is already denied service.  Its
+    fairness clock must not start from zero only after a long sync ends."""
+    async def body():
+        router = make_router(capacity=100, ready_fairness_halflife=0.05)
+        p = add_paused_program(router, "p", tokens=100, step_count=3,
+                               status=ProgramStatus.ACTING)
+        await router.begin_weight_sync()
+        task = asyncio.create_task(
+            router.update_program_before_request("p", p, PAYLOAD))
+        await asyncio.sleep(0.08)
+
+        info = router.global_waiting_queue["p"]
+        assert info.ready_since is not None
+        assert router._ready_wait_seconds(info) >= 0.05
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await router.end_weight_sync()
+        await router.client.aclose()
+    run(body())
+
+
+def test_new_queued_program_inherits_prequeue_weight_sync_wait():
+    """A new program has no PausedInfo while it is at the entry barrier;
+    queue creation must still retain the original monotonic arrival."""
+    async def body():
+        router = make_router(capacity=100, ready_fairness_halflife=0.05)
+        await router.begin_weight_sync()
+        p = router.get_or_create_program("new")
+        task = asyncio.create_task(
+            router.update_program_before_request("new", p, PAYLOAD))
+        await asyncio.sleep(0.08)
+        assert "new" not in router.global_waiting_queue
+
+        await router.end_weight_sync()
+        await asyncio.sleep(0.02)
+        info = router.global_waiting_queue["new"]
+        assert router._ready_wait_seconds(info) >= 0.08
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_large_old_request_beats_small_fresh_request():
+    """The age overlay can reverse TA's smallest-context-first base order."""
+    async def body():
+        router = make_router(capacity=700, victim_policy="size",
+                             ready_fairness_halflife=10.0)
+        large = add_paused_program(router, "large", tokens=500, step_count=3,
+                                   status=ProgramStatus.REASONING)
+        small = add_paused_program(router, "small", tokens=100, step_count=3,
+                                   status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        router.global_waiting_queue["large"].ready_since = now - 20.0
+        router.global_waiting_queue["small"].ready_since = now
+
+        await router._greedy_resume()
+
+        assert large.state == ProgramState.ACTIVE
+        assert small.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_keeps_batch_packing_across_replicas():
+    """Turning on fairness must not replace the batch planner with greedy
+    priority-order placement when aging has not changed the winner set."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_000,
+                             victim_policy="size",
+                             ready_fairness_halflife=10.0)
+        sizes = {"p200": 100, "p300": 200, "p700": 600, "p800": 700}
+        now = time.monotonic()
+        for pid, tokens in sizes.items():
+            add_paused_program(router, pid, tokens=tokens, step_count=2,
+                               status=ProgramStatus.REASONING)
+            router.global_waiting_queue[pid].ready_since = now
+
+        await router._greedy_resume()
+
+        for pid in sizes:
+            assert router.programs[pid].state == ProgramState.ACTIVE, pid
+        await router.client.aclose()
+    run(body())
+
+
+def test_unswappable_fair_candidate_does_not_split_direct_packing_batch():
+    """A blocked middle candidate should be skipped without fragmenting the
+    higher/lower direct candidates into separately committed plans."""
+    async def body():
+        router = make_router(num_backends=2, capacity=1_500,
+                             victim_policy="size",
+                             use_acting_token_decay=False,
+                             ready_fairness_halflife=10.0)
+        for index in range(2):
+            add_program(router, f"resident-{index}", tokens=400,
+                        status=ProgramStatus.REASONING,
+                        backend_url=f"http://backend{index}")
+
+        requirements = {
+            "p200": 100,
+            "blocked1100": 1_000,
+            "p300": 200,
+            "p600": 500,
+            "p800": 700,
+        }
+        now = time.monotonic()
+        for pid, tokens in requirements.items():
+            add_paused_program(router, pid, tokens=tokens, step_count=3,
+                               status=ProgramStatus.REASONING)
+            router.global_waiting_queue[pid].ready_since = now
+        # Fixed-cost fairness places this just behind p200 and before p300.
+        router.global_waiting_queue["blocked1100"].ready_since = now - 6.0
+
+        base = [(router.programs[pid], router.global_waiting_queue[pid])
+                for pid in ("p200", "p300", "p600", "p800", "blocked1100")]
+        assert [state.program_id for state, _ in router._fair_ready_order(
+            base, now=now)] == [
+                "p200", "blocked1100", "p300", "p600", "p800"]
+
+        await router._greedy_resume()
+
+        for pid in ("p200", "p300", "p600", "p800"):
+            assert router.programs[pid].state == ProgramState.ACTIVE, pid
+        assert router.programs["blocked1100"].state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_old_idle_request_beats_fresh_busy_request():
+    """The age overlay can reverse MORI's least-idle-first base order."""
+    async def body():
+        router = make_router(capacity=700, victim_policy="idleness",
+                             ready_fairness_halflife=10.0)
+        idle = add_paused_program(router, "idle", tokens=500, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        busy = add_paused_program(router, "busy", tokens=100, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        idle.step_windows.append([1.0, 10.0])
+        busy.step_windows.append([10.0, 1.0])
+        now = time.monotonic()
+        router.global_waiting_queue["idle"].ready_since = now - 20.0
+        router.global_waiting_queue["busy"].ready_since = now
+
+        await router._greedy_resume()
+
+        assert idle.state == ProgramState.ACTIVE
+        assert busy.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_can_cross_cpu_tier_priority():
+    """A sufficiently old cold returner must not lose forever to a stream of
+    fresh CPU-tier returners.  Placement still preserves CPU affinity."""
+    async def body():
+        router = make_router(capacity=300, ready_fairness_halflife=10.0)
+        cold = add_paused_program(router, "cold", tokens=100, step_count=3,
+                                  status=ProgramStatus.REASONING)
+        warm = add_paused_program(router, "warm", tokens=100, step_count=3,
+                                  status=ProgramStatus.REASONING,
+                                  origin_backend="http://backend0")
+        now = time.monotonic()
+        router.global_waiting_queue["cold"].ready_since = now - 20.0
+        router.global_waiting_queue["warm"].ready_since = now
+
+        await router._greedy_resume()
+
+        assert cold.state == ProgramState.ACTIVE
+        assert warm.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_has_no_persistent_capacity_reservation():
+    """V1 remains work-conserving: when no safe ACTING state can be reclaimed,
+    an old large request does not stop a smaller request using current room."""
+    async def body():
+        router = make_router(capacity=1_000, ready_fairness_halflife=10.0)
+        add_program(router, "resident", tokens=600,
+                    status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        large = add_paused_program(router, "large", tokens=500, step_count=3,
+                                   status=ProgramStatus.REASONING)
+        small = add_paused_program(router, "small", tokens=100, step_count=3,
+                                   status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        router.global_waiting_queue["large"].ready_since = now - 30.0
+        router.global_waiting_queue["small"].ready_since = now
+
+        await router._greedy_resume()
+
+        assert large.state == ProgramState.PAUSED
+        assert small.state == ProgramState.ACTIVE
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_can_override_mori_swap_after_halflife():
+    """A ready user eventually receives service even when every resident is
+    historically busier.  Only safe ACTING state is displaced."""
+    async def body():
+        router = make_router(capacity=1_000, victim_policy="idleness",
+                             use_acting_token_decay=False,
+                             ready_fairness_halflife=10.0)
+        resident = add_program(router, "resident", tokens=900,
+                               status=ProgramStatus.ACTING,
+                               backend_url="http://backend0", acting_age=0.1)
+        resident.step_windows.append([10.0, 0.1])
+        waiting = add_paused_program(router, "waiting", tokens=700, step_count=3,
+                                     status=ProgramStatus.REASONING)
+        waiting.step_windows.append([1.0, 10.0])
+        router.global_waiting_queue["waiting"].ready_since = (
+            time.monotonic() - 20.0)
+
+        await router._greedy_resume()
+
+        assert waiting.state == ProgramState.ACTIVE
+        assert resident.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_gives_size_policy_a_safe_swap_escape():
+    """TA normally relies on decay and has no swap.  The optional fairness
+    overlay may reclaim only idle/no-waiter/no-in-flight ACTING state once a
+    request has accumulated enough service debt."""
+    async def body():
+        router = make_router(capacity=1_000, victim_policy="size",
+                             use_acting_token_decay=False,
+                             ready_fairness_halflife=10.0)
+        resident = add_program(router, "resident", tokens=900,
+                               status=ProgramStatus.ACTING,
+                               backend_url="http://backend0", acting_age=30.0)
+        waiting = add_paused_program(router, "waiting", tokens=700, step_count=3,
+                                     status=ProgramStatus.REASONING)
+        router.global_waiting_queue["waiting"].ready_since = (
+            time.monotonic() - 20.0)
+
+        await router._greedy_resume()
+
+        assert waiting.state == ProgramState.ACTIVE
+        assert resident.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_fairness_swap_uses_one_decay_timestamp_for_plan_and_commit():
+    """The free-capacity snapshot and victim reclaim must use the same
+    decay time.  Mixing a newer capacity with older victim weights can plan
+    too few demotions and then over-admit at a tight boundary."""
+    async def body():
+        router = make_router(
+            capacity=1_200,
+            victim_policy="size",
+            use_acting_token_decay=True,
+            acting_token_halflife=1.0,
+            ready_fairness_halflife=1.0,
+        )
+        backend = router.backends["http://backend0"]
+        stale_now = time.time() - 0.1
+        small = add_program(
+            router, "small-victim", tokens=400,
+            status=ProgramStatus.ACTING,
+            backend_url=backend.url)
+        large = add_program(
+            router, "large-victim", tokens=500,
+            status=ProgramStatus.ACTING,
+            backend_url=backend.url)
+        small.acting_since = stale_now
+        large.acting_since = stale_now
+        candidate = add_paused_program(
+            router, "candidate", tokens=550, step_count=3,
+            status=ProgramStatus.REASONING)
+        info = router.global_waiting_queue["candidate"]
+        info.ready_since = time.monotonic() - 1.1
+
+        target = router._find_placement(
+            candidate, info, stale_now, [backend])
+
+        assert target is backend
+        assert small.state == ProgramState.PAUSED
+        assert large.state == ProgramState.PAUSED
+        assert router._resume_capacity(backend, stale_now) >= 650
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_swap_precedes_lower_ranked_direct_fit():
+    """An old request with a valid safe swap must run before a fresh direct
+    fit; admitting the fresh request first destroys the old request's fit."""
+    async def body():
+        router = make_router(capacity=1_000, victim_policy="size",
+                             use_acting_token_decay=False,
+                             ready_fairness_halflife=10.0)
+        resident = add_program(router, "resident", tokens=500,
+                               status=ProgramStatus.ACTING,
+                               backend_url="http://backend0", acting_age=30.0)
+        old = add_paused_program(router, "old", tokens=600, step_count=3,
+                                 status=ProgramStatus.REASONING)
+        fresh = add_paused_program(router, "fresh", tokens=300, step_count=3,
+                                   status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        router.global_waiting_queue["old"].ready_since = now - 10.1
+        router.global_waiting_queue["fresh"].ready_since = now
+
+        await router._greedy_resume()
+
+        assert old.state == ProgramState.ACTIVE
+        assert fresh.state == ProgramState.PAUSED
+        assert resident.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_batch_skip_does_not_hide_higher_ranked_swap():
+    """A candidate skipped by aggregate batch packing still keeps priority
+    over lower-ranked direct work when it has a safe swap after the higher
+    batch prefix.  Every item fits the initial free space individually, so
+    this covers the selection-stage variant of the priority inversion."""
+    async def body():
+        router = make_router(capacity=1_500, victim_policy="size",
+                             use_acting_token_decay=False,
+                             ready_fairness_halflife=10.0)
+        resident = add_program(router, "resident", tokens=500,
+                               status=ProgramStatus.ACTING,
+                               backend_url="http://backend0", acting_age=30.0)
+        higher = add_paused_program(
+            router, "higher", tokens=200, step_count=3,
+            status=ProgramStatus.REASONING)
+        old_large = add_paused_program(
+            router, "old-large", tokens=700, step_count=3,
+            status=ProgramStatus.REASONING)
+        fresh = add_paused_program(
+            router, "fresh", tokens=400, step_count=3,
+            status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        router.global_waiting_queue["higher"].ready_since = now - 20.0
+        router.global_waiting_queue["old-large"].ready_since = now - 11.0
+        router.global_waiting_queue["fresh"].ready_since = now
+
+        base = [(router.programs[pid], router.global_waiting_queue[pid])
+                for pid in ("higher", "old-large", "fresh")]
+        assert [state.program_id for state, _ in router._fair_ready_order(
+            base, now=now)] == ["higher", "old-large", "fresh"]
+
+        await router._greedy_resume()
+
+        assert higher.state == ProgramState.ACTIVE
+        assert old_large.state == ProgramState.ACTIVE
+        assert fresh.state == ProgramState.PAUSED
+        assert resident.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_ready_fairness_eviction_threshold_does_not_shrink_with_population():
+    """H has the same meaning with one or 48 cached programs: queue size
+    must not turn a ten-second eviction threshold into a sub-second one."""
+    async def body():
+        router = make_router(capacity=5_000, victim_policy="size",
+                             use_acting_token_decay=False,
+                             ready_fairness_halflife=10.0)
+        residents = []
+        for index in range(48):
+            residents.append(add_program(
+                router, f"resident-{index}", tokens=0,
+                status=ProgramStatus.ACTING,
+                backend_url="http://backend0", acting_age=30.0))
+        waiting = add_paused_program(
+            router, "waiting", tokens=200, step_count=3,
+            status=ProgramStatus.REASONING)
+        info = router.global_waiting_queue["waiting"]
+        info.ready_since = time.monotonic() - 9.9
+
+        await router._greedy_resume()
+        assert waiting.state == ProgramState.PAUSED
+        assert all(state.state == ProgramState.ACTIVE for state in residents)
+
+        info.ready_since = time.monotonic() - 10.1
+        await router._greedy_resume()
+        assert waiting.state == ProgramState.ACTIVE
+        assert sum(state.state == ProgramState.PAUSED
+                   for state in residents) == 1
+        await router.client.aclose()
+    run(body())
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_ready_fairness_rejects_invalid_halflife(value):
+    with pytest.raises(ValueError, match="ready_fairness_halflife"):
+        make_router(ready_fairness_halflife=value)
+
+
 def test_cpu_admission_denies_newcomer_when_budget_full():
     """MORI §4.3.1: a demoted program enters the CPU tier only if capacity
     permits — residents are never displaced by a newcomer. Admission order
