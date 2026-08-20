@@ -113,6 +113,20 @@ preempted, and unrelated replicas remain usable. This is a repo extension for
 tail latency, not part of either paper, and it does not promise a fixed wait
 bound.
 
+`--ready-output-reserve-tokens R` is an optional safety companion for
+long-context runs. It reserves R additional KV tokens for every live or
+backend-bound pending request, including concurrent siblings, and makes an
+existing resident return through the normal token-capacity queue when that
+headroom does not fit. It is not a request-count cap: the admitted count rises
+or falls with actual context sizes. While siblings overlap under one
+`program_id`, their full prompt estimates are also summed conservatively;
+request-scoped cleanup removes a cancelled sibling's exact contribution.
+This avoids treating independent primary/subagent conversations as one max-sized
+KV blob, at the cost of deliberately ignoring any prefix sharing during the
+overlap. `0` preserves the previous accounting;
+for DeepSWE C48, `4096` is the initial value to test (the earlier runs had
+roughly 2.7--3.5K completion-token p95).
+
 ## Status in this repo
 
 **Implemented (router-side MORI):** each program tracks its last 5 steps as

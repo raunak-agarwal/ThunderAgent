@@ -4,7 +4,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Deque, List, Optional, TYPE_CHECKING
+from typing import Deque, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..profile.state import ProfileState
@@ -54,6 +54,9 @@ class Program:
     # usage, streaming); subtracting the current value instead of this snapshot
     # leaves phantom pledged capacity that suppresses future marking.
     marked_tokens: int = 0
+    # Exact per-request output headroom pledged with marked_tokens. Sibling
+    # counts can change before the mark clears, so this is also snapshotted.
+    marked_headroom_tokens: int = 0
     acting_since: Optional[float] = None  # time.time() when status changed to ACTING
     # Last time this program showed signs of life: request arrival, response
     # completion, or streaming token progress. Used by the idle-lease GC.
@@ -75,11 +78,23 @@ class Program:
     # sibling can still transition this program to ACTING and make its KV a
     # safe drain victim. It still counts as liveness for lease/release logic.
     reservation_waiters: int = 0
-    # Largest backend-reported usage among concurrent branches of the current
-    # step. While siblings are live the reservation only max-folds; when the
-    # last one finishes, total_tokens is assigned max(actual, this peak) so a
-    # purely sequential request gets the exact backend value (which corrects
-    # the char-ratio estimate) without a small branch erasing a big one.
+    # Request-scoped prompt accounting used by the opt-in output-reserve
+    # safety mode. OpenCode can run independent primary/subagent conversations
+    # under one program_id; their live KV footprints are additive, so each
+    # admission keeps its own estimate until that exact request completes or
+    # is cancelled. Keys are opaque objects supplied by the app/router.
+    request_tokens: Dict[object, int] = field(default_factory=dict, repr=False)
+    request_context_lens: Dict[object, int] = field(
+        default_factory=dict, repr=False)
+    # Largest exact usage among siblings that finished while another request
+    # in the overlap group remains live.  Live prompts are summed, but
+    # historical completed turns are max-folded so a continuous primary /
+    # subagent overlap chain cannot make modeled occupancy grow forever.
+    completed_branch_tokens: int = 0
+    # Largest backend-reported usage among concurrent branches in the legacy
+    # (output-reserve disabled) path. The request-scoped safety path above sums
+    # live independent prompts instead; max-folding is retained only so R=0
+    # remains behaviorally identical.
     branch_peak_tokens: int = 0
     # Set when the program is released while a request is still in flight:
     # release cannot cancel the backend-side request, so the KV it holds is

@@ -22,8 +22,9 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 | `--acting-token-halflife` | scheduler interval | Decay half-life in seconds: weight = `2^(-t/halflife)`. `1.0` reproduces the old `2^(-t)`; `thunderagent_serve.py` pins `1.0` for production parity with `main` (see the canary runbook) |
 | `--victim-policy` | `size` | Pause/resume ordering: `size` (smallest context first) or `idleness` (MORI-style, see [Scheduler](Scheduler.md)) |
 | `--ready-fairness-halflife` | `0` (disabled) | Optional service aging for requests waiting at the router. Every H seconds halves the current TA/MORI admission cost; tool time does not count. At H, a blocked request can reserve and progressively drain one feasible backend. See [Scheduler](Scheduler.md#ready-wait-fairness) |
+| `--ready-output-reserve-tokens` | `0` (disabled) | Extra KV-token headroom per live or backend-bound pending request. This gates by token demand, not request count; `4096` is the DeepSWE C48 starting value. |
 | `--program-lease-seconds` | `0` (disabled) | Auto-release programs after this much inactivity. Off by default -- programs persist until released, so long tool/human waits are safe; `thunderagent_serve.py` opts in at 1800s. Works in both router modes; never fires while a request is in flight or queued |
-| `--in-flight-tracking` | always on | DEPRECATED no-op: a program transitions to ACTING only when its last concurrent request finishes, unconditionally (the off state let a still-decoding program be decayed or paused). This fixes only the phase transition -- capacity still tracks the largest branch, not the prefix+suffixes sum, so subagents should use their own `program_id` |
+| `--in-flight-tracking` | always on | DEPRECATED no-op: a program transitions to ACTING only when its last concurrent request finishes, unconditionally (the off state let a still-decoding program be decayed or paused). With output reserve disabled, capacity keeps the historical largest-branch estimate; enabling it conservatively sums overlapping sibling prompts. Distinct `program_id`s remain preferable when clients can provide them. |
 | `--cpu-cache-tokens` | `0` (no CPU tier) | Modeled per-backend CPU DRAM budget **in logical tokens**. Convert node-wide bytes using the aggregate bytes per token across every TP worker that stores a KV shard. On the production GLM-5.2-NVFP4 TP=8 stack, ≈50,784 B/token **per worker** means ≈406,272 B/logical token across the node; 800 GiB therefore holds ≈2.11M tokens, and `2000000` leaves margin. A demotion enters the CPU tier only if it fits, else the waiting tier (MORI §4.3.1's admission rule -- overflow never displaces a CPU resident) and then keeps origin affinity and top resume priority. `0` models no offloading: every demotion is discarded |
 
 ## Router Modes
@@ -71,6 +72,17 @@ leapfrogging, but it does not claim a strict maximum wait: the owner still
 waits for non-preemptible generations to finish, and an oversized request
 that cannot fit a whole replica is never allowed to reserve one. The active
 reservation is visible in `GET /health`.
+
+`--ready-output-reserve-tokens R` protects each admitted prompt from decode
+growth and prevents a group of long-context returners from crossing raw KV
+capacity together. Concurrent requests sharing a program id each consume R;
+their full overlapping prompt estimates are also summed because independent
+primary/subagent conversations have additive KV. This is deliberately
+conservative about shared prefixes and is unwound per request on cancellation
+or completion. Tool-time-only programs do not consume R. Existing returners that cannot fit their
+prospective headroom join the same fairness queue. This remains compatible
+with acting-token decay and imposes no fixed concurrency ceiling. `0` is an
+exact opt-out; use `4096` as the first DeepSWE C48 measurement point.
 
 ## Program Lifecycle Cleanup
 

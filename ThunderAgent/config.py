@@ -66,6 +66,11 @@ class Config:
     # tool time does not count. Zero disables the overlay and preserves the
     # paper policies.
     ready_fairness_halflife: float = 0.0
+    # Optional per-live-request KV headroom in tokens. This protects the
+    # prompt reservation from output growth while a request is decoding and
+    # makes simultaneous long-context returners queue by token demand rather
+    # than by a fixed request-count limit. Zero preserves the old accounting.
+    ready_output_reserve_tokens: int = 0
     # Auto-release programs after this many seconds without any request/response
     # activity (idle lease). Covers clients that never call /programs/release.
     # 0 (default) disables: programs persist until released, so legitimate

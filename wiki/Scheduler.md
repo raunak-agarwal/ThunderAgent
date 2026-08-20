@@ -60,7 +60,8 @@ Where:
 - **reasoning_tokens**: Sum of `total_tokens` across all `REASONING` programs on the backend
 - **acting_tokens**: Sum of `total_tokens` across all `ACTING` programs on the backend
 - **acting_token_weight**: Configurable weight (default 1.0) for acting programs. Lower values assume acting programs' KV cache will be evicted before they return.
-- **buffer**: `BUFFER_PER_PROGRAM (100)` tokens reserved per active program for decode headroom
+- **base buffer**: `BUFFER_PER_PROGRAM (100)` tokens reserved per active program
+- **optional output reserve**: `--ready-output-reserve-tokens R` per live or backend-bound pending request (zero by default)
 
 There is deliberately **no prefix-dedup credit** in the formula — a prefix shared by two programs is counted twice (conservative). The engine's `cached_tokens` attests that dedup happened at one instant, against *whatever* was cached at that moment: another tracked program's KV, a released program's leftover blocks, or an external store (LMCache). It does not prove a currently counted resident still owns the prefix, so subtracting it over-admits — release the source and the recipient's credit keeps "freeing" capacity nobody else is counting; migrate the recipient and the credit follows it to a replica that never held the prefix. (Nor can sharing be inferred from the usage gauge: tracked-minus-resident cannot distinguish deduplication from not-yet-prefilled lag.) Sound credit needs engine-side contributor/refcount attribution; until then, each program's first-request `cached_tokens` is recorded per program (`shared_prefix_tokens`) purely as a diagnostic.
 

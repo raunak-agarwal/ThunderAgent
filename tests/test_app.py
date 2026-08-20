@@ -198,6 +198,58 @@ def test_parallel_requests_transition_only_after_all_complete():
     run(body())
 
 
+def test_parallel_no_usage_responses_keep_request_scoped_estimates():
+    async def body():
+        release = asyncio.Event()
+
+        async def handler(request):
+            await release.wait()
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "ok"}}],
+            })
+
+        router = make_router(
+            capacity=100_000, ready_output_reserve_tokens=100)
+        router.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler))
+        app = FastAPI()
+        register_routes(app, router, Config())
+        transport = httpx.ASGITransport(app=app)
+        payload_a = {
+            "program_id": "p1",
+            "messages": [{"role": "user", "content": "a" * 1_000}],
+        }
+        payload_b = {
+            "program_id": "p1",
+            "messages": [{"role": "user", "content": "b" * 100}],
+        }
+        estimate_a = int(len(json.dumps(payload_a, ensure_ascii=False)) / 5.0)
+        estimate_b = int(len(json.dumps(payload_b, ensure_ascii=False)) / 5.0)
+
+        async with httpx.AsyncClient(
+                transport=transport, base_url="http://test") as client:
+            task_a = asyncio.create_task(client.post(
+                "/v1/chat/completions", json=payload_a))
+            task_b = asyncio.create_task(client.post(
+                "/v1/chat/completions", json=payload_b))
+            await asyncio.sleep(0.05)
+            state = router.programs["p1"]
+            assert state.in_flight == 2
+            assert state.total_tokens == estimate_a + estimate_b
+            release.set()
+            response_a, response_b = await asyncio.gather(task_a, task_b)
+            assert response_a.status_code == response_b.status_code == 200
+
+        # Each missing-usage fallback uses its own request estimate. Using the
+        # shared aggregate for each response would compound it to 2A+B or A+2B.
+        # Once both overlap branches finish, the resident program keeps the
+        # largest authoritative branch rather than summing historical turns.
+        assert state.total_tokens == max(estimate_a, estimate_b)
+        assert not state.request_tokens
+        await router.client.aclose()
+    run(body())
+
+
 def test_parent_and_child_both_generating_shared_id():
     """Parent and child decoding concurrently under one program_id (tracking
     on): the program stays REASONING and its weight tracks the largest live

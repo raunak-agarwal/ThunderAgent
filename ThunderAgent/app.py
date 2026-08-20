@@ -83,6 +83,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         program_id = get_program_id(payload, request.headers)
         program_state = ta_router.get_or_create_program(program_id)
         ready_since = time.monotonic()
+        request_key = object()
         # Stamp arrival liveness NOW, synchronously: admission runs in a
         # child task one event-loop turn from here, and in that turn the
         # lease GC would still see the pre-arrival last_activity — reaping
@@ -111,17 +112,21 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             # Decrement exactly once per request, however many finalization
             # paths fire (stream teardown + cancellation can both land here).
             nonlocal finalized
-            if not finalized:
-                finalized = True
-                program_state.in_flight = max(0, program_state.in_flight - 1)
-                ta_router.requests_in_flight = max(
-                    0, ta_router.requests_in_flight - 1)
+            if finalized:
+                return
+            finalized = True
+            program_state.in_flight = max(0, program_state.in_flight - 1)
+            ta_router.requests_in_flight = max(
+                0, ta_router.requests_in_flight - 1)
             ta_router.update_program_after_request(
                 program_id,
                 program_state,
-                total_tokens if total_tokens is not None else program_state.total_tokens,
+                (total_tokens if total_tokens is not None else
+                 program_state.request_tokens.get(
+                     request_key, program_state.total_tokens)),
                 prompt_tokens or 0,
                 cached_tokens=cached_tokens,
+                request_key=request_key,
             )
             # Profile: record request end with KV cache info
             if program_state.profile:
@@ -147,7 +152,8 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             program_state.in_flight = max(0, program_state.in_flight - 1)
             ta_router.requests_in_flight = max(
                 0, ta_router.requests_in_flight - 1)
-            await ta_router.rollback_abandoned_admission(program_id, program_state)
+            await ta_router.rollback_abandoned_admission(
+                program_id, program_state, request_key=request_key)
 
         async def _client_disconnected() -> None:
             # The body was fully read by request.json(), so the next message
@@ -173,7 +179,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         gate = asyncio.create_task(
             ta_router.admit_request(
                 program_id, program_state, payload,
-                ready_since=ready_since))
+                ready_since=ready_since, request_key=request_key))
         watcher = asyncio.create_task(_client_disconnected())
         try:
             try:
@@ -266,7 +272,8 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
 
         # Callback for streaming token progress updates (every 20 tokens)
         def on_token_progress(delta_tokens: int) -> None:
-            ta_router.update_program_tokens_streaming(program_state, delta_tokens)
+            ta_router.update_program_tokens_streaming(
+                program_state, delta_tokens, request_key=request_key)
 
         # Forward X-Session-ID upstream: SkyRL's inner router keys engine
         # affinity on it — consuming it as the program id without passing it
@@ -358,6 +365,8 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             "acting_count": stats["acting"],
             "paused_count": stats["paused"],
             "ready_fairness_halflife": ta_router.ready_fairness_halflife,
+            "ready_output_reserve_tokens": (
+                ta_router.ready_output_reserve_tokens),
             "capacity_reservation": stats["capacity_reservation"],
             "ready_waiters": stats["ready_waiters"],
             "oldest_ready_wait_s": round(stats["oldest_ready_wait_s"], 3),
@@ -467,6 +476,7 @@ def _create_router() -> MultiBackendRouter:
         victim_policy=config.victim_policy,
         cpu_cache_tokens=config.cpu_cache_tokens,
         ready_fairness_halflife=config.ready_fairness_halflife,
+        ready_output_reserve_tokens=config.ready_output_reserve_tokens,
     )
 
 

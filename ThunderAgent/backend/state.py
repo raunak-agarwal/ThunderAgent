@@ -36,11 +36,13 @@ class BackendState:
         metrics_client: Optional[MetricsClient] = None,
         use_acting_token_decay: bool = False,
         acting_token_halflife: float = 5.0,
+        ready_output_reserve_tokens: int = 0,
     ):
         self.url = url
         self.tool_coefficient = tool_coefficient
         self.use_acting_token_decay = use_acting_token_decay
         self.acting_token_halflife = acting_token_halflife
+        self.ready_output_reserve_tokens = ready_output_reserve_tokens
         
         # Metrics client (handles backend communication and parsing)
         if metrics_client is None:
@@ -133,6 +135,35 @@ class BackendState:
     def active_program_count(self) -> int:
         """Number of active (REASONING + ACTING) programs."""
         return len(self._programs)
+
+    def request_headroom_tokens(self, program: "Program") -> int:
+        """Decode-growth headroom held by one backend-bound program.
+
+        A REASONING program has at least one request about to use the backend.
+        Concurrent branches need one reservation each; ordinary and
+        reservation-gated waiters are included so waking a group cannot create
+        unaccounted demand between placement and the in-flight commit.
+        """
+        if self.ready_output_reserve_tokens <= 0:
+            return 0
+        live_requests = (
+            program.in_flight
+            + program.waiters
+            + program.reservation_waiters
+        )
+        if program.status == ProgramStatus.REASONING:
+            multiplicity = max(1, live_requests)
+        else:
+            # A reservation/headroom-gated sibling deliberately lets the
+            # resident flip ACTING so it can be demoted. The pending request
+            # remains real backend-bound demand during that handoff.
+            multiplicity = live_requests
+        return self.ready_output_reserve_tokens * multiplicity
+
+    @property
+    def request_headroom_tokens_total(self) -> int:
+        return sum(self.request_headroom_tokens(program)
+                   for program in self._programs.values())
     
     @property
     def reasoning_program_count(self) -> int:
@@ -199,7 +230,11 @@ class BackendState:
         tokens = self.active_program_tokens + self.retired_tokens + extra_tokens
         count = self.active_program_count + self.retired_count + extra_count
         buffer = count * BUFFER_PER_PROGRAM
-        required = tokens + buffer
+        request_headroom = (
+            self.request_headroom_tokens_total
+            + extra_count * self.ready_output_reserve_tokens
+        )
+        required = tokens + buffer + request_headroom
         return required <= self.cache_config.total_tokens_capacity
     
     def capacity_overflow(self, include_future_release: bool = False) -> int:
@@ -218,7 +253,8 @@ class BackendState:
         if not self.cache_config:
             return 0
         buffer = (self.active_program_count + self.retired_count) * BUFFER_PER_PROGRAM
-        required = self.active_program_tokens + self.retired_tokens + buffer
+        required = (self.active_program_tokens + self.retired_tokens + buffer
+                    + self.request_headroom_tokens_total)
         if include_future_release:
             required -= self.future_paused_tokens + self.marked_program_count * BUFFER_PER_PROGRAM
         overflow = required - self.cache_config.total_tokens_capacity
@@ -229,7 +265,8 @@ class BackendState:
         if not self.cache_config:
             return float('inf')
         buffer = (self.active_program_count + self.retired_count) * BUFFER_PER_PROGRAM
-        used = self.active_program_tokens + self.retired_tokens + buffer
+        used = (self.active_program_tokens + self.retired_tokens + buffer
+                + self.request_headroom_tokens_total)
         return self.cache_config.total_tokens_capacity - used
 
     def counted_resume_weight(self, program: "Program", now: Optional[float] = None) -> float:
@@ -281,7 +318,7 @@ class BackendState:
         effective_tokens = int(self.reasoning_program_tokens + acting_decayed
                                + self.retired_tokens)
         buffer = (self.active_program_count + self.retired_count) * BUFFER_PER_PROGRAM
-        used = effective_tokens + buffer
+        used = effective_tokens + buffer + self.request_headroom_tokens_total
         return self.cache_config.total_tokens_capacity - used
 
     # -------------------------------------------------------------------------
@@ -347,6 +384,8 @@ class BackendState:
             # existing dashboards reading it don't break on a missing key.
             "shared_tokens": 0,
             "buffer_per_program": BUFFER_PER_PROGRAM,
+            "ready_output_reserve_tokens": self.ready_output_reserve_tokens,
+            "request_headroom_tokens": self.request_headroom_tokens_total,
             "capacity_overflow": self.capacity_overflow(),
         }
         

@@ -111,6 +111,7 @@ class MultiBackendRouter:
         victim_policy: str = "size",
         cpu_cache_tokens: int = 0,
         ready_fairness_halflife: float = 0.0,
+        ready_output_reserve_tokens: int = 0,
         require_capacity: bool = True,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
@@ -128,6 +129,13 @@ class MultiBackendRouter:
         # wait halves the effective cost assigned by the current TA/MORI
         # ordering.  Zero preserves the original scheduler exactly.
         self.ready_fairness_halflife = ready_fairness_halflife
+        if (not isinstance(ready_output_reserve_tokens, int)
+                or isinstance(ready_output_reserve_tokens, bool)
+                or ready_output_reserve_tokens < 0):
+            raise ValueError(
+                "ready_output_reserve_tokens must be an integer >= 0, got "
+                f"{ready_output_reserve_tokens!r}")
+        self.ready_output_reserve_tokens = ready_output_reserve_tokens
         # start() fails closed in tr mode without a KV capacity reading;
         # False is the deliberate, launcher-level escape hatch
         # (thunderagent-serve --no-require-capacity).
@@ -157,6 +165,7 @@ class MultiBackendRouter:
                 metrics_client=metrics_client,
                 use_acting_token_decay=use_acting_token_decay,
                 acting_token_halflife=acting_token_halflife,
+                ready_output_reserve_tokens=ready_output_reserve_tokens,
             )
         
         # All programs (single source of truth)
@@ -538,6 +547,96 @@ class MultiBackendRouter:
             state.reservation_waiters = max(
                 0, state.reservation_waiters - 1)
             self._unmark_request_ready(program_id, key)
+            if (self.ready_output_reserve_tokens > 0
+                    and self.programs.get(program_id) is state):
+                # Dropping this waiter's R can make another queued request fit
+                # immediately. Do not strand it until the maintenance tick.
+                self.kick_scheduler()
+
+    async def _wait_for_output_headroom(
+        self,
+        program_id: str,
+        state: Program,
+        ready_since: float,
+    ) -> bool:
+        """Hold one sibling until its token headroom is genuinely available.
+
+        The waiter is included in ``reservation_waiters`` before testing
+        capacity, so the backend ledger already contains the exact headroom
+        that this request will retain after the waiter becomes in flight.
+        It remains outside ordinary ``waiters`` so a finishing sibling may
+        turn the program ACTING and let the scheduler demote it safely.
+        """
+        key = object()
+        waiter = ReservationGateWaiter(
+            key=key, state=state, ready_since=ready_since)
+        self._reservation_gate_waiters[key] = waiter
+        state.reservation_waiters += 1
+        # Reconcile the newly represented demand, without waking this waiter
+        # before it has even reached its wait below.
+        self._scheduler_wake.set()
+        try:
+            while True:
+                if self._scheduler_stop:
+                    return False
+                if self.programs.get(program_id) is not state:
+                    return False
+                if state.state == ProgramState.PAUSED:
+                    return True
+                backend = self.backends.get(state.backend_url)
+                if backend is None:
+                    return False
+                # This waiter is already part of request_headroom_tokens(),
+                # so non-negative capacity is the commit condition.  If the
+                # last sibling finished while we waited, the shared state is
+                # temporarily ACTING and TA decay makes its own context look
+                # cheap.  Price the pending handoff at its prospective full
+                # REASONING weight before admitting it; otherwise the phase
+                # flip below can create an immediate, unrecoverable overflow.
+                now = time.time()
+                capacity = self._resume_capacity(backend, now)
+                if state.status == ProgramStatus.ACTING:
+                    capacity -= math.ceil(max(
+                        0.0,
+                        state.total_tokens
+                        - backend.counted_resume_weight(state, now),
+                    ))
+                if capacity >= 0:
+                    # The last in-flight sibling may have completed while
+                    # this request was held, temporarily moving the shared
+                    # Program to ACTING so it could be demoted safely.  The
+                    # admitted waiter is backend-bound again: restore the
+                    # non-decaying phase before its in-flight commit.
+                    state.status = ProgramStatus.REASONING
+                    state.acting_since = None
+                    state.reasoning_since = time.time()
+                    state.last_activity = state.reasoning_since
+                    return True
+                if state.in_flight == 0 and state.waiters == 0:
+                    if self._pause_program(program_id, state):
+                        return True
+                waiter.event.clear()
+                await waiter.event.wait()
+                if not self._weight_sync_event.is_set():
+                    await self._await_weight_sync_barrier()
+        except asyncio.CancelledError:
+            if (self.programs.get(program_id) is state
+                    and state.in_flight == 0
+                    and state.waiters == 0
+                    and state.reservation_waiters == 1):
+                await self.release_program(
+                    program_id, expected_state=state)
+            raise
+        finally:
+            self._reservation_gate_waiters.pop(key, None)
+            state.reservation_waiters = max(
+                0, state.reservation_waiters - 1)
+            self._unmark_request_ready(program_id, key)
+            if (self.ready_output_reserve_tokens > 0
+                    and self.programs.get(program_id) is state):
+                # Dropping this waiter's R can make another queued request fit
+                # immediately. Do not strand it until the maintenance tick.
+                self.kick_scheduler()
 
     def _active_capacity_reservation(
         self,
@@ -569,9 +668,7 @@ class MultiBackendRouter:
                 self._clear_capacity_reservation(reservation)
                 return None
             reservation.ready_since = info.ready_since
-            from ..backend.state import BUFFER_PER_PROGRAM
-            reservation.required_tokens = (
-                state.total_tokens + BUFFER_PER_PROGRAM)
+            reservation.required_tokens = self._request_requirement(state)
         elif state.waiters == 0 and state.in_flight == 0:
             # The owner is no longer in either admission stage.
             self._clear_capacity_reservation(reservation)
@@ -607,6 +704,118 @@ class MultiBackendRouter:
             else state.total_tokens
         )
         return int(token_weight) + BUFFER_PER_PROGRAM
+
+    @staticmethod
+    def _pending_request_count(state: Program) -> int:
+        """Requests whose backend handoff a placement must reserve."""
+        return max(
+            1,
+            state.in_flight + state.waiters + state.reservation_waiters,
+        )
+
+    def _sync_request_token_total(self, state: Program) -> None:
+        """Publish live branches plus the largest completed branch.
+
+        Live primary/subagent prompts are additive.  Completed turns are not:
+        a long-running overlap chain can finish many sequential turns while
+        another branch remains live, and summing every historical completion
+        would make the modeled footprint grow without bound.  Retaining the
+        largest completed branch preserves the idle context conservatively
+        without charging the same conversation once per historical turn.
+        """
+        state.total_tokens = (
+            state.completed_branch_tokens + sum(state.request_tokens.values())
+        )
+        info = self.global_waiting_queue.get(state.program_id)
+        if (info is not None
+                and self.programs.get(state.program_id) is state):
+            info.total_tokens = state.total_tokens
+
+    def _record_request_prompt(
+        self,
+        state: Program,
+        request_key: object,
+        estimated_tokens: int,
+        context_len: int,
+    ) -> None:
+        """Reserve one exact live prompt in output-headroom safety mode."""
+        live = state.in_flight + state.waiters + state.reservation_waiters
+        if (live == 0
+                or (state.in_flight == 0
+                    and not state.request_tokens
+                    and state.completed_branch_tokens == 0)):
+            # First request after the previous overlap group drained: its full
+            # prompt supersedes the old single-program context estimate. The
+            # second form covers multiple arrivals held at weight sync: their
+            # waiter counters exist before any prompt is recorded, so they do
+            # not make the old ACTING context a third live branch.
+            state.request_tokens.clear()
+            state.request_context_lens.clear()
+            state.completed_branch_tokens = 0
+        elif not state.request_tokens and state.completed_branch_tokens == 0:
+            # Direct tests/embedders may have created an already-live Program
+            # without a request key. Preserve that existing branch as a
+            # conservative completed/base contribution.
+            state.completed_branch_tokens = state.total_tokens
+        state.request_tokens[request_key] = estimated_tokens
+        state.request_context_lens[request_key] = context_len
+        self._sync_request_token_total(state)
+
+    def _drop_request_prompt(
+        self, state: Program, request_key: Optional[object],
+    ) -> None:
+        """Undo one request that left before reaching/finalizing at backend."""
+        if request_key is None or request_key not in state.request_tokens:
+            return
+        state.request_tokens.pop(request_key, None)
+        state.request_context_lens.pop(request_key, None)
+        if state.request_tokens or state.completed_branch_tokens:
+            self._sync_request_token_total(state)
+        self.kick_scheduler()
+
+    def _complete_request_prompt(
+        self,
+        state: Program,
+        request_key: Optional[object],
+        total_tokens: int,
+    ) -> Optional[int]:
+        """Fold one request's exact usage without losing live siblings."""
+        if request_key is None or request_key not in state.request_tokens:
+            return None
+        context_len = state.request_context_lens.pop(request_key, None)
+        state.request_tokens.pop(request_key, None)
+        state.completed_branch_tokens = max(
+            state.completed_branch_tokens, max(0, total_tokens))
+        if (state.in_flight > 0 or state.waiters > 0
+                or state.reservation_waiters > 0):
+            self._sync_request_token_total(state)
+        else:
+            # All requests in this overlap group have reached a completion
+            # boundary. Keep its largest authoritative branch during tool
+            # time; the next sequential arrival starts a fresh group.
+            state.total_tokens = state.completed_branch_tokens
+            state.completed_branch_tokens = 0
+            state.request_tokens.clear()
+            state.request_context_lens.clear()
+            state.branch_peak_tokens = 0
+        return context_len
+
+    def _request_requirement(self, state: Program) -> int:
+        """Non-decayed tokens needed to place all live/pending siblings."""
+        from ..backend.state import BUFFER_PER_PROGRAM
+
+        return (
+            state.total_tokens
+            + BUFFER_PER_PROGRAM
+            + self.ready_output_reserve_tokens
+            * self._pending_request_count(state)
+        )
+
+    def _estimated_request_requirement(self, estimated_tokens: int) -> int:
+        from ..backend.state import BUFFER_PER_PROGRAM
+
+        return (estimated_tokens + BUFFER_PER_PROGRAM
+                + self.ready_output_reserve_tokens)
 
     def _reservation_blocks_backend(
         self, backend_url: str, state: Optional[Program] = None,
@@ -702,8 +911,6 @@ class MultiBackendRouter:
             backend_url if can assign directly (queue empty + has capacity)
             None if should wait in queue
         """
-        from ..backend.state import BUFFER_PER_PROGRAM
-
         # Fairness gate: only request-ready queued programs block direct
         # admission. Parked ACTING entries (no pending request) can sit in
         # the pool indefinitely and must not tax every new arrival a
@@ -727,7 +934,8 @@ class MultiBackendRouter:
         # Find backend with least active tokens that has capacity for this program
         best_backend = None
         min_tokens = float('inf')
-        required_capacity = estimated_tokens + BUFFER_PER_PROGRAM
+        required_capacity = self._estimated_request_requirement(
+            estimated_tokens)
 
         for backend in self.backends.values():
             if not backend.healthy:
@@ -769,6 +977,7 @@ class MultiBackendRouter:
     async def admit_request(
         self, program_id: str, state: Program, payload: Dict[str, Any],
         *, ready_since: Optional[float] = None,
+        request_key: Optional[object] = None,
     ) -> bool:
         """Admission plus the in-flight commit, atomically.
 
@@ -798,26 +1007,43 @@ class MultiBackendRouter:
             return False
         if ready_since is None:
             ready_since = time.monotonic()
-        ok = await self.update_program_before_request(
-            program_id, state, payload, ready_since=ready_since)
-        if ok:
+        committed = False
+        try:
+            ok = await self.update_program_before_request(
+                program_id, state, payload, ready_since=ready_since,
+                request_key=request_key)
+            if not ok:
+                return False
             # Always counted (the idle lease, concurrent-arrival accounting,
             # and the ACTING-transition barrier rely on it). The router-global
             # counter moves in lockstep but outlives program deletion (release
             # while in flight) — the quiescence poll reads it.
             state.in_flight += 1
             self.requests_in_flight += 1
+            committed = True
+            if self.ready_output_reserve_tokens > 0:
+                backend = self.backends.get(state.backend_url)
+                if backend is not None and backend.remaining_capacity() < 0:
+                    # Acting decay may intentionally admit into raw occupancy
+                    # that can be reclaimed from safe ACTING residents. Repair
+                    # that overflow immediately instead of waiting up to one
+                    # maintenance interval.
+                    self.kick_scheduler()
             reservation = self._capacity_reservation
             if reservation is not None and reservation.state is state:
                 # The owner now has both KV placement and actual backend
                 # service. Reopen its target for normal admissions.
                 self._clear_capacity_reservation(reservation)
                 self.kick_scheduler()
-        return ok
+            return True
+        finally:
+            if not committed and self.ready_output_reserve_tokens > 0:
+                self._drop_request_prompt(state, request_key)
 
     async def update_program_before_request(
         self, program_id: str, state: Program, payload: Dict[str, Any],
         *, ready_since: Optional[float] = None,
+        request_key: Optional[object] = None,
     ) -> bool:
         """Update program state before sending request to vLLM.
         
@@ -915,15 +1141,15 @@ class MultiBackendRouter:
         # Update context_len and estimate total_tokens using char_to_token_ratio
         state.context_len = len(json.dumps(payload, ensure_ascii=False))
         estimated_tokens = int(state.context_len / self.char_to_token_ratio)
-        if (state.in_flight > 0 or state.waiters > 0
-                or state.reservation_waiters > 0):
-            # A sibling request on the same program_id is still live — either
-            # decoding (in_flight) or queued for resume (waiters; it counted
-            # its tokens before blocking, and in_flight only increments after
-            # the queue wait completes) — so never lower the live reservation
-            # (a small sub-request must not shrink the parent's). Still an
-            # underestimate — concurrent branches' unique suffixes are
-            # additive in the KV cache while max() keeps only the largest.
+        if (self.ready_output_reserve_tokens > 0
+                and request_key is not None):
+            self._record_request_prompt(
+                state, request_key, estimated_tokens, state.context_len)
+        elif (state.in_flight > 0 or state.waiters > 0
+              or state.reservation_waiters > 0):
+            # Historical opt-out behavior: a small sibling may not shrink the
+            # shared reservation, but independent branch suffixes are not
+            # summed unless request-scoped safety accounting is enabled.
             state.total_tokens = max(state.total_tokens, estimated_tokens)
         else:
             state.total_tokens = estimated_tokens
@@ -1043,6 +1269,46 @@ class MultiBackendRouter:
             backend = self.backends.get(state.backend_url)
             if backend is None:
                 return False
+
+        if self.ready_output_reserve_tokens > 0:
+            # update_program_before_request has already made this program
+            # REASONING, so the first request's R is already in the backend
+            # ledger. Only a concurrent sibling adds another R at commit.
+            current_headroom = backend.request_headroom_tokens(state)
+            live_requests = (
+                state.in_flight
+                + state.waiters
+                + state.reservation_waiters
+            )
+            committed_headroom = (
+                self.ready_output_reserve_tokens
+                * max(1, live_requests + 1)
+            )
+            incremental_headroom = max(
+                0, committed_headroom - current_headroom)
+            if (self._resume_capacity(backend, time.time())
+                    < incremental_headroom):
+                if (state.in_flight == 0 and state.waiters == 0
+                        and state.reservation_waiters == 0):
+                    if not self._pause_program(program_id, state):
+                        return False
+                else:
+                    if not await self._wait_for_output_headroom(
+                            program_id, state, ready_arrival):
+                        return False
+                if self.programs.get(program_id) is not state:
+                    return False
+                if state.state == ProgramState.PAUSED:
+                    state.status = ProgramStatus.REASONING
+                    state.acting_since = None
+                    await self._wait_for_resume_or_release(
+                        program_id, state, ready_since=ready_arrival)
+                    if self.programs.get(program_id) is not state:
+                        return False
+                # Placement/headroom was granted with this request represented
+                # as a waiter. admit_request increments in_flight in the same
+                # event-loop slice, preserving the reservation atomically.
+                return True
         
         state.status = ProgramStatus.REASONING
         state.acting_since = None
@@ -1051,6 +1317,7 @@ class MultiBackendRouter:
     def update_program_after_request(
         self, program_id: str, state: Program, total_tokens: int, prompt_tokens: int = 0,
         cached_tokens: Optional[int] = None,
+        request_key: Optional[object] = None,
     ) -> None:
         """Update program state after receiving response from vLLM.
 
@@ -1074,6 +1341,14 @@ class MultiBackendRouter:
             self._finalize_retired_reservation(state)
             return
 
+        if (self.ready_output_reserve_tokens > 0
+                and request_key is not None
+                and request_key not in state.request_tokens):
+            # A keyed request owns exactly one accounting entry.  Its absence
+            # means this finalizer already ran (or the admission was rolled
+            # back); replaying it would corrupt a live sibling's aggregate.
+            return
+
         state.last_activity = time.time()
 
         # Record first-request cache hits as a diagnostic (never a capacity
@@ -1085,8 +1360,12 @@ class MultiBackendRouter:
 
         # Update global char_to_token_ratio based on actual prefill
         # ratio = context_len / prompt_tokens (chars per token)
-        if prompt_tokens > 0 and state.context_len > 0:
-            current_ratio = state.context_len / prompt_tokens
+        request_context_len = (
+            state.request_context_lens.get(request_key, state.context_len)
+            if request_key is not None else state.context_len
+        )
+        if prompt_tokens > 0 and request_context_len > 0:
+            current_ratio = request_context_len / prompt_tokens
             if not self._ratio_initialized:
                 # First request: directly assign
                 self.char_to_token_ratio = current_ratio
@@ -1098,8 +1377,12 @@ class MultiBackendRouter:
                 logger.debug(f"Updated char_to_token_ratio={self.char_to_token_ratio:.2f} (sample={current_ratio:.2f})")
         
         # Update total_tokens - token stats are computed from program state.
-        if (state.in_flight > 0 or state.waiters > 0
-                or state.reservation_waiters > 0):
+        if (self.ready_output_reserve_tokens > 0
+                and request_key is not None
+                and request_key in state.request_tokens):
+            self._complete_request_prompt(state, request_key, total_tokens)
+        elif (state.in_flight > 0 or state.waiters > 0
+              or state.reservation_waiters > 0):
             # Sibling requests are still live (decoding or queued): never
             # lower the reservation out from under them. Branches share a
             # prefix so totals are not additive; remember the largest actual
@@ -1124,6 +1407,12 @@ class MultiBackendRouter:
             # sibling (waiters) set status REASONING before blocking, and
             # _greedy_resume only promotes request-ready programs — flipping
             # to ACTING here would strand it until the wait timeout.
+            if self.ready_output_reserve_tokens > 0:
+                # The app decrements in_flight before finalization. Finishing
+                # one sibling therefore releases one R even though the shared
+                # program remains REASONING; wake output-headroom waiters now
+                # instead of making them wait for the maintenance tick.
+                self.kick_scheduler()
             return
 
         # Record the completed reasoning interval for idleness tracking; its
@@ -1138,7 +1427,19 @@ class MultiBackendRouter:
 
         # If marked for pause, pause now (while in ACTING state)
         if state.marked_for_pause:
-            self._clear_mark_and_pause(program_id, state)
+            backend = self.backends.get(state.backend_url)
+            if (self.ready_output_reserve_tokens > 0
+                    and backend is not None
+                    and backend.remaining_capacity() >= 0):
+                # A burst of live-request headroom can require several
+                # future pauses. Other requests may finish first and release
+                # enough headroom before this victim reaches its boundary;
+                # re-check rather than evicting useful KV for a stale pledge.
+                self._clear_pause_mark(state, backend)
+                logger.debug(
+                    "Cancelled stale pause mark for program %s", program_id)
+            else:
+                self._clear_mark_and_pause(program_id, state)
 
         # A finished step can free capacity immediately — the authoritative
         # usage may correct the estimate downward, and a marked program just
@@ -1165,7 +1466,10 @@ class MultiBackendRouter:
         # queued work right now, not at the next tick.
         self.kick_scheduler()
 
-    async def rollback_abandoned_admission(self, program_id: str, state: Program) -> None:
+    async def rollback_abandoned_admission(
+        self, program_id: str, state: Program,
+        request_key: Optional[object] = None,
+    ) -> None:
         """Undo an admission whose request never reached a backend.
 
         The disconnect/cancellation paths between admit_request and
@@ -1188,6 +1492,8 @@ class MultiBackendRouter:
         own finalization funnel owns the phase and the max()-folded totals
         (never lowered while a sibling is live).
         """
+        if self.ready_output_reserve_tokens > 0:
+            self._drop_request_prompt(state, request_key)
         if self.programs.get(program_id) is not state:
             # Released while abandoned: mirror the orphan finalization.
             self._finalize_retired_reservation(state)
@@ -1196,10 +1502,27 @@ class MultiBackendRouter:
                 and state.reservation_waiters == 0):
             await self.release_program(program_id, expected_state=state)
             return
+        if self.ready_output_reserve_tokens > 0:
+            # A request that never reached the backend has no authoritative
+            # usage to fold. Its exact prompt contribution was removed above;
+            # preserve live siblings without copying the old aggregate into
+            # branch_peak_tokens (which would make the abandoned prompt
+            # permanent after the last real sibling finishes).
+            state.last_activity = time.time()
+            if state.in_flight > 0 or state.waiters > 0:
+                state.status = ProgramStatus.REASONING
+                state.acting_since = None
+            elif state.reservation_waiters > 0:
+                self._handoff_cancelled_waiter_to_reserved_siblings(state)
+            self.kick_scheduler()
+            return
         self.update_program_after_request(
             program_id, state, state.total_tokens, 0)
 
-    def update_program_tokens_streaming(self, state: Program, delta_tokens: int) -> None:
+    def update_program_tokens_streaming(
+        self, state: Program, delta_tokens: int,
+        request_key: Optional[object] = None,
+    ) -> None:
         """Update program tokens incrementally during streaming.
         
         Called periodically (e.g., every 20 tokens) during streaming to
@@ -1210,8 +1533,15 @@ class MultiBackendRouter:
             state: The program state
             delta_tokens: Number of new tokens since last update
         """
-        # Just update program's total_tokens - backend stats are computed from program state
-        state.total_tokens += delta_tokens
+        # Keep concurrent primary/subagent streams separate when request-scoped
+        # safety accounting is enabled; otherwise retain the historical shared
+        # counter. The aggregate remains conservative even when prefixes share.
+        if (self.ready_output_reserve_tokens > 0
+                and request_key in state.request_tokens):
+            state.request_tokens[request_key] += delta_tokens
+            self._sync_request_token_total(state)
+        else:
+            state.total_tokens += delta_tokens
         if state.retired_backend is not None:
             # Released mid-flight: the program is unregistered, so this growth
             # is invisible to the capacity sums unless the retired reservation
@@ -1283,7 +1613,10 @@ class MultiBackendRouter:
                     # _finalize_retired_reservation via the app layer's
                     # finalization funnel).
                     state.retired_backend = backend.url
-                    state.retired_tokens = state.total_tokens
+                    state.retired_tokens = (
+                        state.total_tokens
+                        + self.ready_output_reserve_tokens * state.in_flight
+                    )
                     backend.retired_tokens += state.retired_tokens
                     backend.retired_count += 1
                 backend.unregister_program(program_id)
@@ -1291,8 +1624,10 @@ class MultiBackendRouter:
             # Clear mark if was marked (subtract the pledged snapshot, not the
             # possibly-drifted current total)
             if backend and state.marked_for_pause:
-                backend.future_paused_tokens -= state.marked_tokens
+                backend.future_paused_tokens -= (
+                    state.marked_tokens + state.marked_headroom_tokens)
                 state.marked_tokens = 0
+                state.marked_headroom_tokens = 0
                 if backend.future_paused_tokens < 0:
                     backend.future_paused_tokens = 0
                 state.marked_for_pause = False
@@ -1410,8 +1745,6 @@ class MultiBackendRouter:
             return list(base_order)
         if now is None:
             now = time.monotonic()
-        from ..backend.state import BUFFER_PER_PROGRAM
-
         wall_now = time.time()
         scored = []
         for rank, item in enumerate(base_order):
@@ -1427,7 +1760,7 @@ class MultiBackendRouter:
                 policy_cost = 1.0 + min(
                     1.0, max(0.0, state.idleness(wall_now)))
             else:
-                required = state.total_tokens + BUFFER_PER_PROGRAM
+                required = self._request_requirement(state)
                 policy_cost = max(1, required)
             base_cost = (2.0 ** tier) * policy_cost
             wait = self._ready_wait_seconds(info, now)
@@ -1555,9 +1888,14 @@ class MultiBackendRouter:
         # this demotion has already freed.
         if state.marked_for_pause:
             backend.future_paused_tokens = max(
-                0, backend.future_paused_tokens - state.marked_tokens)
+                0,
+                backend.future_paused_tokens
+                - state.marked_tokens
+                - state.marked_headroom_tokens,
+            )
             state.marked_for_pause = False
             state.marked_tokens = 0
+            state.marked_headroom_tokens = 0
         
         # Unregister from backend
         backend.unregister_program(program_id)
@@ -1630,9 +1968,23 @@ class MultiBackendRouter:
         # (authoritative usage, streaming), and the clear must subtract
         # exactly what was added or phantom pledged capacity accumulates.
         state.marked_tokens = state.total_tokens
-        backend.future_paused_tokens += state.marked_tokens
+        state.marked_headroom_tokens = backend.request_headroom_tokens(state)
+        backend.future_paused_tokens += (
+            state.marked_tokens + state.marked_headroom_tokens)
 
         logger.info(f"Marked program {program_id} for pause (tokens={state.marked_tokens}, future_paused={backend.future_paused_tokens})")
+
+    @staticmethod
+    def _clear_pause_mark(state: Program, backend: BackendState) -> None:
+        """Remove exactly the capacity pledge captured when state was marked."""
+        # Clear the mark and subtract exactly the pledged snapshot
+        state.marked_for_pause = False
+        backend.future_paused_tokens -= (
+            state.marked_tokens + state.marked_headroom_tokens)
+        state.marked_tokens = 0
+        state.marked_headroom_tokens = 0
+        if backend.future_paused_tokens < 0:
+            backend.future_paused_tokens = 0
 
     def _clear_mark_and_pause(self, program_id: str, state: Program) -> None:
         """Clear the mark from a program and pause it.
@@ -1642,13 +1994,8 @@ class MultiBackendRouter:
         backend = self.backends.get(state.backend_url)
         if not backend:
             return
-        
-        # Clear the mark and subtract exactly the pledged snapshot
-        state.marked_for_pause = False
-        backend.future_paused_tokens -= state.marked_tokens
-        state.marked_tokens = 0
-        if backend.future_paused_tokens < 0:
-            backend.future_paused_tokens = 0
+
+        self._clear_pause_mark(state, backend)
 
         # Now actually pause the program
         self._pause_program(program_id, state)
@@ -1733,6 +2080,11 @@ class MultiBackendRouter:
         no-op when the loop is not running (default mode).
         """
         self._scheduler_wake.set()
+        # Capacity-headroom waiters are data-plane coroutines, not scheduler
+        # queue entries until their resident program can be demoted. Every
+        # capacity-relevant kick lets them re-check; reservation waiters share
+        # this registry and simply go back to sleep while their owner persists.
+        self._wake_reservation_gate_waiters()
 
     async def _scheduler_loop(self):
         """Event-driven scheduler: wait for kicks, reconcile, repeat.
@@ -1958,12 +2310,10 @@ class MultiBackendRouter:
         if current is not None:
             return current
 
-        from ..backend.state import BUFFER_PER_PROGRAM
-
         wait = self._ready_wait_seconds(info, monotonic_now)
         if wait < self.ready_fairness_halflife:
             return None
-        required = state.total_tokens + BUFFER_PER_PROGRAM
+        required = self._request_requirement(state)
         targets = [
             backend for backend in self._reservation_targets(info, healthy)
             if backend.cache_config is not None
@@ -2025,9 +2375,7 @@ class MultiBackendRouter:
         if (info is None or target is None or state.state != ProgramState.PAUSED):
             return False
 
-        from ..backend.state import BUFFER_PER_PROGRAM
-
-        required = state.total_tokens + BUFFER_PER_PROGRAM
+        required = self._request_requirement(state)
         reservation.required_tokens = required
         # If the currently safe victims are sufficient to finish this pass,
         # remove the CPU-tier owner before demoting them. Its DRAM slot is
@@ -2163,8 +2511,6 @@ class MultiBackendRouter:
                 self._resume_program(state, target_backend=target)
 
             if self.ready_fairness_halflife > 0:
-                from ..backend.state import BUFFER_PER_PROGRAM
-
                 # An origin removed from the configuration cannot still hold
                 # a useful DRAM copy.  Reclassify before ranking/planning so
                 # the candidate may use any healthy backend.  A merely
@@ -2231,7 +2577,7 @@ class MultiBackendRouter:
                     the fairness reservation, but its plan must also leave
                     enough real (non-decayed) capacity for the request.
                     """
-                    required = state.total_tokens + BUFFER_PER_PROGRAM
+                    required = self._request_requirement(state)
                     fitting = [
                         backend for backend in targets
                         if backend.remaining_capacity() >= required
@@ -2314,8 +2660,7 @@ class MultiBackendRouter:
                         for backend in planning_backends
                     }
                     for (state, _), target in plan:
-                        shadow[target.url] -= (
-                            state.total_tokens + BUFFER_PER_PROGRAM)
+                        shadow[target.url] -= self._request_requirement(state)
                     return shadow
 
                 # Keep one fair-order batch whose complete affinity-aware
@@ -2339,7 +2684,7 @@ class MultiBackendRouter:
                 deferred: list[tuple[Program, PausedInfo]] = []
                 for state, info in fair_order:
                     targets = _targets(state, info)
-                    required = state.total_tokens + BUFFER_PER_PROGRAM
+                    required = self._request_requirement(state)
                     wait = self._ready_wait_seconds(info, monotonic_now)
 
                     # Once a request has earned one full fairness half-life,
@@ -2581,8 +2926,6 @@ class MultiBackendRouter:
         fallback re-walks unplaced candidates, so nothing placeable is
         reserved against.)
         """
-        from ..backend.state import BUFFER_PER_PROGRAM
-
         backends = self._healthy_backends()
         total = sum(
             max(0.0, self._resume_capacity(b, now)) for b in backends)
@@ -2592,7 +2935,7 @@ class MultiBackendRouter:
         selected: List[Tuple[Program, PausedInfo]] = []
         cumulative = 0.0
         for state, info in candidates:
-            required = state.total_tokens + BUFFER_PER_PROGRAM
+            required = self._request_requirement(state)
             if required > largest_replica:
                 continue  # permanently unplaceable; never charged
             if cumulative + required <= total:
@@ -2640,12 +2983,10 @@ class MultiBackendRouter:
         but it never trades a higher-ranked candidate for lower-ranked
         ones.)
         """
-        from ..backend.state import BUFFER_PER_PROGRAM
-
         shadow = {b.url: self._resume_capacity(b, now) for b in backends}
         plan: List[Tuple[Tuple[Program, PausedInfo], BackendState]] = []
         for state, info in self._packing_order(selected):
-            required = state.total_tokens + BUFFER_PER_PROGRAM
+            required = self._request_requirement(state)
             fitting = [b for b in backends if shadow[b.url] >= required]
             if not fitting:
                 return None
@@ -2669,8 +3010,6 @@ class MultiBackendRouter:
         most-available heuristic.  Nothing is mutated unless the complete
         selected set has a plan.
         """
-        from ..backend.state import BUFFER_PER_PROGRAM
-
         by_url = {backend.url: backend for backend in backends}
         shadow = {
             backend.url: (
@@ -2694,14 +3033,14 @@ class MultiBackendRouter:
 
         for state, info in sorted(fixed, key=lambda item: -item[0].total_tokens):
             origin = by_url.get(info.origin_backend)
-            required = state.total_tokens + BUFFER_PER_PROGRAM
+            required = self._request_requirement(state)
             if origin is None or shadow[origin.url] < required:
                 return None
             shadow[origin.url] -= required
             plan.append(((state, info), origin))
 
         for state, info in self._packing_order(flexible):
-            required = state.total_tokens + BUFFER_PER_PROGRAM
+            required = self._request_requirement(state)
             fitting = [backend for backend in backends
                        if shadow[backend.url] >= required]
             if not fitting:
@@ -2750,9 +3089,7 @@ class MultiBackendRouter:
         budget while it is leaving — and restored if no swap succeeds.
         Returns the chosen backend, or None having changed nothing.
         """
-        from ..backend.state import BUFFER_PER_PROGRAM
-
-        required = state.total_tokens + BUFFER_PER_PROGRAM
+        required = self._request_requirement(state)
         target = self._choose_replica(required, backends, now=now)
         if target is not None:
             return target
@@ -2935,6 +3272,11 @@ class MultiBackendRouter:
         finally:
             state.waiters -= 1
             self._unmark_request_ready(program_id, waiter_key)
+            if (self.ready_output_reserve_tokens > 0
+                    and self.programs.get(program_id) is state):
+                # A cancelled sibling can release exactly the headroom needed
+                # by a surviving waiter; schedule that fit without tick delay.
+                self.kick_scheduler()
         state.last_activity = time.time()
         # Reasoning starts now, not at arrival: queue wait is excluded
         # from the idleness signal.

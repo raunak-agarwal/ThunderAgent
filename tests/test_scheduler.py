@@ -1,6 +1,7 @@
 """Scheduler behavior: admission, pause/resume, decay, release, idle lease."""
 import asyncio
 import contextlib
+import json
 import time
 
 import pytest
@@ -1927,6 +1928,760 @@ def test_ready_fairness_eviction_threshold_does_not_shrink_with_population():
 def test_ready_fairness_rejects_invalid_halflife(value):
     with pytest.raises(ValueError, match="ready_fairness_halflife"):
         make_router(ready_fairness_halflife=value)
+
+
+# -----------------------------------------------------------------------------
+# Per-ready-request output headroom
+# -----------------------------------------------------------------------------
+
+def test_output_reserve_counts_live_and_pending_request_multiplicity():
+    router = make_router(capacity=10_000, ready_output_reserve_tokens=1_000)
+    state = add_program(
+        router, "p", tokens=1_000, status=ProgramStatus.REASONING,
+        backend_url="http://backend0")
+    backend = router.backends["http://backend0"]
+
+    # A REASONING state always represents at least the request currently
+    # entering admission, even before in_flight is committed.
+    assert backend.request_headroom_tokens(state) == 1_000
+    state.in_flight = 2
+    state.waiters = 1
+    state.reservation_waiters = 2
+    assert backend.request_headroom_tokens(state) == 5_000
+
+    # A gated request remains real demand when the resident flips ACTING so
+    # it can be demoted at a safe boundary.
+    state.status = ProgramStatus.ACTING
+    state.in_flight = 0
+    state.waiters = 0
+    assert backend.request_headroom_tokens(state) == 2_000
+    run(router.client.aclose())
+
+
+def test_output_reserve_sums_independent_same_id_prompt_branches():
+    async def body():
+        router = make_router(
+            capacity=80_000,
+            scheduler_interval=3_600,
+            ready_output_reserve_tokens=4_096,
+        )
+        router.char_to_token_ratio = 1.0
+        state = add_program(
+            router, "shared-session", tokens=60_488,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        state.step_count = 1
+        state.in_flight = 1
+        payload = {
+            "messages": [{"role": "user", "content": "x" * 13_700}]
+        }
+        estimate = int(len(json.dumps(payload, ensure_ascii=False)))
+        sibling_key = object()
+
+        sibling = asyncio.create_task(router.admit_request(
+            "shared-session", state, payload, request_key=sibling_key))
+        await asyncio.sleep(0.05)
+
+        # This mirrors the real failed-run overlap: independent conversations
+        # shared one program id (60,488 + roughly 13,815 prompt tokens). A max
+        # fold plus 2R would fit in 80K and undercount physical KV; the opt-in
+        # path reserves both full prompts and therefore gates the sibling.
+        assert state.total_tokens == 60_488 + estimate
+        assert state.reservation_waiters == 1
+        assert not sibling.done()
+
+        sibling.cancel()
+        await asyncio.gather(sibling, return_exceptions=True)
+        state.in_flight = 0
+        router.update_program_after_request(
+            "shared-session", state, total_tokens=60_488)
+        # Once the last live branch finishes, authoritative usage removes the
+        # conservative overlap reservation rather than leaking it forever.
+        assert state.total_tokens == 60_488
+        await router.release_program("shared-session")
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_zero_keeps_legacy_same_id_max_fold():
+    async def body():
+        router = make_router(capacity=100_000)
+        router.char_to_token_ratio = 1.0
+        state = add_program(
+            router, "shared-session", tokens=60_488,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        state.step_count = 1
+        state.in_flight = 1
+        payload = {
+            "messages": [{"role": "user", "content": "x" * 13_700}]
+        }
+
+        assert await router.admit_request("shared-session", state, payload)
+        assert state.total_tokens == 60_488
+        assert state.in_flight == 2
+        await router.release_program("shared-session")
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_cancelled_prompt_is_removed_for_surviving_waiter():
+    async def body():
+        router = make_router(
+            capacity=2_000,
+            scheduler_interval=3_600,
+            ready_output_reserve_tokens=100,
+        )
+        router.char_to_token_ratio = 1.0
+        add_program(
+            router, "hog", tokens=1_900, status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        payload = {
+            "messages": [{"role": "user", "content": "x" * 500}]
+        }
+        estimate = int(len(json.dumps(payload, ensure_ascii=False)))
+        state = router.get_or_create_program("shared-session")
+        first_key, cancelled_key = object(), object()
+        first = asyncio.create_task(router.admit_request(
+            "shared-session", state, payload, request_key=first_key))
+        await asyncio.sleep(0.05)
+        second = asyncio.create_task(router.admit_request(
+            "shared-session", state, payload, request_key=cancelled_key))
+        await asyncio.sleep(0.05)
+        assert state.waiters == 2
+        assert state.total_tokens == 2 * estimate
+
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
+        assert state.waiters == 1
+        assert state.total_tokens == estimate
+        assert cancelled_key not in state.request_tokens
+
+        await router.release_program("hog")
+        await router._greedy_resume()
+        assert await asyncio.wait_for(first, timeout=1.0)
+        assert state.in_flight == 1
+        state.in_flight = 0
+        router.requests_in_flight = 0
+        router.update_program_after_request(
+            "shared-session", state, estimate, request_key=first_key)
+        await router.release_program("shared-session")
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_intermediate_actual_updates_exact_branch():
+    async def body():
+        router = make_router(
+            capacity=10_000, ready_output_reserve_tokens=100)
+        router.char_to_token_ratio = 1.0
+        state = router.get_or_create_program("shared-session")
+        key_a, key_b = object(), object()
+        payload_a = {
+            "messages": [{"role": "user", "content": "a" * 100}]
+        }
+        payload_b = {
+            "messages": [{"role": "user", "content": "b" * 100}]
+        }
+        estimate_a = int(len(json.dumps(payload_a, ensure_ascii=False)))
+        estimate_b = int(len(json.dumps(payload_b, ensure_ascii=False)))
+        assert await router.admit_request(
+            "shared-session", state, payload_a, request_key=key_a)
+        assert await router.admit_request(
+            "shared-session", state, payload_b, request_key=key_b)
+        assert state.total_tokens == estimate_a + estimate_b
+
+        # Completion A was underestimated by 50 tokens. Its exact correction
+        # must be added to still-live B rather than max-folded away.
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "shared-session", state, estimate_a + 50,
+            prompt_tokens=100, request_key=key_a)
+        assert state.total_tokens == estimate_a + 50 + estimate_b
+
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "shared-session", state, estimate_b + 20,
+            prompt_tokens=100, request_key=key_b)
+        assert state.total_tokens == max(estimate_a + 50, estimate_b + 20)
+        assert not state.request_tokens
+        await router.release_program("shared-session")
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_duplicate_keyed_finalizer_is_idempotent():
+    async def body():
+        router = make_router(
+            capacity=10_000, ready_output_reserve_tokens=100)
+        router.char_to_token_ratio = 1.0
+        state = router.get_or_create_program("shared-session")
+        key_a, key_b = object(), object()
+        payload_a = {
+            "messages": [{"role": "user", "content": "a" * 200}]
+        }
+        payload_b = {
+            "messages": [{"role": "user", "content": "b" * 100}]
+        }
+        estimate_a = int(len(json.dumps(payload_a, ensure_ascii=False)))
+        estimate_b = int(len(json.dumps(payload_b, ensure_ascii=False)))
+        assert await router.admit_request(
+            "shared-session", state, payload_a, request_key=key_a)
+        assert await router.admit_request(
+            "shared-session", state, payload_b, request_key=key_b)
+
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "shared-session", state, estimate_a,
+            prompt_tokens=100, request_key=key_a)
+        expected = estimate_a + estimate_b
+        assert state.total_tokens == expected
+
+        # A repeated stream teardown callback for A must not remove, shrink,
+        # or re-estimate B's still-live accounting entry.
+        router.update_program_after_request(
+            "shared-session", state, estimate_a,
+            prompt_tokens=100, request_key=key_a)
+        assert state.total_tokens == expected
+        assert set(state.request_tokens) == {key_b}
+
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "shared-session", state, estimate_b,
+            prompt_tokens=100, request_key=key_b)
+        await router.release_program("shared-session")
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_anonymous_direct_siblings_finish_out_of_order_safely():
+    async def body():
+        router = make_router(
+            capacity=10_000, ready_output_reserve_tokens=100)
+        router.char_to_token_ratio = 1.0
+        state = router.get_or_create_program("shared-session")
+        large = {
+            "messages": [{"role": "user", "content": "a" * 1_000}]
+        }
+        small = {
+            "messages": [{"role": "user", "content": "b" * 100}]
+        }
+        large_tokens = int(len(json.dumps(large, ensure_ascii=False)))
+        small_tokens = int(len(json.dumps(small, ensure_ascii=False)))
+        assert await router.admit_request("shared-session", state, large)
+        assert await router.admit_request("shared-session", state, small)
+
+        # Anonymous programmatic callers provide no stable identity with
+        # which to match completion order. They therefore keep the legacy
+        # max-fold instead of pretending a FIFO maps responses to requests.
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "shared-session", state, small_tokens)
+        assert state.total_tokens == large_tokens
+
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "shared-session", state, large_tokens)
+        assert state.total_tokens == large_tokens
+        await router.release_program("shared-session")
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_abandoned_branch_drops_only_its_prompt():
+    async def body():
+        router = make_router(
+            capacity=10_000, ready_output_reserve_tokens=100)
+        router.char_to_token_ratio = 1.0
+        state = router.get_or_create_program("shared-session")
+        key_a, key_b = object(), object()
+        payload_a = {
+            "messages": [{"role": "user", "content": "a" * 200}]
+        }
+        payload_b = {
+            "messages": [{"role": "user", "content": "b" * 300}]
+        }
+        estimate_a = int(len(json.dumps(payload_a, ensure_ascii=False)))
+        assert await router.admit_request(
+            "shared-session", state, payload_a, request_key=key_a)
+        assert await router.admit_request(
+            "shared-session", state, payload_b, request_key=key_b)
+
+        # B was admitted but the client disconnected before proxying it.
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        await router.rollback_abandoned_admission(
+            "shared-session", state, request_key=key_b)
+        assert state.total_tokens == estimate_a
+        assert set(state.request_tokens) == {key_a}
+        assert state.branch_peak_tokens == 0
+
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "shared-session", state, estimate_a, request_key=key_a)
+        assert state.total_tokens == estimate_a
+        await router.release_program("shared-session")
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_uses_each_request_context_for_ratio_update():
+    async def body():
+        router = make_router(
+            capacity=10_000, ready_output_reserve_tokens=100)
+        router.char_to_token_ratio = 1.0
+        state = router.get_or_create_program("shared-session")
+        key_a, key_b = object(), object()
+        payload_a = {
+            "messages": [{"role": "user", "content": "a" * 1_000}]
+        }
+        payload_b = {
+            "messages": [{"role": "user", "content": "b" * 100}]
+        }
+        context_a = len(json.dumps(payload_a, ensure_ascii=False))
+        assert await router.admit_request(
+            "shared-session", state, payload_a, request_key=key_a)
+        assert await router.admit_request(
+            "shared-session", state, payload_b, request_key=key_b)
+
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "shared-session", state, total_tokens=1_100,
+            prompt_tokens=100, request_key=key_a)
+        assert router.char_to_token_ratio == pytest.approx(context_a / 100)
+
+        state.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "shared-session", state, total_tokens=200,
+            prompt_tokens=100, request_key=key_b)
+        await router.release_program("shared-session")
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_weight_sync_arrivals_do_not_count_old_context():
+    async def body():
+        router = make_router(
+            capacity=10_000, ready_output_reserve_tokens=100)
+        router.char_to_token_ratio = 1.0
+        state = add_program(
+            router, "shared-session", tokens=600,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0")
+        state.step_count = 1
+        key_a, key_b = object(), object()
+        payload_a = {
+            "messages": [{"role": "user", "content": "a" * 600}]
+        }
+        payload_b = {
+            "messages": [{"role": "user", "content": "b" * 140}]
+        }
+        estimate_a = int(len(json.dumps(payload_a, ensure_ascii=False)))
+        estimate_b = int(len(json.dumps(payload_b, ensure_ascii=False)))
+
+        await router.begin_weight_sync()
+        task_a = asyncio.create_task(router.admit_request(
+            "shared-session", state, payload_a, request_key=key_a))
+        task_b = asyncio.create_task(router.admit_request(
+            "shared-session", state, payload_b, request_key=key_b))
+        await asyncio.sleep(0.05)
+        assert state.waiters == 2
+        await router.end_weight_sync()
+        assert await asyncio.wait_for(task_a, timeout=1.0)
+        assert await asyncio.wait_for(task_b, timeout=1.0)
+
+        # The old 600-token ACTING context is superseded by A's next prompt;
+        # barrier waiter counts must not make it a fictional third branch.
+        assert state.total_tokens == estimate_a + estimate_b
+        assert state.in_flight == 2
+        await router.release_program("shared-session")
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_retired_stream_cannot_mutate_recreated_queue_entry():
+    async def body():
+        router = make_router(
+            capacity=10_000, ready_output_reserve_tokens=100)
+        key = object()
+        old = router.get_or_create_program("p")
+        assert await router.admit_request(
+            "p", old, PAYLOAD, request_key=key)
+        assert await router.release_program("p")
+        assert old.retired_backend == "http://backend0"
+
+        new = add_paused_program(
+            router, "p", tokens=321, step_count=2,
+            status=ProgramStatus.REASONING)
+        info = router.global_waiting_queue["p"]
+        router.update_program_tokens_streaming(
+            old, 50, request_key=key)
+        assert info.total_tokens == 321
+        assert new.total_tokens == 321
+
+        old.in_flight -= 1
+        router.requests_in_flight -= 1
+        router.update_program_after_request(
+            "p", old, old.total_tokens, request_key=key)
+        await router.release_program("p", expected_state=new)
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_is_opt_in_and_new_admission_is_token_based():
+    plain = make_router(capacity=1_000)
+    guarded = make_router(
+        capacity=1_000, ready_output_reserve_tokens=300)
+    for router in (plain, guarded):
+        add_program(
+            router, "resident", tokens=500, status=ProgramStatus.ACTING,
+            backend_url="http://backend0")
+
+    # 100 prompt + 100 normal buffer fits in the 400 free tokens. Adding the
+    # 300-token output reservation does not. There is no request-count cap.
+    assert plain._select_backend_for_new_program(100) == "http://backend0"
+    assert guarded._select_backend_for_new_program(100) is None
+    run(plain.client.aclose())
+    run(guarded.client.aclose())
+
+
+def test_output_reserve_queues_existing_returner_until_tokens_fit():
+    async def body():
+        router = make_router(
+            capacity=2_000,
+            ready_fairness_halflife=10.0,
+            ready_output_reserve_tokens=500,
+        )
+        add_program(
+            router, "resident", tokens=1_200,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0")
+        returning = add_program(
+            router, "returning", tokens=600,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0")
+        returning.step_count = 1
+        payload = {
+            "messages": [{"role": "user", "content": "x" * 3_000}]
+        }
+
+        task = asyncio.create_task(router.admit_request(
+            "returning", returning, payload))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert returning.state == ProgramState.PAUSED
+        assert "returning" in router.global_waiting_queue
+
+        await router.release_program("resident")
+        await router._greedy_resume()
+        assert await asyncio.wait_for(task, timeout=2.0)
+        assert returning.in_flight == 1
+        assert router.backends["http://backend0"].remaining_capacity() >= 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_preserves_decay_then_repairs_raw_overflow():
+    async def body():
+        router = make_router(
+            capacity=2_000,
+            ready_fairness_halflife=10.0,
+            ready_output_reserve_tokens=500,
+            acting_token_halflife=1.0,
+        )
+        idle = add_program(
+            router, "idle", tokens=1_200,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0", acting_age=30.0)
+        returning = add_program(
+            router, "returning", tokens=600,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0")
+        returning.step_count = 1
+        payload = {
+            "messages": [{"role": "user", "content": "x" * 3_000}]
+        }
+
+        # Raw occupancy is over capacity, but the long-idle ACTING context is
+        # intentionally cheap in TA's resume ledger. Headroom mode must not
+        # silently turn TA into a non-decaying scheduler.
+        assert await router.admit_request("returning", returning, payload)
+        assert returning.in_flight == 1
+        assert idle.state == ProgramState.ACTIVE
+
+        # The normal raw reconciliation then demotes only safe ACTING state.
+        await router._reconcile()
+        assert idle.state == ProgramState.PAUSED
+        assert router.backends["http://backend0"].remaining_capacity() >= 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_holds_concurrent_sibling_for_incremental_headroom():
+    async def body():
+        router = make_router(
+            capacity=2_400,
+            ready_fairness_halflife=10.0,
+            ready_output_reserve_tokens=500,
+        )
+        sibling = add_program(
+            router, "siblings", tokens=500,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        sibling.step_count = 1
+        sibling.in_flight = 1
+        add_program(
+            router, "resident", tokens=1_000,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0")
+
+        task = asyncio.create_task(router.admit_request(
+            "siblings", sibling, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert sibling.reservation_waiters == 1
+
+        await router.release_program("resident")
+        assert await asyncio.wait_for(task, timeout=2.0)
+        assert sibling.in_flight == 2
+        backend = router.backends["http://backend0"]
+        assert backend.request_headroom_tokens(sibling) == 1_000
+        assert backend.remaining_capacity() >= 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_intermediate_sibling_completion_wakes_gate():
+    async def body():
+        sibling_estimate = int(
+            len(json.dumps(PAYLOAD, ensure_ascii=False)) / 5.0)
+        router = make_router(
+            capacity=1_000 + sibling_estimate,
+            scheduler_interval=3_600,
+            ready_output_reserve_tokens=200,
+        )
+        siblings = add_program(
+            router, "siblings", tokens=500,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        siblings.step_count = 1
+        siblings.in_flight = 2
+
+        third = asyncio.create_task(router.admit_request(
+            "siblings", siblings, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not third.done()
+        assert siblings.reservation_waiters == 1
+        router._scheduler_wake.clear()
+
+        # 500 context + 100 buffer + 3*200 headroom cannot fit. Finishing one
+        # existing branch releases exactly one R while another branch remains
+        # live; that early finalization path must wake the third request now.
+        siblings.in_flight -= 1
+        router.update_program_after_request("siblings", siblings, 500)
+        assert await asyncio.wait_for(third, timeout=1.0)
+        assert siblings.in_flight == 2
+        assert siblings.reservation_waiters == 0
+        assert (router.backends["http://backend0"].remaining_capacity()
+                == sibling_estimate)
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_handoff_restores_reasoning_after_sibling_finishes():
+    async def body():
+        sibling_estimate = int(
+            len(json.dumps(PAYLOAD, ensure_ascii=False)) / 5.0)
+        router = make_router(
+            capacity=1_000 + sibling_estimate,
+            ready_output_reserve_tokens=200,
+        )
+        siblings = add_program(
+            router, "siblings", tokens=500,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        siblings.step_count = 1
+        siblings.in_flight = 1
+        add_program(
+            router, "idle", tokens=100,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0")
+
+        gated = asyncio.create_task(router.admit_request(
+            "siblings", siblings, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not gated.done()
+        assert siblings.reservation_waiters == 1
+
+        # The first branch finishing moves the shared state through ACTING so
+        # it is safe to demote.  The admitted successor must restore the
+        # non-decaying REASONING phase before its in-flight commit.
+        siblings.in_flight -= 1
+        router.update_program_after_request("siblings", siblings, 500)
+        assert siblings.status == ProgramStatus.ACTING
+        assert await asyncio.wait_for(gated, timeout=2.0)
+        assert siblings.in_flight == 1
+        assert siblings.status == ProgramStatus.REASONING
+        assert siblings.acting_since is None
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_handoff_prices_own_context_at_reasoning_weight():
+    async def body():
+        router = make_router(
+            capacity=1_000,
+            ready_output_reserve_tokens=200,
+            acting_token_halflife=1.0,
+        )
+        siblings = add_program(
+            router, "siblings", tokens=700,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        siblings.step_count = 1
+        siblings.in_flight = 1
+
+        gated = asyncio.create_task(router.admit_request(
+            "siblings", siblings, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not gated.done()
+
+        # Output growth consumes the remaining raw KV. Once the first branch
+        # finishes, the temporary ACTING state looks cheap under decay, but
+        # admitting its successor would restore the whole context to full
+        # REASONING weight and overflow the replica.
+        router.update_program_tokens_streaming(siblings, 100)
+        siblings.in_flight -= 1
+        router.update_program_after_request("siblings", siblings, 800)
+        siblings.acting_since = time.time() - 1.0
+        await asyncio.sleep(0.05)
+
+        assert not gated.done()
+        assert siblings.state == ProgramState.PAUSED
+        backend = router.backends["http://backend0"]
+        assert backend.remaining_capacity() >= 0
+        gated.cancel()
+        await asyncio.gather(gated, return_exceptions=True)
+        await router.client.aclose()
+    run(body())
+
+
+def test_output_reserve_cancels_pause_marks_made_stale_by_other_completions():
+    router = make_router(
+        capacity=2_000,
+        ready_output_reserve_tokens=200,
+    )
+    states = [
+        add_program(
+            router, f"p{i}", tokens=500,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        for i in range(3)
+    ]
+    for state in states:
+        state.in_flight = 1
+    router._mark_program_for_pause("p0", states[0])
+    router._mark_program_for_pause("p1", states[1])
+
+    # Finishing unmarked p2 and then p0 removes two 200-token live-request
+    # reservations, resolving the original overflow before p0's promised
+    # demotion is needed.
+    states[2].in_flight = 0
+    router.update_program_after_request("p2", states[2], 500)
+    states[0].in_flight = 0
+    router.update_program_after_request("p0", states[0], 500)
+
+    assert states[0].state == ProgramState.ACTIVE
+    assert not states[0].marked_for_pause
+    assert "p0" not in router.global_waiting_queue
+    assert states[1].marked_for_pause
+    backend = router.backends["http://backend0"]
+    assert backend.remaining_capacity() == 0
+    assert backend.future_paused_tokens == (
+        states[1].marked_tokens + states[1].marked_headroom_tokens)
+    run(router.client.aclose())
+
+
+def test_output_reserve_waiter_departure_immediately_wakes_survivor():
+    async def body():
+        router = make_router(
+            capacity=800,
+            scheduler_interval=3_600,
+            ready_output_reserve_tokens=200,
+        )
+        state = add_paused_program(
+            router, "p", tokens=500, step_count=2,
+            status=ProgramStatus.REASONING,
+        )
+        first = asyncio.create_task(
+            router._wait_for_resume_or_release("p", state))
+        survivor = asyncio.create_task(
+            router._wait_for_resume_or_release("p", state))
+        await asyncio.sleep(0.05)
+        assert state.waiters == 2
+
+        # Two pending requests require 500 context + 100 program buffer +
+        # 2*200 headroom, so this state cannot yet fit in 800 tokens.
+        await router._greedy_resume()
+        assert state.state == ProgramState.PAUSED
+        router._scheduler_wake.clear()
+        scheduler = asyncio.create_task(router._scheduler_loop())
+
+        # Removing one sibling makes the survivor an exact fit. Its released
+        # R must kick the scheduler instead of adding a full tick to TTFT.
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        await asyncio.wait_for(survivor, timeout=1.0)
+        assert state.state == ProgramState.ACTIVE
+        assert state.waiters == 0
+
+        router._scheduler_stop = True
+        router._scheduler_wake.set()
+        await asyncio.wait_for(scheduler, timeout=1.0)
+        await router.client.aclose()
+    run(body())
+
+
+def test_released_inflight_branches_keep_output_headroom_until_last_finalize():
+    async def body():
+        router = make_router(
+            capacity=5_000, ready_output_reserve_tokens=400)
+        state = add_program(
+            router, "p", tokens=1_000,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        state.in_flight = 2
+        backend = router.backends["http://backend0"]
+        before = backend.remaining_capacity()
+
+        assert await router.release_program("p")
+        assert backend.retired_tokens == 1_800
+        assert backend.remaining_capacity() == before
+
+        state.in_flight -= 1
+        router.update_program_after_request("p", state, 1_000)
+        assert backend.retired_tokens == 1_800
+        state.in_flight -= 1
+        router.update_program_after_request("p", state, 1_000)
+        assert backend.retired_tokens == 0
+        assert backend.retired_count == 0
+        await router.client.aclose()
+    run(body())
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, True])
+def test_output_reserve_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="ready_output_reserve_tokens"):
+        make_router(ready_output_reserve_tokens=value)
 
 
 def test_cpu_admission_denies_newcomer_when_budget_full():
