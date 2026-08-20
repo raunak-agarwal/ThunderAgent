@@ -21,7 +21,7 @@ ThunderAgent is configured via command-line arguments passed to the `thunderagen
 | `--use-acting-token-decay` | disabled | Exponential decay on acting tokens in resume capacity |
 | `--acting-token-halflife` | scheduler interval | Decay half-life in seconds: weight = `2^(-t/halflife)`. `1.0` reproduces the old `2^(-t)`; `thunderagent_serve.py` pins `1.0` for production parity with `main` (see the canary runbook) |
 | `--victim-policy` | `size` | Pause/resume ordering: `size` (smallest context first) or `idleness` (MORI-style, see [Scheduler](Scheduler.md)) |
-| `--ready-fairness-halflife` | `0` (disabled) | Optional service aging for requests waiting at the router. Every H seconds halves the current TA/MORI admission cost; tool time does not count. At H, an otherwise blocked request may replace safe ACTING state. See [Scheduler](Scheduler.md#ready-wait-fairness) |
+| `--ready-fairness-halflife` | `0` (disabled) | Optional service aging for requests waiting at the router. Every H seconds halves the current TA/MORI admission cost; tool time does not count. At H, a blocked request can reserve and progressively drain one feasible backend. See [Scheduler](Scheduler.md#ready-wait-fairness) |
 | `--program-lease-seconds` | `0` (disabled) | Auto-release programs after this much inactivity. Off by default -- programs persist until released, so long tool/human waits are safe; `thunderagent_serve.py` opts in at 1800s. Works in both router modes; never fires while a request is in flight or queued |
 | `--in-flight-tracking` | always on | DEPRECATED no-op: a program transitions to ACTING only when its last concurrent request finishes, unconditionally (the off state let a still-decoding program be decayed or paused). This fixes only the phase transition -- capacity still tracks the largest branch, not the prefix+suffixes sum, so subagents should use their own `program_id` |
 | `--cpu-cache-tokens` | `0` (no CPU tier) | Modeled per-backend CPU DRAM budget **in logical tokens**. Convert node-wide bytes using the aggregate bytes per token across every TP worker that stores a KV shard. On the production GLM-5.2-NVFP4 TP=8 stack, ≈50,784 B/token **per worker** means ≈406,272 B/logical token across the node; 800 GiB therefore holds ≈2.11M tokens, and `2000000` leaves margin. A demotion enters the CPU tier only if it fits, else the waiting tier (MORI §4.3.1's admission rule -- overflow never displaces a CPU resident) and then keeps origin affinity and top resume priority. `0` models no offloading: every demotion is discarded |
@@ -60,14 +60,17 @@ When `--use-acting-token-decay` is enabled, the resume logic uses exponential de
 has to wait, including a weight-sync hold. It does not run while the agent is
 executing a tool. Every H seconds halves that request's effective admission
 cost, so older ready work gradually crosses the normal TA/MORI order. After
-one full H, an unplaceable request may demote safe ACTING state; REASONING,
-in-flight, and already-waiting programs are never victims. `0` preserves the
-original policy.
+one full H, an unplaceable request reserves one feasible backend. Later
+arrivals cannot refill that backend while current generations finish and safe
+ACTING state is progressively drained. Other replicas remain usable;
+REASONING and in-flight work is never preempted. `0` preserves the original
+policy.
 
-This first version stays work-conserving and does not reserve future capacity.
-If a large request cannot fit because all capacity is serving REASONING work,
-smaller work may still proceed. The flag improves priority aging but does not
-claim a strict maximum wait.
+The flag improves priority aging and prevents repeated small-request
+leapfrogging, but it does not claim a strict maximum wait: the owner still
+waits for non-preemptible generations to finish, and an oversized request
+that cannot fit a whole replica is never allowed to reserve one. The active
+reservation is visible in `GET /health`.
 
 ## Program Lifecycle Cleanup
 

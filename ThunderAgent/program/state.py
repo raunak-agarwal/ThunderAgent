@@ -70,6 +70,11 @@ class Program:
     # the last one — releasing sets the shared waiting_event, which would
     # otherwise wake sibling waiters into a torn-down program.
     waiters: int = 0
+    # Requests temporarily held behind another program's aged capacity
+    # reservation. Kept separate from ``waiters`` so the last in-flight
+    # sibling can still transition this program to ACTING and make its KV a
+    # safe drain victim. It still counts as liveness for lease/release logic.
+    reservation_waiters: int = 0
     # Largest backend-reported usage among concurrent branches of the current
     # step. While siblings are live the reservation only max-folds; when the
     # last one finishes, total_tokens is assigned max(actual, this peak) so a

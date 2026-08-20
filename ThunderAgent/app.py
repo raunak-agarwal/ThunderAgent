@@ -82,6 +82,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         # Get or create program state (new programs go to waiting queue)
         program_id = get_program_id(payload, request.headers)
         program_state = ta_router.get_or_create_program(program_id)
+        ready_since = time.monotonic()
         # Stamp arrival liveness NOW, synchronously: admission runs in a
         # child task one event-loop turn from here, and in that turn the
         # lease GC would still see the pre-arrival last_activity — reaping
@@ -113,7 +114,8 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             if not finalized:
                 finalized = True
                 program_state.in_flight = max(0, program_state.in_flight - 1)
-                ta_router.requests_in_flight = max(0, ta_router.requests_in_flight - 1)
+                ta_router.requests_in_flight = max(
+                    0, ta_router.requests_in_flight - 1)
             ta_router.update_program_after_request(
                 program_id,
                 program_state,
@@ -143,7 +145,8 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
                 return
             finalized = True
             program_state.in_flight = max(0, program_state.in_flight - 1)
-            ta_router.requests_in_flight = max(0, ta_router.requests_in_flight - 1)
+            ta_router.requests_in_flight = max(
+                0, ta_router.requests_in_flight - 1)
             await ta_router.rollback_abandoned_admission(program_id, program_state)
 
         async def _client_disconnected() -> None:
@@ -168,7 +171,9 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
         # before proxying so it never competes with the response's own
         # receive-channel handling.
         gate = asyncio.create_task(
-            ta_router.admit_request(program_id, program_state, payload))
+            ta_router.admit_request(
+                program_id, program_state, payload,
+                ready_since=ready_since))
         watcher = asyncio.create_task(_client_disconnected())
         try:
             try:
@@ -353,6 +358,7 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             "acting_count": stats["acting"],
             "paused_count": stats["paused"],
             "ready_fairness_halflife": ta_router.ready_fairness_halflife,
+            "capacity_reservation": stats["capacity_reservation"],
             "ready_waiters": stats["ready_waiters"],
             "oldest_ready_wait_s": round(stats["oldest_ready_wait_s"], 3),
             "per_backend": stats["per_backend"],

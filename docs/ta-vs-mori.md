@@ -106,9 +106,12 @@ than either policy alone.
 `--ready-fairness-halflife H` is independent of that choice. It adds a
 request-ready service clock to either TA or MORI: every H seconds of router
 wait halves admission cost, while tool time earns no priority. After H, an
-unplaceable request may replace safe ACTING state using the selected policy's
-normal victim order. This is a repo extension for tail latency, not part of
-either paper, and it does not reserve capacity or promise a fixed wait bound.
+unplaceable request reserves one feasible backend, prevents later arrivals
+from refilling it, and progressively drains safe ACTING state using the
+selected policy's normal victim order. Existing REASONING work is never
+preempted, and unrelated replicas remain usable. This is a repo extension for
+tail latency, not part of either paper, and it does not promise a fixed wait
+bound.
 
 ## Status in this repo
 

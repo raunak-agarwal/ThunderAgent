@@ -154,30 +154,35 @@ second clock that starts only when the next request is ready but blocked at
 the router; tool execution earns no service priority. A weight-sync hold does
 count, because the request has already arrived.
 
-The existing policy becomes a bounded cost. CPU, waiting, and new tiers have
-base costs 1, 2, and 4. Within each tier, TA adds the program's context
-footprint normalized by replica capacity; MORI adds idleness. Both additions
-are in `[0, 1]`. The scheduler compares:
+The existing policy becomes a cost. CPU, waiting, and new tiers use factors
+1, 2, and 4. Within each tier, TA uses the request's token requirement;
+MORI uses the bounded factor `1 + idleness`. The scheduler compares:
 
 ```
 effective_cost = base_cost * 2^(-ready_wait / H)   # lower runs first
 ```
 
-Thus every H seconds halves a request's cost. One half-life can overcome one
-complete within-tier preference or one tier boundary, and the meaning of H
-does not change with queue length. Equal waits preserve the original policy.
+Thus every H seconds halves a request's cost. One half-life crosses one tier
+boundary; within TA, a request ten times larger needs about `log2(10) = 3.32`
+additional half-lives to overcome the size preference. Within MORI, one
+half-life can overcome the complete idleness range. The meaning of H does not
+change with queue length, and equal waits preserve the original policy.
 Directly placeable winners are still batch-packed largest-first across
 replicas. If a higher-ranked request needs a swap, that swap is attempted
-before lower-ranked direct work. Once a request has waited H, either policy
-may reclaim enough otherwise-safe ACTING caches to place it, using the
-original victim order. REASONING, in-flight, and request-ready residents are
-never displaced.
+before lower-ranked direct work. Once an aged request has waited H but still
+cannot fit, it pins one feasible backend as a capacity reservation. Later
+arrivals cannot refill that backend; current REASONING work finishes normally,
+and each resulting safe ACTING resident is drained using the configured victim
+order until the owner fits the non-decayed scheduler ledger. Other replicas
+remain work-conserving. In-flight work is never preempted. A same-program
+arrival held behind the reservation can be moved back to the normal queue once
+its current in-flight sibling finishes.
 
-This is aging, not a hard deadline. There is deliberately no persistent
-capacity reservation in this version: if a large request cannot fit because
-all capacity is serving REASONING work, smaller work may continue. Monitor
-`ready_wait_s` in `GET /programs`; the existing 30-minute force-resume remains
-the final liveness escape.
+This is aging plus progressive drain, not a hard deadline. An owner still
+waits for non-preemptible generations to finish, and a request larger than a
+whole replica never reserves it. Monitor `ready_wait_s` in `GET /programs` and
+`capacity_reservation` in `GET /health`; the existing 30-minute force-resume
+remains the final liveness escape. `H=0` bypasses the overlay entirely.
 
 ### Acting Token Decay
 

@@ -1109,12 +1109,12 @@ def test_ready_fairness_keeps_batch_packing_across_replicas():
     run(body())
 
 
-def test_unswappable_fair_candidate_does_not_split_direct_packing_batch():
-    """A blocked middle candidate should be skipped without fragmenting the
-    higher/lower direct candidates into separately committed plans."""
+def test_prethreshold_blocked_candidate_does_not_fragment_direct_batch():
+    """Before it earns a reservation, an unplaceable high-priority CPU
+    returner must not fragment the globally packable lower-ranked batch."""
     async def body():
         router = make_router(num_backends=2, capacity=1_500,
-                             victim_policy="size",
+                             victim_policy="idleness",
                              use_acting_token_decay=False,
                              ready_fairness_halflife=10.0)
         for index in range(2):
@@ -1132,16 +1132,17 @@ def test_unswappable_fair_candidate_does_not_split_direct_packing_batch():
         now = time.monotonic()
         for pid, tokens in requirements.items():
             add_paused_program(router, pid, tokens=tokens, step_count=3,
-                               status=ProgramStatus.REASONING)
+                               status=ProgramStatus.REASONING,
+                               origin_backend=(
+                                   "http://backend0"
+                                   if pid == "blocked1100" else None))
             router.global_waiting_queue[pid].ready_since = now
-        # Fixed-cost fairness places this just behind p200 and before p300.
-        router.global_waiting_queue["blocked1100"].ready_since = now - 6.0
 
         base = [(router.programs[pid], router.global_waiting_queue[pid])
                 for pid in ("p200", "p300", "p600", "p800", "blocked1100")]
         assert [state.program_id for state, _ in router._fair_ready_order(
             base, now=now)] == [
-                "p200", "blocked1100", "p300", "p600", "p800"]
+                "blocked1100", "p200", "p300", "p600", "p800"]
 
         await router._greedy_resume()
 
@@ -1197,14 +1198,15 @@ def test_ready_fairness_can_cross_cpu_tier_priority():
     run(body())
 
 
-def test_ready_fairness_has_no_persistent_capacity_reservation():
-    """V1 remains work-conserving: when no safe ACTING state can be reclaimed,
-    an old large request does not stop a smaller request using current room."""
+def test_aged_reservation_blocks_lower_work_until_owner_released():
+    """An aged large request keeps the next freed hole; repeated smaller
+    arrivals cannot consume it forever. Releasing the owner clears the block."""
     async def body():
         router = make_router(capacity=1_000, ready_fairness_halflife=10.0)
-        add_program(router, "resident", tokens=600,
-                    status=ProgramStatus.REASONING,
-                    backend_url="http://backend0")
+        resident = add_program(router, "resident", tokens=600,
+                               status=ProgramStatus.REASONING,
+                               backend_url="http://backend0")
+        resident.in_flight = 1
         large = add_paused_program(router, "large", tokens=500, step_count=3,
                                    status=ProgramStatus.REASONING)
         small = add_paused_program(router, "small", tokens=100, step_count=3,
@@ -1216,6 +1218,19 @@ def test_ready_fairness_has_no_persistent_capacity_reservation():
         await router._greedy_resume()
 
         assert large.state == ProgramState.PAUSED
+        assert small.state == ProgramState.PAUSED
+        reservation = router._capacity_reservation
+        assert reservation is not None
+        assert reservation.state is large
+
+        # The owner and target stay pinned across scheduler passes.
+        await router._greedy_resume()
+        assert router._capacity_reservation is reservation
+        assert small.state == ProgramState.PAUSED
+
+        assert await router.release_program("large", expected_state=large)
+        assert router._capacity_reservation is None
+        await router._greedy_resume()
         assert small.state == ProgramState.ACTIVE
         await router.client.aclose()
     run(body())
@@ -1270,10 +1285,10 @@ def test_ready_fairness_gives_size_policy_a_safe_swap_escape():
     run(body())
 
 
-def test_fairness_swap_uses_one_decay_timestamp_for_plan_and_commit():
-    """The free-capacity snapshot and victim reclaim must use the same
-    decay time.  Mixing a newer capacity with older victim weights can plan
-    too few demotions and then over-admit at a tight boundary."""
+def test_aged_reservation_uses_actual_capacity_despite_acting_decay():
+    """Once fairness reserves capacity, optimistic TA decay cannot admit the
+    owner into physically occupied space; enough safe residents are drained
+    for the non-decayed ledger to fit it."""
     async def body():
         router = make_router(
             capacity=1_200,
@@ -1283,30 +1298,27 @@ def test_fairness_swap_uses_one_decay_timestamp_for_plan_and_commit():
             ready_fairness_halflife=1.0,
         )
         backend = router.backends["http://backend0"]
-        stale_now = time.time() - 0.1
         small = add_program(
             router, "small-victim", tokens=400,
             status=ProgramStatus.ACTING,
-            backend_url=backend.url)
+            backend_url=backend.url, acting_age=0.1)
         large = add_program(
             router, "large-victim", tokens=500,
             status=ProgramStatus.ACTING,
-            backend_url=backend.url)
-        small.acting_since = stale_now
-        large.acting_since = stale_now
+            backend_url=backend.url, acting_age=0.1)
         candidate = add_paused_program(
             router, "candidate", tokens=550, step_count=3,
             status=ProgramStatus.REASONING)
         info = router.global_waiting_queue["candidate"]
         info.ready_since = time.monotonic() - 1.1
 
-        target = router._find_placement(
-            candidate, info, stale_now, [backend])
+        await router._greedy_resume()
 
-        assert target is backend
+        assert candidate.state == ProgramState.ACTIVE
+        assert candidate.backend_url == backend.url
         assert small.state == ProgramState.PAUSED
         assert large.state == ProgramState.PAUSED
-        assert router._resume_capacity(backend, stale_now) >= 650
+        assert backend.remaining_capacity() >= 0
         await router.client.aclose()
     run(body())
 
@@ -1375,6 +1387,438 @@ def test_ready_fairness_batch_skip_does_not_hide_higher_ranked_swap():
         assert old_large.state == ProgramState.ACTIVE
         assert fresh.state == ProgramState.PAUSED
         assert resident.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_higher_ranked_fit_runs_before_lower_aged_reservation():
+    """Reservation creation happens at the first fair-order barrier, after
+    the fitting prefix; it must never let a lower blocked request jump it."""
+    async def body():
+        router = make_router(
+            capacity=1_000, victim_policy="size",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        resident = add_program(
+            router, "resident", tokens=400,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        resident.in_flight = 1
+        higher = add_paused_program(
+            router, "higher", tokens=100, step_count=3,
+            status=ProgramStatus.REASONING)
+        lower = add_paused_program(
+            router, "lower", tokens=600, step_count=3,
+            status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        router.global_waiting_queue["higher"].ready_since = now - 30.0
+        router.global_waiting_queue["lower"].ready_since = now - 20.0
+
+        await router._greedy_resume()
+
+        assert higher.state == ProgramState.ACTIVE
+        assert lower.state == ProgramState.PAUSED
+        assert router._capacity_reservation is not None
+        assert router._capacity_reservation.state is lower
+        await router.client.aclose()
+    run(body())
+
+
+def test_aged_requests_are_jointly_packed_before_reserving_capacity():
+    """Fairness must not invent a drain when a zero-demotion packing exists.
+
+    Greedy most-available placement sends the 600-token requirement to the
+    1,000-token hole and strands the later 1,000-token requirement. A joint
+    plan uses the 600-token hole for the first request and admits both.
+    """
+    async def body():
+        router = make_router(
+            num_backends=2, capacity=1_000,
+            victim_policy="size", use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        resident = add_program(
+            router, "resident", tokens=300,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        resident.in_flight = 1
+        high = add_paused_program(
+            router, "high", tokens=500, step_count=3,
+            status=ProgramStatus.REASONING)
+        low = add_paused_program(
+            router, "low", tokens=900, step_count=3,
+            status=ProgramStatus.REASONING)
+        ready_since = time.monotonic() - 20.0
+        router.global_waiting_queue["high"].ready_since = ready_since
+        router.global_waiting_queue["low"].ready_since = ready_since
+
+        await router._greedy_resume()
+
+        assert high.state == ProgramState.ACTIVE
+        assert high.backend_url == "http://backend0"
+        assert low.state == ProgramState.ACTIVE
+        assert low.backend_url == "http://backend1"
+        assert router._capacity_reservation is None
+        await router.client.aclose()
+    run(body())
+
+
+def test_later_reservation_cannot_revoke_resumed_higher_waiter():
+    """A fitting higher-ranked waiter is a completed admission decision.
+
+    The scheduler may create a reservation for a lower-ranked request later
+    in the same pass, before the resumed coroutine gets an event-loop turn.
+    That later reservation must not push the higher request back into the
+    queue during the resume-to-admit handoff.
+    """
+    async def body():
+        router = make_router(
+            capacity=1_000, victim_policy="size",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        resident = add_program(
+            router, "resident", tokens=400,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        resident.in_flight = 1
+        higher = add_paused_program(
+            router, "higher", tokens=100, step_count=3,
+            status=ProgramStatus.REASONING)
+        lower = add_paused_program(
+            router, "lower", tokens=600, step_count=3,
+            status=ProgramStatus.REASONING)
+        now = time.monotonic()
+
+        # Use real waiter coroutines rather than observing only the immediate
+        # post-scheduler state; the original bug happened when ``higher``
+        # woke on the following event-loop turn.
+        higher_task = asyncio.create_task(router.admit_request(
+            "higher", higher,
+            {"messages": [{"role": "user", "content": "h" * 450}]},
+            ready_since=now - 30.0))
+        lower_task = asyncio.create_task(router.admit_request(
+            "lower", lower,
+            {"messages": [{"role": "user", "content": "l" * 2_950}]},
+            ready_since=now - 20.0))
+        await asyncio.sleep(0)
+
+        await router._greedy_resume()
+        assert router._capacity_reservation is not None
+        assert router._capacity_reservation.state is lower
+
+        assert await asyncio.wait_for(higher_task, timeout=1.0)
+        assert higher.state == ProgramState.ACTIVE
+        assert higher.backend_url == "http://backend0"
+        assert higher.in_flight == 1
+        assert not lower_task.done()
+
+        lower_task.cancel()
+        await asyncio.gather(lower_task, return_exceptions=True)
+        await router.client.aclose()
+    run(body())
+
+
+def test_new_sibling_cannot_bypass_resumed_waiter_handoff():
+    """A resumed Program still has an ordinary waiter until it commits.
+
+    A same-id arrival in that handoff window must join the refill gate.  It
+    cannot assume ``in_flight == 0`` means the resident is safe to pause and
+    then proceed when the pause is refused because ``waiters > 0``.
+    """
+    async def body():
+        router = make_router(
+            capacity=1_000, victim_policy="size",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        resident = add_program(
+            router, "resident", tokens=400,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        resident.in_flight = 1
+        higher = add_paused_program(
+            router, "higher", tokens=100, step_count=3,
+            status=ProgramStatus.REASONING)
+        lower = add_paused_program(
+            router, "lower", tokens=600, step_count=3,
+            status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        router.global_waiting_queue["higher"].ready_since = now - 30.0
+        router.global_waiting_queue["lower"].ready_since = now - 20.0
+        higher.waiters = 1  # resumed coroutine has not run yet
+
+        await router._greedy_resume()
+        assert higher.state == ProgramState.ACTIVE
+        assert router._capacity_reservation is not None
+        assert router._capacity_reservation.state is lower
+
+        newer = asyncio.create_task(router.update_program_before_request(
+            "higher", higher, PAYLOAD))
+        await asyncio.sleep(0.02)
+        assert not newer.done()
+        assert higher.reservation_waiters == 1
+        assert higher.state == ProgramState.ACTIVE
+
+        newer.cancel()
+        await asyncio.gather(newer, return_exceptions=True)
+        higher.waiters = 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_aged_mori_candidate_uses_native_strict_swap_before_reservation():
+    """MORI's legitimate more-idle victim rule remains the first choice;
+    fairness reserves only when that normal policy still cannot place work."""
+    async def body():
+        router = make_router(
+            capacity=1_000, victim_policy="idleness",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        resident = add_program(
+            router, "resident", tokens=900,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0", acting_age=10.0)
+        resident.step_windows.append([1.0, 10.0])
+        candidate = add_paused_program(
+            router, "candidate", tokens=700, step_count=3,
+            status=ProgramStatus.REASONING)
+        candidate.step_windows.append([10.0, 1.0])
+        router.global_waiting_queue["candidate"].ready_since = (
+            time.monotonic() - 10.1)
+
+        await router._greedy_resume()
+
+        assert candidate.state == ProgramState.ACTIVE
+        assert resident.state == ProgramState.PAUSED
+        assert router._capacity_reservation is None
+        await router.client.aclose()
+    run(body())
+
+
+def test_reservation_growth_past_replica_capacity_drains_nothing():
+    """A sibling can enlarge queued demand after reservation creation. An
+    impossible refreshed requirement is cleared before any safe KV is lost."""
+    async def body():
+        router = make_router(
+            capacity=1_000, victim_policy="size",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        resident = add_program(
+            router, "resident", tokens=500,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        resident.in_flight = 1
+        owner = add_paused_program(
+            router, "owner", tokens=500, step_count=3,
+            status=ProgramStatus.REASONING)
+        router.global_waiting_queue["owner"].ready_since = (
+            time.monotonic() - 20.0)
+        await router._greedy_resume()
+        assert router._capacity_reservation is not None
+
+        owner.total_tokens = 1_000  # requirement 1,100 > replica capacity
+        resident.in_flight = 0
+        resident.status = ProgramStatus.ACTING
+        resident.acting_since = time.time()
+        await router._greedy_resume()
+
+        assert router._capacity_reservation is None
+        assert resident.state == ProgramState.ACTIVE
+        assert owner.state == ProgramState.PAUSED
+        await router.client.aclose()
+    run(body())
+
+
+def test_reservation_vacates_cpu_owner_before_admitting_victim():
+    """A CPU-tier owner is about to leave DRAM; a demoted victim may use that
+    slot instead of being incorrectly classified as discarded/waiting."""
+    async def body():
+        router = make_router(
+            capacity=1_000, cpu_cache_tokens=700,
+            victim_policy="size", use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        victim = add_program(
+            router, "victim", tokens=500,
+            status=ProgramStatus.ACTING,
+            backend_url="http://backend0", acting_age=10.0)
+        owner = add_paused_program(
+            router, "owner", tokens=600, step_count=3,
+            status=ProgramStatus.REASONING,
+            origin_backend="http://backend0")
+        router.global_waiting_queue["owner"].ready_since = (
+            time.monotonic() - 10.1)
+
+        await router._greedy_resume()
+
+        assert owner.state == ProgramState.ACTIVE
+        assert victim.state == ProgramState.PAUSED
+        victim_info = router.global_waiting_queue["victim"]
+        assert victim_info.tier == "cpu"
+        assert victim_info.origin_backend == "http://backend0"
+        await router.client.aclose()
+    run(body())
+
+
+def test_reservation_blocks_only_its_target_backend():
+    """A pinned replica drains, while unrelated replicas remain usable."""
+    async def body():
+        router = make_router(
+            num_backends=2, capacity=1_000,
+            victim_policy="size", use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        blocker = add_program(
+            router, "blocker", tokens=900,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        blocker.in_flight = 1
+        owner = add_paused_program(
+            router, "owner", tokens=500, step_count=3,
+            status=ProgramStatus.REASONING,
+            origin_backend="http://backend0")
+        small = add_paused_program(
+            router, "small", tokens=100, step_count=3,
+            status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        router.global_waiting_queue["owner"].ready_since = now - 20.0
+        router.global_waiting_queue["small"].ready_since = now
+
+        await router._greedy_resume()
+
+        assert owner.state == ProgramState.PAUSED
+        assert router._capacity_reservation is not None
+        assert router._capacity_reservation.backend_url == "http://backend0"
+        assert small.state == ProgramState.ACTIVE
+        assert small.backend_url == "http://backend1"
+        await router.client.aclose()
+    run(body())
+
+
+def test_unplaceable_aged_request_never_reserves_or_stalls_followers():
+    """Demand larger than every replica is skipped, not allowed to reserve a
+    backend that can never satisfy it."""
+    async def body():
+        router = make_router(
+            capacity=1_000, victim_policy="size",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        huge = add_paused_program(
+            router, "huge", tokens=1_000, step_count=3,
+            status=ProgramStatus.REASONING)
+        small = add_paused_program(
+            router, "small", tokens=100, step_count=3,
+            status=ProgramStatus.REASONING)
+        now = time.monotonic()
+        router.global_waiting_queue["huge"].ready_since = now - 30.0
+        router.global_waiting_queue["small"].ready_since = now
+
+        await router._greedy_resume()
+
+        assert router._capacity_reservation is None
+        assert huge.state == ProgramState.PAUSED
+        assert small.state == ProgramState.ACTIVE
+        await router.client.aclose()
+    run(body())
+
+
+def test_reservation_gates_active_sibling_without_counting_tool_time():
+    """Concurrent same-program arrivals cannot refill a reserved backend.
+    The held request is liveness, but its wait is not learned as a tool gap."""
+    async def body():
+        router = make_router(
+            capacity=1_000, victim_policy="size",
+            use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        sibling = add_program(
+            router, "sibling", tokens=600,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        sibling.in_flight = 1
+        add_paused_program(
+            router, "owner", tokens=500, step_count=3,
+            status=ProgramStatus.REASONING)
+        router.global_waiting_queue["owner"].ready_since = (
+            time.monotonic() - 20.0)
+        await router._greedy_resume()
+        assert router._capacity_reservation is not None
+
+        task = asyncio.create_task(router.update_program_before_request(
+            "sibling", sibling, PAYLOAD))
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        assert sibling.reservation_waiters == 1
+        assert sibling.in_flight == 1
+
+        # The existing request completes. Reservation-gated demand remains
+        # max-folded, but phase state becomes a safe drain victim.
+        sibling.in_flight = 0
+        router.update_program_after_request(
+            "sibling", sibling, total_tokens=600)
+        assert sibling.status == ProgramStatus.ACTING
+        await router._greedy_resume()
+        assert sibling.state == ProgramState.PAUSED
+        assert sibling.status == ProgramStatus.REASONING
+        assert sibling.acting_since is None
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert sibling.reservation_waiters == 0
+        await router.client.aclose()
+    run(body())
+
+
+def test_reservation_gate_handoff_migrates_and_serves_on_other_backend():
+    """A drained sibling must leave the special refill gate immediately.
+
+    It becomes an ordinary capacity waiter and may use an unrelated replica
+    while the original reservation remains pinned.  Merely registering it on
+    that replica without waking its request is a counted-capacity ghost.
+    """
+    async def body():
+        router = make_router(
+            num_backends=2, capacity=1_000,
+            victim_policy="size", use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        sibling = add_program(
+            router, "sibling", tokens=600,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        sibling.in_flight = 1
+        owner = add_paused_program(
+            router, "owner", tokens=500, step_count=3,
+            status=ProgramStatus.REASONING,
+            origin_backend="http://backend0")
+        # Model the owner's live capacity-wait coroutine so its reservation
+        # remains held through the resume-to-admit handoff.
+        owner.waiters = 1
+        router.global_waiting_queue["owner"].ready_since = (
+            time.monotonic() - 20.0)
+        await router._greedy_resume()
+        reservation = router._capacity_reservation
+        assert reservation is not None
+        assert reservation.backend_url == "http://backend0"
+
+        gate_task = asyncio.create_task(router.update_program_before_request(
+            "sibling", sibling, PAYLOAD))
+        await asyncio.sleep(0.02)
+        assert sibling.reservation_waiters == 1
+
+        sibling.in_flight = 0
+        router.update_program_after_request(
+            "sibling", sibling, total_tokens=600)
+        await router._greedy_resume()
+        assert sibling.state == ProgramState.PAUSED
+        await asyncio.sleep(0)
+        assert sibling.reservation_waiters == 0
+        assert sibling.waiters == 1
+
+        # backend0 stays pinned for owner; backend1 remains work-conserving.
+        await router._greedy_resume()
+        assert await asyncio.wait_for(gate_task, timeout=1.0)
+        assert sibling.state == ProgramState.ACTIVE
+        assert sibling.backend_url == "http://backend1"
+        assert sibling.waiters == 0
+        assert router._capacity_reservation is reservation
+
+        owner.waiters = 0
+        router._clear_capacity_reservation(reservation)
         await router.client.aclose()
     run(body())
 
@@ -2739,6 +3183,54 @@ def test_swap_proceeds_when_coefficient_weighted_reclaim_suffices():
         assert cand.backend_url == "http://backend0"
         assert victim.state == ProgramState.PAUSED
         assert "vic" in router.global_waiting_queue
+        await router.client.aclose()
+    run(body())
+
+
+def test_aged_actual_swap_uses_weighted_reclaim_and_keeps_cpu_budget():
+    """The fairness raw/non-decayed path still uses the configured ACTING
+    weight. It must not value a victim at full tokens, fail after demotion,
+    then restore the CPU owner on top of an over-budget victim."""
+    async def body():
+        router = make_router(
+            capacity=1_000, cpu_cache_tokens=1_000,
+            use_acting_token_decay=False, acting_token_weight=0.1,
+            victim_policy="idleness", ready_fairness_halflife=10.0)
+        backend = router.backends["http://backend0"]
+        reasoning = add_program(
+            router, "reasoning", tokens=700,
+            status=ProgramStatus.REASONING,
+            backend_url=backend.url)
+        reasoning.in_flight = 1
+        victim = add_program(
+            router, "victim", tokens=1_000,
+            status=ProgramStatus.ACTING,
+            backend_url=backend.url, acting_age=20.0)
+        victim.step_windows.append([1.0, 20.0])
+        owner = add_paused_program(
+            router, "owner", tokens=400, step_count=3,
+            status=ProgramStatus.REASONING,
+            origin_backend=backend.url)
+        owner.step_windows.append([10.0, 0.1])
+        router.global_waiting_queue["owner"].ready_since = (
+            time.monotonic() - 20.0)
+        assert backend.remaining_capacity() == 0
+
+        await router._greedy_resume()
+
+        # Partial progressive drain is allowed, but the 1,000-token victim
+        # cannot enter the modeled CPU tier while its 400-token owner remains.
+        assert owner.state == ProgramState.PAUSED
+        assert victim.state == ProgramState.PAUSED
+        assert router.global_waiting_queue["victim"].tier == "waiting"
+        cpu_load = sum(
+            info.total_tokens
+            for info in router.global_waiting_queue.values()
+            if info.tier == "cpu" and info.origin_backend == backend.url
+        )
+        assert cpu_load == 400
+        assert cpu_load <= router.cpu_cache_tokens
+        assert router._capacity_reservation is not None
         await router.client.aclose()
     run(body())
 
