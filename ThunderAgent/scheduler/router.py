@@ -1,5 +1,6 @@
 """Router with program state tracking - supports multiple backends."""
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -2944,24 +2945,46 @@ class MultiBackendRouter:
         
         If timeout (30 min), force resume the program regardless of capacity.
         """
-        if state.waiting_event is None:
+        waiting_event = state.waiting_event
+        if waiting_event is None:
             return
-        
+
+        # Do not use asyncio.wait_for(Event.wait()) here. On Python 3.10, if
+        # the Event completes and the parent is cancelled in the same loop
+        # turn, wait_for can consume the parent's cancellation and return
+        # normally. In the HTTP path that turns a disconnect into an admitted
+        # request with no backend call or finalizer. A child task plus
+        # asyncio.wait keeps timeout and parent cancellation unambiguous.
+        event_task = asyncio.create_task(waiting_event.wait())
         try:
-            await asyncio.wait_for(state.waiting_event.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            logger.warning(f"Program {program_id} wait timeout after {timeout}s, forcing resume")
-            claimed_state = await self._claim_specific_paused(program_id)
-            if claimed_state is None:
-                return
-            
-            # For new programs without origin backend, force assign to least loaded backend
-            target_backend = None
-            if claimed_state.origin_backend is None:
-                target_backend = self.select_backend_for_new_program_default()
-                logger.info(f"Force assigning new program {program_id} to {target_backend.url}")
-            
-            self._resume_program(claimed_state, target_backend=target_backend)
+            done, _ = await asyncio.wait({event_task}, timeout=timeout)
+        except BaseException:
+            event_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await event_task
+            raise
+        if event_task in done:
+            # Retrieve any unexpected child exception without adding an
+            # event-loop handoff after the admission signal.
+            await event_task
+            return
+
+        event_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await event_task
+        logger.warning(
+            f"Program {program_id} wait timeout after {timeout}s, forcing resume")
+        claimed_state = await self._claim_specific_paused(program_id)
+        if claimed_state is None:
+            return
+
+        # For new programs without origin backend, force assign to least loaded backend
+        target_backend = None
+        if claimed_state.origin_backend is None:
+            target_backend = self.select_backend_for_new_program_default()
+            logger.info(f"Force assigning new program {program_id} to {target_backend.url}")
+
+        self._resume_program(claimed_state, target_backend=target_backend)
 
     def get_program_stats(self) -> Dict[str, Any]:
         """Get statistics about all programs."""

@@ -1564,6 +1564,74 @@ def test_new_sibling_cannot_bypass_resumed_waiter_handoff():
     run(body())
 
 
+def test_cancelled_handoff_waiter_preserves_and_serves_gated_sibling():
+    """Disconnecting the grandfathered waiter cannot kill or deadlock a
+    newer same-id request held behind the reservation."""
+    async def body():
+        router = make_router(
+            num_backends=2, capacity=1_000,
+            victim_policy="size", use_acting_token_decay=False,
+            ready_fairness_halflife=10.0)
+        resident = add_program(
+            router, "resident", tokens=200,
+            status=ProgramStatus.REASONING,
+            backend_url="http://backend0")
+        resident.in_flight = 1
+        higher = add_paused_program(
+            router, "higher", tokens=100, step_count=3,
+            status=ProgramStatus.REASONING,
+            origin_backend="http://backend0")
+        lower = add_paused_program(
+            router, "lower", tokens=600, step_count=3,
+            status=ProgramStatus.REASONING,
+            origin_backend="http://backend0")
+        now = time.monotonic()
+        router.global_waiting_queue["higher"].ready_since = now - 30.0
+        router.global_waiting_queue["lower"].ready_since = now - 20.0
+        lower.waiters = 1  # keep the reservation through owner handoff
+
+        handoff = asyncio.create_task(router._wait_for_resume_or_release(
+            "higher", higher, ready_since=now - 30.0))
+        await asyncio.sleep(0)
+        await router._greedy_resume()
+        reservation = router._capacity_reservation
+        assert reservation is not None and reservation.state is lower
+
+        # Keep the resumed handoff waiter parked so a newer sibling reaches
+        # the reservation-specific gate first.
+        router._weight_sync_active = True
+        router._weight_sync_event.clear()
+        gated = asyncio.create_task(router._wait_while_capacity_reserved(
+            "higher", higher, now))
+        await asyncio.sleep(0)
+        assert higher.waiters == 1
+        assert higher.reservation_waiters == 1
+
+        handoff.cancel()
+        await asyncio.gather(handoff, return_exceptions=True)
+        assert router.programs.get("higher") is higher
+        assert higher.status == ProgramStatus.ACTING
+        assert higher.waiters == 0
+
+        router._weight_sync_active = False
+        router._weight_sync_event.set()
+        await router._greedy_resume()
+        assert lower.state == ProgramState.ACTIVE
+        assert higher.state == ProgramState.PAUSED
+        await asyncio.sleep(0)
+        await router._greedy_resume()
+
+        assert await asyncio.wait_for(gated, timeout=1.0)
+        assert higher.state == ProgramState.ACTIVE
+        assert higher.backend_url == "http://backend1"
+        assert higher.reservation_waiters == 0
+
+        lower.waiters = 0
+        router._clear_capacity_reservation(reservation)
+        await router.client.aclose()
+    run(body())
+
+
 def test_aged_mori_candidate_uses_native_strict_swap_before_reservation():
     """MORI's legitimate more-idle victim rule remains the first choice;
     fairness reserves only when that normal policy still cannot place work."""

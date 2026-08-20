@@ -879,6 +879,57 @@ def test_clean_disconnect_releases_promoted_paused_program():
     run(body())
 
 
+def test_disconnect_at_resume_then_weight_sync_does_not_lose_cancellation():
+    """Python 3.10 wait_for could consume cancellation when resume and
+    disconnect landed together. If weight sync began in that handoff, the
+    orphan gate later committed admission although the route had returned
+    499, leaking in-flight counts forever without a backend request."""
+    async def body():
+        backend_calls = {"n": 0}
+
+        def handler(request):
+            backend_calls["n"] += 1
+            return httpx.Response(200, json=USAGE_RESP)
+
+        app, router = make_app(handler)
+        state = router.get_or_create_program("p1")
+        state.total_tokens = 800
+        state.step_count = 3
+        state.state = ProgramState.PAUSED
+        state.waiting_event = asyncio.Event()
+        router._add_to_global_waiting_queue_sync("p1", state, backend=None)
+
+        disconnect = asyncio.Event()
+        task = asyncio.create_task(raw_chat(
+            app, {"program_id": "p1",
+                  "messages": [{"role": "user", "content": "hi"}]},
+            disconnect_event=disconnect))
+        await asyncio.sleep(0.05)
+        assert state.waiters == 1
+
+        claimed = await router._claim_specific_paused("p1")
+        router._resume_program(
+            claimed, target_backend=router.get_default_backend())
+        # Both coroutines are now runnable but neither has received another
+        # event-loop turn. Close the next barrier and disconnect in this exact
+        # handoff window.
+        await router.begin_weight_sync()
+        disconnect.set()
+
+        done, _ = await asyncio.wait({task}, timeout=1.0)
+        assert task in done
+        assert await task == 499
+        assert backend_calls["n"] == 0
+        assert router.requests_in_flight == 0
+        assert state.in_flight == 0
+        assert "p1" not in router.programs
+        assert not router.get_default_backend()._programs
+
+        await router.end_weight_sync()
+        await router.client.aclose()
+    run(body())
+
+
 def test_concurrent_same_id_disconnects_leave_no_ghost():
     """Two fresh same-id requests, both abandoned: the first rollback sees
     a live sibling and defers; the second is the last one out and must
