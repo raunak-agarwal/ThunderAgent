@@ -633,11 +633,70 @@ class MultiBackendRouter:
 
     async def update_program_before_request(self, program_id: str, state: Program, payload: Dict[str, Any]) -> bool:
         """Update program state before sending request to vLLM.
-        
+
         If scheduling_enabled=False (default mode): pure proxy, no capacity checks.
         If scheduling_enabled=True (tr mode): wait for scheduler to resume if PAUSED.
-        
+
         Returns: True if can proceed
+        """
+        # Memory-claim wait clock: _admission_flow registers ONE wait-start
+        # timestamp for this request the first time it actually blocks
+        # (weight-sync barrier or resume queue) and keeps it across both
+        # waits, so barrier time counts toward the same continuous wait.
+        # This wrapper removes exactly that timestamp on every exit —
+        # admission, refusal, error, or cancellation — so a sibling's (or a
+        # future request's) wait is never inherited from a dead request.
+        wait_token: List[object] = []
+        try:
+            ok = await self._admission_flow(program_id, state, payload, wait_token)
+        except BaseException:
+            self._claim_wait_end(state, wait_token, admitted=False)
+            raise
+        self._claim_wait_end(state, wait_token, admitted=ok)
+        return ok
+
+    def _claim_wait_begin(self, state: Program, wait_token: List[object]) -> None:
+        """Register this request's wait-start timestamp (once per request).
+
+        No-op when the claim feature is disabled — no wait clock is kept,
+        keeping disabled behavior identical to the no-claim scheduler.
+        """
+        if not self.memory_claim_enabled or wait_token:
+            return
+        token = object()
+        wait_token.append(token)
+        state.wait_starts[token] = time.time()
+
+    def _claim_wait_end(self, state: Program, wait_token: List[object],
+                        admitted: bool) -> None:
+        """Remove this request's wait-start timestamp and settle the claim.
+
+        Removes ONLY this request's own entry. If the program owns the
+        active claim and this was its last live waiting request, the claim
+        ends here: satisfied when the request was admitted (e.g. an ACTIVE
+        program's request held only at the weight-sync barrier — no resume
+        pass runs for it), abandoned when it was cancelled, errored, or
+        refused. Owners admitted through _resume_program end their claim
+        there instead, before their waiter coroutines run.
+        """
+        if not wait_token:
+            return
+        started = state.wait_starts.pop(wait_token[0], None)
+        wait_token.clear()
+        claim = self._claim
+        if (claim is not None and claim.program_id == state.program_id
+                and not state.wait_starts):
+            total = (time.time() - started) if started is not None else None
+            self._end_claim(satisfied=admitted, total_wait=total,
+                            reason="" if admitted else "last waiting request gone")
+
+    async def _admission_flow(self, program_id: str, state: Program,
+                              payload: Dict[str, Any],
+                              wait_token: List[object]) -> bool:
+        """Body of update_program_before_request; see its docstring.
+
+        The wrapper owns wait-clock cleanup; this flow only registers the
+        timestamp at the points where the request actually blocks.
         """
         # Capture arrival BEFORE any barrier wait: the previous step's tool
         # call factually ends when its next request arrives, and from that
@@ -665,6 +724,10 @@ class MultiBackendRouter:
             # active client's request is held here, and gets collected out
             # from under it (503).
             state.waiters += 1
+            # Wait clock starts here: barrier time counts toward the
+            # program's admission wait (the tool call factually ended at
+            # arrival, and from the client's view the request is waiting).
+            self._claim_wait_begin(state, wait_token)
             try:
                 await self._await_weight_sync_barrier()
             except asyncio.CancelledError:
@@ -748,6 +811,11 @@ class MultiBackendRouter:
         if state.waiting_event is not None:
             state.status = ProgramStatus.REASONING
             state.acting_since = None
+            # Registered BEFORE the waiter kick inside the wait, so the
+            # kicked reconcile already sees this request's wait. A request
+            # that already waited at the barrier keeps its original
+            # timestamp (begin is once-per-request).
+            self._claim_wait_begin(state, wait_token)
             await self._wait_for_resume_or_release(program_id, state)
             if self.programs.get(program_id) is not state:
                 # Released while queued (explicit /programs/release): the
@@ -781,6 +849,7 @@ class MultiBackendRouter:
                 state.state = ProgramState.PAUSED
                 self._add_to_global_waiting_queue_sync(program_id, state, backend=None)
                 logger.debug(f"Queued new program {program_id} (tokens={state.total_tokens})")
+                self._claim_wait_begin(state, wait_token)
                 await self._wait_for_resume_or_release(program_id, state)
                 if self.programs.get(program_id) is not state:
                     # Released while queued: refuse instead of proxying
