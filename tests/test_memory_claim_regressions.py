@@ -240,3 +240,67 @@ def test_owner_swap_never_demotes_without_placing():
         await asyncio.gather(task, return_exceptions=True)
         await router.client.aclose()
     run(body())
+
+
+def test_nonowner_swap_reclaim_uses_min_units_on_claim_target():
+    """Cycle-2 finding: for a NON-owner candidate on the claim target the
+    capacity view is min(decayed free, real free - protected); a victim
+    demotion is only guaranteed to raise a min by the SMALLER of its
+    terms' rises (tool_coefficient x tokens on the real side). Crediting
+    the decayed counted weight alone overestimated recovery whenever the
+    real-unit term binds, demoted every victim, and still placed nothing.
+
+    Setup (capacity 10,000; idleness policy; weight 0.5; decay on):
+    REASONING 3,000 generating resident; two just-started ACTING 2,000
+    victims; claim owner queued with need 8,100 aged ~5s so protected is
+    ~4,000 (< real free 4,700: headroom demotion is a no-op); non-owner
+    candidate requiring 3,100. Real-side recovery per victim is only
+    0.5*2000+100 = 1,100, so neither the owner (4,700+2,200 < 8,100) nor
+    the candidate (700+2,200 < 3,100) can be placed by the swap — the
+    correct outcome is to demote NOTHING.
+    """
+    async def body():
+        router = make_router(capacity=10_000, victim_policy="idleness",
+                             acting_token_weight=0.5)
+        b0 = router.backends["http://backend0"]
+        add_program(router, "gen", tokens=3_000,
+                    status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        add_program(router, "v1", tokens=2_000, status=ProgramStatus.ACTING,
+                    backend_url="http://backend0", acting_age=1.0)
+        add_program(router, "v2", tokens=2_000, status=ProgramStatus.ACTING,
+                    backend_url="http://backend0", acting_age=1.0)
+        assert b0.remaining_capacity() == 4_700
+
+        big_payload = {"messages": [{"role": "user", "content": "o" * 60_000}]}
+        owner = router.get_or_create_program("owner")
+        owner_task = asyncio.create_task(
+            router.update_program_before_request("owner", owner, big_payload))
+        await asyncio.sleep(0.05)
+        assert "owner" in router.global_waiting_queue
+        owner.total_tokens = 8_000
+        router.global_waiting_queue["owner"].total_tokens = 8_000
+        age_wait(owner, 5.0)  # protected ~= need/2 ~= 4,000 < free 4,700
+
+        cand = router.get_or_create_program("cand")
+        cand_task = asyncio.create_task(
+            router.update_program_before_request("cand", cand, big_payload))
+        await asyncio.sleep(0.05)
+        cand.total_tokens = 3_000
+        router.global_waiting_queue["cand"].total_tokens = 3_000
+
+        await router._reconcile()
+
+        # The infeasible swaps were skipped for BOTH candidates: no victim
+        # demoted, nobody placed into the floor, capacity untouched.
+        assert router._claim is not None and router._claim.program_id == "owner"
+        assert "v1" in b0._programs and "v2" in b0._programs
+        assert owner.state == ProgramState.PAUSED
+        assert cand.state == ProgramState.PAUSED
+        assert b0.remaining_capacity() == 4_700
+
+        for t in (owner_task, cand_task):
+            t.cancel()
+        await asyncio.gather(owner_task, cand_task, return_exceptions=True)
+        await router.client.aclose()
+    run(body())

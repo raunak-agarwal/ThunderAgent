@@ -2372,23 +2372,37 @@ class MultiBackendRouter:
             # the capacity view uses — a decayed victim frees less counted
             # weight than its raw tokens, and with decay off an ACTING
             # victim frees only its tool_coefficient-weighted share — so we
-            # never demote without placing. For the claim owner on its
-            # target the view is REAL free capacity
-            # (remaining_capacity()), where pausing an ACTING victim frees
-            # tool_coefficient × tokens plus its buffer — NOT the decayed
-            # weight, and not the raw token count either (with weight < 1
-            # an ACTING resident only ever counted the weighted share, so
-            # only that much real free comes back).
+            # never demote without placing. The reclaim units must match
+            # the capacity view for THIS candidate on THIS backend:
+            #  - no claim here: counted_resume_weight (decayed under decay,
+            #    else coefficient-weighted) — the base behavior;
+            #  - claim owner on its target: the view is REAL free capacity
+            #    (remaining_capacity()), which rises tool_coefficient ×
+            #    tokens + buffer per demotion — NOT the decayed weight, and
+            #    not raw tokens either (an ACTING resident only ever
+            #    counted the weighted share, so only that much comes back);
+            #  - non-owner on the target: the view is min(decayed, real −
+            #    protected), and a demotion is only guaranteed to raise a
+            #    min by the SMALLER of its terms' rises (min(A+x, B+y) >=
+            #    min(A,B) + min(x,y)) — crediting the decayed weight alone
+            #    overestimated recovery whenever the real-unit term binds
+            #    and demoted victims without placing the candidate.
+            claim_on_backend = (
+                snap is not None and backend.url == snap.claim.backend_url)
             owner_on_target = (
-                snap is not None
-                and candidate.program_id == snap.claim.program_id
-                and backend.url == snap.claim.backend_url)
-            reclaimable = sum(
-                (backend.tool_coefficient * victim.total_tokens
-                 if owner_on_target
-                 else backend.counted_resume_weight(victim, now))
-                + BUFFER_PER_PROGRAM
-                for _, victim in victims)
+                claim_on_backend
+                and candidate.program_id == snap.claim.program_id)
+
+            def _victim_reclaim(victim: Program) -> float:
+                counted = backend.counted_resume_weight(victim, now)
+                if not claim_on_backend:
+                    return counted + BUFFER_PER_PROGRAM
+                real = backend.tool_coefficient * victim.total_tokens
+                if owner_on_target:
+                    return real + BUFFER_PER_PROGRAM
+                return min(counted, real) + BUFFER_PER_PROGRAM
+
+            reclaimable = sum(_victim_reclaim(victim) for _, victim in victims)
             if _capacity(backend) + reclaimable < required_tokens:
                 continue
             for pid, victim in victims:
