@@ -112,6 +112,7 @@ class MultiBackendRouter:
         require_capacity: bool = True,
         memory_claim_halflife: float = 5.0,
         memory_claim_max_wait: float = 60.0,
+        memory_claim_min_wait: float = 0.0,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
@@ -125,6 +126,10 @@ class MultiBackendRouter:
             raise ValueError(
                 f"memory_claim_max_wait ({memory_claim_max_wait!r}) must be >= "
                 f"memory_claim_halflife ({memory_claim_halflife!r})")
+        if not (memory_claim_min_wait >= 0.0 and math.isfinite(memory_claim_min_wait)):
+            raise ValueError(
+                f"memory_claim_min_wait must be finite and >= 0, "
+                f"got {memory_claim_min_wait!r}")
         # "size": smallest-context-first (ThunderAgent paper). "idleness":
         # MORI-style — pause the most idle, resume the least idle, with
         # context size as tie-break.
@@ -188,6 +193,13 @@ class MultiBackendRouter:
         # identical to the no-claim scheduler.
         self.memory_claim_halflife = memory_claim_halflife
         self.memory_claim_max_wait = memory_claim_max_wait
+        # Activation threshold: a claim may only exist while its owner's
+        # wait >= min_wait. Below it the scheduler behaves exactly like the
+        # claim-less greedy scheduler (no floor, no demotion, no fast path);
+        # the wait CLOCK still runs from the true queue time, so at
+        # activation protected(w) starts from the full wait, not zero.
+        # 0 (default) = a claim may start immediately (previous behavior).
+        self.memory_claim_min_wait = memory_claim_min_wait
         self._claim: Optional[MemoryClaim] = None
         # Observability counters (spec: claims started / satisfied / total
         # seconds a claim was active). claims_active_seconds accumulates
@@ -1293,14 +1305,14 @@ class MultiBackendRouter:
         claim = self._claim
         if claim is None:
             return None
+        if now is None:
+            now = time.time()
         state = self.programs.get(claim.program_id)
-        if state is None or not self._claim_eligible(state):
+        if state is None or not self._claim_eligible(state, now):
             return None
         backend = self.backends.get(claim.backend_url)
         if backend is None:
             return None
-        if now is None:
-            now = time.time()
         from ..backend.state import BUFFER_PER_PROGRAM
         need = state.total_tokens + BUFFER_PER_PROGRAM
         if (backend.cache_config
@@ -1315,8 +1327,8 @@ class MultiBackendRouter:
         return ClaimSnapshot(claim, state, backend, need, wait_s,
                              self._protected_tokens(need, wait_s))
 
-    @staticmethod
-    def _claim_eligible(state: Program) -> bool:
+    def _claim_eligible(self, state: Program,
+                        now: Optional[float] = None) -> bool:
         """Whether a program may own the claim: request-ready (REASONING
         with a live waiting request) AND actually queued for capacity
         (PAUSED). Merely holding a wait timestamp is not enough — a
@@ -1326,10 +1338,25 @@ class MultiBackendRouter:
         claiming for either demotes tool-call residents to protect memory
         the "owner" already holds. Barrier time still counts toward the
         wait CLOCK; ownership begins when the program actually queues.
+
+        With --memory-claim-min-wait set, the program must additionally
+        have waited at least that long: this single gate covers claim
+        START (_update_claim selection), CONTINUATION (an active claim
+        whose owner's oldest waiter is cancelled, leaving a survivor
+        younger than the threshold, ends on the next reconcile), and
+        ENFORCEMENT (_claim_snapshot reports no claim, so no floor, no
+        demotion, no fast path). Waits shorter than the threshold see the
+        plain greedy scheduler.
         """
-        return (state.status == ProgramStatus.REASONING
+        if not (state.status == ProgramStatus.REASONING
                 and bool(state.wait_starts)
-                and state.state == ProgramState.PAUSED)
+                and state.state == ProgramState.PAUSED):
+            return False
+        if self.memory_claim_min_wait <= 0.0:
+            return True
+        if now is None:
+            now = time.time()
+        return state.wait_seconds(now) >= self.memory_claim_min_wait
 
     def _choose_claim_backend(self, state: Program, need: int) -> Optional[BackendState]:
         """Target backend for a claim owned by `state`.
@@ -1378,7 +1405,7 @@ class MultiBackendRouter:
         claim = self._claim
         if claim is not None:
             state = self.programs.get(claim.program_id)
-            if state is None or not self._claim_eligible(state):
+            if state is None or not self._claim_eligible(state, now):
                 self._end_claim(satisfied=False, reason="owner no longer eligible")
             else:
                 need = state.total_tokens + BUFFER_PER_PROGRAM
@@ -1412,7 +1439,8 @@ class MultiBackendRouter:
             # floor for them would starve everyone else permanently, and
             # the queue-wait timeout remains their only escape.
             candidates = sorted(
-                (s for s in self.programs.values() if self._claim_eligible(s)),
+                (s for s in self.programs.values()
+                 if self._claim_eligible(s, now)),
                 key=lambda s: s.oldest_wait_start())
             for owner in candidates:
                 need = owner.total_tokens + BUFFER_PER_PROGRAM

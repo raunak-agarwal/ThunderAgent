@@ -65,6 +65,12 @@ def main() -> int:
                         help="Wait in seconds at which the memory claim covers the "
                              "owner's full requirement exactly; must be >= the claim "
                              "half-life (default: 60.0)")
+    parser.add_argument("--memory-claim-min-wait", type=float, default=0.0,
+                        help="Activation threshold in seconds: a memory claim only "
+                             "exists while its owner has waited at least this long; "
+                             "shorter waits see the plain greedy scheduler. The "
+                             "protection curve still uses the full wait at "
+                             "activation (default: 0 = claim may start immediately)")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -94,6 +100,7 @@ def main() -> int:
         cpu_cache_tokens=args.cpu_cache_tokens,
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_max_wait=args.memory_claim_max_wait,
+        memory_claim_min_wait=args.memory_claim_min_wait,
     )
     set_config(config)
     

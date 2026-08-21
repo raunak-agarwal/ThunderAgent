@@ -81,6 +81,13 @@ class Config:
     # Wait (seconds) at which the claim stops growing asymptotically and
     # covers the owner's full need exactly. Must be >= memory_claim_halflife.
     memory_claim_max_wait: float = 60.0
+    # Activation threshold (seconds): a claim only exists while its owner
+    # has waited at least this long; shorter waits see the plain greedy
+    # scheduler (no floor, no demotions). The wait clock still runs from
+    # the true queue time, so at activation protected(w) starts from the
+    # full wait, not zero. Must be finite and >= 0; 0 = a claim may start
+    # immediately.
+    memory_claim_min_wait: float = 0.0
 
 
 # Global config instance (set by __main__.py before app starts)

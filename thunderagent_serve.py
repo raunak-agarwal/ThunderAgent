@@ -59,6 +59,11 @@ def main() -> int:
                     help="Wait in seconds at which the memory claim covers the owner's "
                          "full requirement exactly; must be >= the half-life "
                          "(default: 60.0)")
+    ap.add_argument("--memory-claim-min-wait", type=float, default=0.0,
+                    help="Activation threshold in seconds: a memory claim only exists "
+                         "while its owner has waited at least this long; shorter waits "
+                         "see the plain greedy scheduler. The protection curve still "
+                         "uses the full wait at activation (default: 0 = immediate)")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
                     help="Auto-release programs idle for this long (0 disables). "
                          "Deliberately ON here (the stock CLI defaults to 0): our "
@@ -107,6 +112,7 @@ def main() -> int:
         cpu_cache_tokens=args.cpu_cache_tokens,
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_max_wait=args.memory_claim_max_wait,
+        memory_claim_min_wait=args.memory_claim_min_wait,
     )
     set_config(cfg)
 
@@ -129,6 +135,7 @@ def main() -> int:
         cpu_cache_tokens=args.cpu_cache_tokens,
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_max_wait=args.memory_claim_max_wait,
+        memory_claim_min_wait=args.memory_claim_min_wait,
         # router.start() now also fails closed without a capacity reading in
         # tr mode; keep --no-require-capacity working as the escape hatch.
         require_capacity=args.require_capacity,
