@@ -50,6 +50,15 @@ def main() -> int:
     ap.add_argument("--victim-policy", default="size", choices=["size", "idleness"],
                     help="'size' = smallest context first (paper), 'idleness' = MORI-style "
                          "most-idle-first pause / least-idle-first resume")
+    ap.add_argument("--memory-claim-halflife", type=float, default=5.0,
+                    help="Half-life in seconds for the growing memory claim: the "
+                         "longest-waiting request-ready program protects "
+                         "ceil(need*(1-2^(-wait/halflife))) tokens on one backend. "
+                         "0 disables the feature (default: 5.0)")
+    ap.add_argument("--memory-claim-max-wait", type=float, default=60.0,
+                    help="Wait in seconds at which the memory claim covers the owner's "
+                         "full requirement exactly; must be >= the half-life "
+                         "(default: 60.0)")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
                     help="Auto-release programs idle for this long (0 disables). "
                          "Deliberately ON here (the stock CLI defaults to 0): our "
@@ -96,6 +105,8 @@ def main() -> int:
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
+        memory_claim_halflife=args.memory_claim_halflife,
+        memory_claim_max_wait=args.memory_claim_max_wait,
     )
     set_config(cfg)
 
@@ -116,6 +127,8 @@ def main() -> int:
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
+        memory_claim_halflife=args.memory_claim_halflife,
+        memory_claim_max_wait=args.memory_claim_max_wait,
         # router.start() now also fails closed without a capacity reading in
         # tr mode; keep --no-require-capacity working as the escape hatch.
         require_capacity=args.require_capacity,

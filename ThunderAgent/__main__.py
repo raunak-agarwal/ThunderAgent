@@ -55,6 +55,16 @@ def main() -> int:
                         help="Pause/resume ordering: 'size' = smallest context first "
                              "(ThunderAgent paper), 'idleness' = most idle first on pause, "
                              "least idle first on resume (MORI-style)")
+    parser.add_argument("--memory-claim-halflife", type=float, default=5.0,
+                        help="Half-life in seconds for the growing memory claim: the "
+                             "longest-waiting request-ready program protects "
+                             "ceil(need*(1-2^(-wait/halflife))) tokens on one backend, "
+                             "which other programs may not use. 0 disables the claim "
+                             "feature entirely (default: 5.0)")
+    parser.add_argument("--memory-claim-max-wait", type=float, default=60.0,
+                        help="Wait in seconds at which the memory claim covers the "
+                             "owner's full requirement exactly; must be >= the claim "
+                             "half-life (default: 60.0)")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -82,6 +92,8 @@ def main() -> int:
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
+        memory_claim_halflife=args.memory_claim_halflife,
+        memory_claim_max_wait=args.memory_claim_max_wait,
     )
     set_config(config)
     

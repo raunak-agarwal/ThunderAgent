@@ -68,6 +68,19 @@ class Config:
     # accept the re-prefill cost opt in explicitly (thunderagent_serve.py
     # uses 1800).
     program_lease_seconds: float = 0.0
+    # Growing memory claim (tr mode): the request-ready program that has
+    # waited longest holds a claim — an amount of memory on one backend that
+    # other programs may not use. The claim starts at zero and grows with
+    # waiting time w as protected(w) = ceil(need × (1 − 2^(−w/halflife)))
+    # toward the full requirement (need = total_tokens + BUFFER_PER_PROGRAM),
+    # so freed memory converts into a reservation gradually instead of being
+    # eaten chunk by chunk by smaller programs admitted behind the waiter.
+    # 0 disables the feature entirely (admission behavior is then identical
+    # to the no-claim scheduler). Must be finite and >= 0.
+    memory_claim_halflife: float = 5.0
+    # Wait (seconds) at which the claim stops growing asymptotically and
+    # covers the owner's full need exactly. Must be >= memory_claim_halflife.
+    memory_claim_max_wait: float = 60.0
 
 
 # Global config instance (set by __main__.py before app starts)

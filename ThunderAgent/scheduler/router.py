@@ -4,8 +4,8 @@ import json
 import logging
 import math
 import time
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Callable, Awaitable, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, NamedTuple, Optional, Callable, Awaitable, Tuple
 
 import httpx
 from fastapi.responses import Response
@@ -39,6 +39,38 @@ class PausedInfo:
     # denied CPU admission (budget full, or no budget configured); resumed
     # by most-free placement, full re-prefill.
     tier: str = "waiting"
+
+
+@dataclass
+class MemoryClaim:
+    """The router-wide growing memory claim (at most one at any time).
+
+    Held by the request-ready program that has waited longest for
+    admission. The claim binds to one backend and protects
+    ceil(need × (1 − 2^(−wait/halflife))) tokens of REAL free capacity
+    there (never the decayed reading) from non-owner admissions, growing
+    with the owner's wait toward its full requirement — so freed memory
+    converts into a reservation gradually instead of being eaten chunk by
+    chunk by smaller programs admitted behind the waiter. The protected
+    amount is always recomputed live from the owner's current wait; this
+    object only pins the owner, the target backend, and bookkeeping.
+    """
+    program_id: str
+    backend_url: str
+    started_at: float
+    # Protected-level crossings (25/50/75/100% of need) already logged for
+    # this claim — each is logged once, as a monotonic ratchet.
+    milestones_logged: set = field(default_factory=set)
+
+
+class ClaimSnapshot(NamedTuple):
+    """One consistent read of the active claim: owner, target, and sizes."""
+    claim: MemoryClaim
+    state: Program
+    backend: BackendState
+    need: int
+    wait_s: float
+    protected: int
 
 
 class MultiBackendRouter:
@@ -78,9 +110,21 @@ class MultiBackendRouter:
         victim_policy: str = "size",
         cpu_cache_tokens: int = 0,
         require_capacity: bool = True,
+        memory_claim_halflife: float = 5.0,
+        memory_claim_max_wait: float = 60.0,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
+        if not (memory_claim_halflife >= 0.0 and math.isfinite(memory_claim_halflife)):
+            raise ValueError(
+                f"memory_claim_halflife must be finite and >= 0, "
+                f"got {memory_claim_halflife!r}")
+        # Written as a negated >= so NaN fails too (any comparison with NaN
+        # is False).
+        if not (memory_claim_max_wait >= memory_claim_halflife):
+            raise ValueError(
+                f"memory_claim_max_wait ({memory_claim_max_wait!r}) must be >= "
+                f"memory_claim_halflife ({memory_claim_halflife!r})")
         # "size": smallest-context-first (ThunderAgent paper). "idleness":
         # MORI-style — pause the most idle, resume the least idle, with
         # context size as tie-break.
@@ -138,6 +182,20 @@ class MultiBackendRouter:
 
         # Lock for atomic claim (select + pop) from global_waiting_queue.
         self.pause_resume_lock = asyncio.Lock()
+
+        # Growing memory claim (see MemoryClaim). halflife 0 disables the
+        # feature entirely: no wait clock, no claim, admission behavior
+        # identical to the no-claim scheduler.
+        self.memory_claim_halflife = memory_claim_halflife
+        self.memory_claim_max_wait = memory_claim_max_wait
+        self._claim: Optional[MemoryClaim] = None
+        # Observability counters (spec: claims started / satisfied / total
+        # seconds a claim was active). claims_active_seconds accumulates
+        # over ENDED claims; get_memory_claim_stats adds the live claim's
+        # ongoing duration when reporting.
+        self.claims_started: int = 0
+        self.claims_satisfied: int = 0
+        self.claims_active_seconds: float = 0.0
         
         # Profile configuration
         self.profile_enabled = profile_enabled
@@ -1048,6 +1106,75 @@ class MultiBackendRouter:
             if info.origin_backend in counts:
                 counts[info.origin_backend] += 1
         return counts
+
+    # -------------------------------------------------------------------------
+    # Growing Memory Claim
+    #
+    # The request-ready program that has waited longest for admission holds
+    # a claim: an amount of REAL free capacity on one backend that non-owner
+    # admissions must leave untouched. protected(w) grows from 0 with the
+    # owner's wait w toward its full requirement, so waiting converts into
+    # reserved memory gradually — small programs may still be admitted into
+    # free memory ABOVE the claim, and the owner is admitted the moment real
+    # free capacity covers its full need. All claim arithmetic uses
+    # remaining_capacity() (real free, with in-flight and retired holds
+    # counted); remaining_capacity_with_decay() is never consulted for any
+    # claim-related check.
+    # -------------------------------------------------------------------------
+
+    @property
+    def memory_claim_enabled(self) -> bool:
+        """Whether the growing-memory-claim feature is active.
+
+        halflife 0 disables it entirely — no wait clock is kept and no
+        claim ever starts, so admission behavior is identical to the
+        no-claim scheduler. The claim is a tr-mode (capacity scheduling)
+        mechanism; default mode has no admission waits to convert.
+        """
+        return self.scheduling_enabled and self.memory_claim_halflife > 0
+
+    def _protected_tokens(self, need: int, wait_s: float) -> int:
+        """protected(w) = ceil(need × (1 − 2^(−w/halflife))), clamped to need.
+
+        0 at w=0, monotonically increasing, and exactly need once
+        w >= memory_claim_max_wait (the asymptote is snapped closed so the
+        owner's full requirement is protected in bounded time).
+        """
+        if wait_s >= self.memory_claim_max_wait:
+            return need
+        if wait_s <= 0 or need <= 0:
+            return 0
+        frac = 1.0 - 2.0 ** (-wait_s / self.memory_claim_halflife)
+        return min(need, math.ceil(need * frac))
+
+    def _end_claim(self, satisfied: bool, total_wait: Optional[float] = None,
+                   reason: str = "") -> None:
+        """End the active claim (idempotent) and update the counters.
+
+        satisfied=True means the owner was admitted; False covers every
+        other end (last waiting request cancelled or errored, program
+        released, owner otherwise no longer eligible). Ending always kicks
+        the scheduler so the next-longest eligible waiter can start a fresh
+        claim — computed from its OWN wait time — without waiting a tick.
+        """
+        claim = self._claim
+        if claim is None:
+            return
+        self._claim = None
+        now = time.time()
+        self.claims_active_seconds += max(0.0, now - claim.started_at)
+        if satisfied:
+            self.claims_satisfied += 1
+        if total_wait is None:
+            state = self.programs.get(claim.program_id)
+            total_wait = state.wait_seconds(now) if state is not None else 0.0
+        logger.info(
+            f"Memory claim ended for program {claim.program_id} on "
+            f"{claim.backend_url}: {'satisfied' if satisfied else 'abandoned'}"
+            f"{' (' + reason + ')' if reason else ''}, total wait "
+            f"{total_wait:.2f}s, claim active "
+            f"{max(0.0, now - claim.started_at):.2f}s")
+        self.kick_scheduler()
 
     # -------------------------------------------------------------------------
     # Capacity-based Scheduling (pause/resume)

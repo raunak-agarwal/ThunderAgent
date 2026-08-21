@@ -4,7 +4,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Deque, List, Optional, TYPE_CHECKING
+from typing import Deque, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..profile.state import ProfileState
@@ -98,6 +98,28 @@ class Program:
     reasoning_since: Optional[float] = None
     step_windows: Deque[List[float]] = field(
         default_factory=lambda: deque(maxlen=IDLENESS_WINDOW_STEPS), repr=False)
+    # Admission wait clock (growing memory claim): one entry per request
+    # coroutine currently waiting for admission — resume queue or
+    # weight-sync barrier — keyed by a per-request token and holding the
+    # time.time() the wait began. Time inside a tool call (no pending
+    # request) never appears here, and a cancelled or errored request
+    # removes ONLY its own entry, so a new request never inherits a dead
+    # request's age. Several requests can wait at once; the program's wait
+    # is measured from the OLDEST live entry.
+    wait_starts: Dict[object, float] = field(default_factory=dict, repr=False)
+
+    def oldest_wait_start(self) -> Optional[float]:
+        """time.time() of the oldest live waiting request, or None."""
+        return min(self.wait_starts.values()) if self.wait_starts else None
+
+    def wait_seconds(self, now: Optional[float] = None) -> float:
+        """Seconds the program has been waiting for admission (0 if not)."""
+        oldest = self.oldest_wait_start()
+        if oldest is None:
+            return 0.0
+        if now is None:
+            now = time.time()
+        return max(0.0, now - oldest)
 
     def idleness(self, now: Optional[float] = None) -> float:
         """Fraction of recent wall-clock time spent in tool calls (MORI's ι).
