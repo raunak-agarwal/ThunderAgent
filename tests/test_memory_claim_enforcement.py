@@ -293,13 +293,17 @@ def test_direct_admission_floor():
                              status=ProgramStatus.REASONING,
                              backend_url="http://backend1")
 
-        # Owner waiting ONLY via wait_starts (e.g. at the weight-sync
-        # barrier): REASONING, not queued, not registered anywhere. The
-        # fairness gate therefore does not fire and the claim floor alone
-        # governs backend0. Aged past max_wait: protected == need exactly.
-        owner = router.get_or_create_program("owner")
-        owner.status = ProgramStatus.REASONING
-        owner.total_tokens = 7900
+        # Owner: a CPU-tier queued program with origin backend1 whose claim
+        # was RE-TARGETED to backend0 (origin unhealthy at claim time).
+        # This is the configuration where the direct-admission floor is
+        # load-bearing: the fairness gate only claims the owner's placement
+        # domain (backend1, via the CPU-tier origin affinity), so new
+        # arrivals may still be admitted directly onto backend0 — and only
+        # the claim floor keeps them out of the protected zone there.
+        # Aged past max_wait: protected == need exactly.
+        owner = add_paused_program(router, "owner", tokens=7900, step_count=3,
+                                   status=ProgramStatus.REASONING,
+                                   origin_backend="http://backend1")
         start_wait(owner, router.memory_claim_max_wait + 100.0)
         need = owner.total_tokens + BUFFER_PER_PROGRAM  # 8000 == protected
 
@@ -320,10 +324,17 @@ def test_direct_admission_floor():
         assert router._select_backend_for_new_program(
             owner.total_tokens, owner) == "http://backend0"
 
-        # With room elsewhere, a blocked-on-target program goes to the OTHER
-        # backend rather than dipping into the protected zone.
+        # backend1 stays off-limits for a different reason — the fairness
+        # gate claims the CPU-tier owner's origin domain — so even with
+        # room there a new program is not admitted onto it.
         b1_occ.total_tokens = 3000
-        assert router._select_backend_for_new_program(5000) == "http://backend1"
+        assert router._select_backend_for_new_program(5000) is None
+
+        # Once the claim ends, the floor on backend0 lifts immediately:
+        # the same 5000-token program is admitted there (the fairness gate
+        # still protects only backend1, the owner's origin).
+        router._end_claim(satisfied=False)
+        assert router._select_backend_for_new_program(5000) == "http://backend0"
 
         await router.client.aclose()
     run(body())

@@ -706,7 +706,12 @@ class MultiBackendRouter:
         started = state.wait_starts.pop(wait_token[0], None)
         wait_token.clear()
         claim = self._claim
+        # Identity check, not just the id string: a stale waiter of a
+        # released-and-RECREATED program must not end the claim the new
+        # object earned (the old object's empty wait_starts says nothing
+        # about the live program's waiters).
         if (claim is not None and claim.program_id == state.program_id
+                and self.programs.get(state.program_id) is state
                 and not state.wait_starts):
             total = (time.time() - started) if started is not None else None
             self._end_claim(satisfied=admitted, total_wait=total,
@@ -1287,8 +1292,7 @@ class MultiBackendRouter:
         if claim is None:
             return None
         state = self.programs.get(claim.program_id)
-        if (state is None or not state.wait_starts
-                or state.status != ProgramStatus.REASONING):
+        if state is None or not self._claim_eligible(state):
             return None
         backend = self.backends.get(claim.backend_url)
         if backend is None:
@@ -1297,33 +1301,58 @@ class MultiBackendRouter:
             now = time.time()
         from ..backend.state import BUFFER_PER_PROGRAM
         need = state.total_tokens + BUFFER_PER_PROGRAM
+        if (backend.cache_config
+                and need > backend.cache_config.total_tokens_capacity):
+            # The owner outgrew what the target can EVER hold (e.g. a wild
+            # char-ratio estimate): a floor derived from it could exceed
+            # total capacity and freeze the backend behind an unreachable
+            # protected level. Report no active claim; _update_claim ends
+            # and re-selects promptly.
+            return None
         wait_s = state.wait_seconds(now)
         return ClaimSnapshot(claim, state, backend, need, wait_s,
                              self._protected_tokens(need, wait_s))
 
-    def _choose_claim_backend(self, state: Program) -> Optional[BackendState]:
+    @staticmethod
+    def _claim_eligible(state: Program) -> bool:
+        """Whether a program may own the claim: request-ready (REASONING
+        with a live waiting request) AND actually queued for capacity
+        (PAUSED). Merely holding a wait timestamp is not enough — a
+        program parked only at the weight-sync barrier is still
+        GPU-resident (its admission consumes no new capacity), and a
+        just-admitted owner's waiter coroutines may not have run yet;
+        claiming for either demotes tool-call residents to protect memory
+        the "owner" already holds. Barrier time still counts toward the
+        wait CLOCK; ownership begins when the program actually queues.
+        """
+        return (state.status == ProgramStatus.REASONING
+                and bool(state.wait_starts)
+                and state.state == ProgramState.PAUSED)
+
+    def _choose_claim_backend(self, state: Program, need: int) -> Optional[BackendState]:
         """Target backend for a claim owned by `state`.
 
         The owner's origin backend if its cached state plausibly lives
-        there — a CPU-tier paused entry (DRAM copy on that node) or a
-        still-registered program (GPU-resident KV, e.g. a request held only
-        at the weight-sync barrier) — otherwise the backend with the most
-        REAL free capacity (never the decayed reading). None only when no
-        healthy backend exists.
+        there (a CPU-tier paused entry — DRAM copy on that node),
+        otherwise the backend with the most REAL free capacity (never the
+        decayed reading). Only backends whose TOTAL capacity can ever hold
+        `need` qualify: an owner too large for every replica must never
+        pin a claim — its protected floor could exceed total capacity and
+        freeze the backend for everyone until the queue-wait timeout (the
+        same "permanently unplaceable; never charged" rule
+        _select_within_capacity applies). Returns None when no healthy
+        backend can ever fit the owner.
         """
-        candidates = self._healthy_backends()
+        candidates = [
+            b for b in self._healthy_backends()
+            if b.cache_config.total_tokens_capacity >= need
+        ]
         if not candidates:
             return None
-        origin_url = None
         info = self.global_waiting_queue.get(state.program_id)
-        if info is not None:
-            if info.tier == "cpu" and info.origin_backend:
-                origin_url = info.origin_backend
-        elif state.backend_url:
-            origin_url = state.backend_url
-        if origin_url:
-            origin = self.backends.get(origin_url)
-            if origin is not None and origin.healthy and origin.cache_config:
+        if info is not None and info.tier == "cpu" and info.origin_backend:
+            origin = self.backends.get(info.origin_backend)
+            if origin is not None and origin in candidates:
                 return origin
         return max(candidates, key=lambda b: b.remaining_capacity())
 
@@ -1342,17 +1371,30 @@ class MultiBackendRouter:
             return
         if now is None:
             now = time.time()
+        from ..backend.state import BUFFER_PER_PROGRAM
 
         claim = self._claim
         if claim is not None:
             state = self.programs.get(claim.program_id)
-            if (state is None or not state.wait_starts
-                    or state.status != ProgramStatus.REASONING):
+            if state is None or not self._claim_eligible(state):
                 self._end_claim(satisfied=False, reason="owner no longer eligible")
             else:
+                need = state.total_tokens + BUFFER_PER_PROGRAM
                 backend = self.backends.get(claim.backend_url)
-                if backend is None or not backend.healthy:
-                    target = self._choose_claim_backend(state)
+                if (backend is not None and backend.cache_config
+                        and need > backend.cache_config.total_tokens_capacity):
+                    # The owner outgrew the target's TOTAL capacity: no
+                    # amount of freed memory ever satisfies it there, so a
+                    # persisting claim would drain the backend toward an
+                    # unreachable floor and block every admission. End it;
+                    # the selection below immediately reconsiders (same
+                    # owner on a bigger replica if one exists, else the
+                    # next-longest waiter).
+                    self._end_claim(satisfied=False,
+                                    total_wait=state.wait_seconds(now),
+                                    reason="owner need exceeds target capacity")
+                elif backend is None or not backend.healthy:
+                    target = self._choose_claim_backend(state, need)
                     if target is not None and target.url != claim.backend_url:
                         logger.info(
                             f"Memory claim for program {claim.program_id} "
@@ -1361,29 +1403,34 @@ class MultiBackendRouter:
                         claim.backend_url = target.url
 
         if self._claim is None:
-            owner: Optional[Program] = None
-            owner_start: Optional[float] = None
-            for state in self.programs.values():
-                if state.status != ProgramStatus.REASONING or not state.wait_starts:
+            # Longest-waiting eligible program with a viable target wins.
+            # Candidates too large for every replica are skipped WITHOUT
+            # blocking the ones behind them (the base branch's
+            # "permanently unplaceable; never charged" rule): reserving a
+            # floor for them would starve everyone else permanently, and
+            # the queue-wait timeout remains their only escape.
+            candidates = sorted(
+                (s for s in self.programs.values() if self._claim_eligible(s)),
+                key=lambda s: s.oldest_wait_start())
+            for owner in candidates:
+                need = owner.total_tokens + BUFFER_PER_PROGRAM
+                target = self._choose_claim_backend(owner, need)
+                if target is None:
+                    logger.debug(
+                        f"Memory claim skipping program {owner.program_id}: "
+                        f"need={need} fits no healthy backend")
                     continue
-                start = state.oldest_wait_start()
-                if owner_start is None or start < owner_start:
-                    owner, owner_start = state, start
-            if owner is not None:
-                target = self._choose_claim_backend(owner)
-                if target is not None:
-                    self._claim = MemoryClaim(
-                        program_id=owner.program_id,
-                        backend_url=target.url,
-                        started_at=now,
-                    )
-                    self.claims_started += 1
-                    from ..backend.state import BUFFER_PER_PROGRAM
-                    logger.info(
-                        f"Memory claim started for program {owner.program_id} "
-                        f"on {target.url} (need="
-                        f"{owner.total_tokens + BUFFER_PER_PROGRAM}, waited "
-                        f"{owner.wait_seconds(now):.2f}s so far)")
+                self._claim = MemoryClaim(
+                    program_id=owner.program_id,
+                    backend_url=target.url,
+                    started_at=now,
+                )
+                self.claims_started += 1
+                logger.info(
+                    f"Memory claim started for program {owner.program_id} "
+                    f"on {target.url} (need={need}, waited "
+                    f"{owner.wait_seconds(now):.2f}s so far)")
+                break
 
         # Log protected-level crossings (25/50/75/100% of need), once each.
         snap = self._claim_snapshot(now)
@@ -2326,14 +2373,19 @@ class MultiBackendRouter:
             # weight than its raw tokens, and with decay off an ACTING
             # victim frees only its tool_coefficient-weighted share — so we
             # never demote without placing. For the claim owner on its
-            # target the view is REAL free capacity, where a demotion frees
-            # the victim's full token count (never the decayed weight).
+            # target the view is REAL free capacity
+            # (remaining_capacity()), where pausing an ACTING victim frees
+            # tool_coefficient × tokens plus its buffer — NOT the decayed
+            # weight, and not the raw token count either (with weight < 1
+            # an ACTING resident only ever counted the weighted share, so
+            # only that much real free comes back).
             owner_on_target = (
                 snap is not None
                 and candidate.program_id == snap.claim.program_id
                 and backend.url == snap.claim.backend_url)
             reclaimable = sum(
-                (victim.total_tokens if owner_on_target
+                (backend.tool_coefficient * victim.total_tokens
+                 if owner_on_target
                  else backend.counted_resume_weight(victim, now))
                 + BUFFER_PER_PROGRAM
                 for _, victim in victims)
