@@ -461,6 +461,7 @@ def _create_router() -> MultiBackendRouter:
         memory_claim_halflife=config.memory_claim_halflife,
         memory_claim_max_wait=config.memory_claim_max_wait,
         memory_claim_min_wait=config.memory_claim_min_wait,
+        memory_claim_demotion=config.memory_claim_demotion,
     )
 
 

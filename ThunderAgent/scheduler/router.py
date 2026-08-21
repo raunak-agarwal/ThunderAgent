@@ -113,6 +113,7 @@ class MultiBackendRouter:
         memory_claim_halflife: float = 5.0,
         memory_claim_max_wait: float = 60.0,
         memory_claim_min_wait: float = 0.0,
+        memory_claim_demotion: str = "floor",
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
@@ -130,6 +131,10 @@ class MultiBackendRouter:
             raise ValueError(
                 f"memory_claim_min_wait must be finite and >= 0, "
                 f"got {memory_claim_min_wait!r}")
+        if memory_claim_demotion not in ("floor", "admit"):
+            raise ValueError(
+                f"memory_claim_demotion must be 'floor' or 'admit', "
+                f"got {memory_claim_demotion!r}")
         # "size": smallest-context-first (ThunderAgent paper). "idleness":
         # MORI-style — pause the most idle, resume the least idle, with
         # context size as tie-break.
@@ -203,6 +208,16 @@ class MultiBackendRouter:
         # full wait, not zero. 0 (default) = claims may start immediately
         # (previous behavior).
         self.memory_claim_min_wait = memory_claim_min_wait
+        # Demotion policy while a claim is active. "floor" (default):
+        # demote tool-call residents until real free covers protected(w) —
+        # freed memory is banked as the floor grows. "admit": demote ONLY
+        # when the evictions complete the owner's admission in the same
+        # pass; an eviction that merely feeds the floor requeues work whose
+        # own wait then earns the next claim (the convoy feedback loop),
+        # so infeasible passes demote nobody and rely on natural
+        # completions. The passive floor on non-owner admissions
+        # (_placement_capacity) is identical in both modes.
+        self.memory_claim_demotion = memory_claim_demotion
         self._claim: Optional[MemoryClaim] = None
         # Observability counters (spec: claims started / satisfied / total
         # seconds a claim was active). claims_active_seconds accumulates
@@ -1500,24 +1515,34 @@ class MultiBackendRouter:
                         f"{snap.claim.backend_url} (wait {snap.wait_s:.2f}s)")
 
     def _claim_enforce_headroom(self) -> None:
-        """Demote tool-call residents on the claim's target until REAL free
-        capacity covers protected(w).
+        """Demote tool-call residents on the claim's target for the owner.
 
-        Uses the existing pause path and victim ordering (--victim-policy):
-        only ACTING programs with no in-flight request and no live waiter
-        are ever demoted — a generating request is never cancelled,
-        preempted, or interrupted, and a marked-REASONING mechanism is
-        deliberately not used here (marking pledges future capacity; the
-        claim protects REAL free memory now). If demotion cannot reach the
-        floor (everyone on the target is generating), enforcement of
-        non-owner admissions still holds and growth resumes as tool calls
-        finish.
+        Two policies (--memory-claim-demotion). "floor": demote until REAL
+        free capacity covers protected(w) — freed memory is banked as the
+        floor grows, even when the owner cannot yet fit. "admit": delegate
+        to _claim_demote_to_admit — demote only when the evictions
+        complete the owner's admission in this same pass.
+
+        Both use the existing pause path and victim ordering
+        (--victim-policy): only ACTING programs with no in-flight request
+        and no live waiter are ever demoted — a generating request is
+        never cancelled, preempted, or interrupted, and a marked-REASONING
+        mechanism is deliberately not used here (marking pledges future
+        capacity; the claim protects REAL free memory now). If demotion
+        cannot proceed (everyone on the target is generating), enforcement
+        of non-owner admissions still holds and growth resumes as tool
+        calls finish.
         """
         snap = self._claim_snapshot()
-        if snap is None or snap.protected <= 0:
+        if snap is None:
             return
         backend = snap.backend
         if not backend.healthy or not backend.cache_config:
+            return
+        if self.memory_claim_demotion == "admit":
+            self._claim_demote_to_admit(snap)
+            return
+        if snap.protected <= 0:
             return
         demoted = 0
         while backend.remaining_capacity() < snap.protected:
@@ -1533,6 +1558,49 @@ class MultiBackendRouter:
                 f"tool-call program(s) toward protected="
                 f"{snap.protected}/{snap.need} for program "
                 f"{snap.claim.program_id} (wait {snap.wait_s:.2f}s)")
+
+    def _claim_demote_to_admit(self, snap: ClaimSnapshot) -> None:
+        """Demote the shortest victim-policy-order prefix of tool-call
+        residents whose combined REAL reclaim completes the owner's
+        admission — otherwise demote nobody.
+
+        Reclaim is counted in REAL units, the same units the owner fast
+        path in _greedy_resume checks (remaining_capacity() >= need): an
+        ACTING resident only ever counted its tool_coefficient-weighted
+        share, and pausing returns exactly that plus its buffer — never
+        the decayed reading (matching _demote_to_fit's owner-swap units).
+        One consistent _claim_snapshot from the caller drives the whole
+        decision; no clock is re-read (see _claim_eligible).
+        """
+        from ..backend.state import BUFFER_PER_PROGRAM
+        backend = snap.backend
+        free = backend.remaining_capacity()
+        if free >= snap.need:
+            return  # owner fast path admits this pass without evicting
+        if snap.state.program_id not in self.global_waiting_queue:
+            # Not actually parked in the resume queue (e.g. its waiter
+            # coroutine has not run yet): evicting could not buy the
+            # admission this pass, so it would only requeue work.
+            return
+        victims = self._get_acting_programs_sorted(backend.url, ascending=True)
+        prefix: List[Tuple[str, Program]] = []
+        reclaim = 0.0
+        for pid, victim in victims:
+            prefix.append((pid, victim))
+            reclaim += (backend.tool_coefficient * victim.total_tokens
+                        + BUFFER_PER_PROGRAM)
+            if free + reclaim >= snap.need:
+                for vpid, vstate in prefix:
+                    self._pause_program(vpid, vstate)
+                logger.info(
+                    f"Memory claim demote-to-admit on {backend.url}: demoted "
+                    f"{len(prefix)} tool-call program(s) (~{int(reclaim)} "
+                    f"real tokens) to admit program {snap.claim.program_id} "
+                    f"(need={snap.need}, free was {int(free)}, wait "
+                    f"{snap.wait_s:.2f}s)")
+                return
+        # Even every eligible victim would not fit the owner: demote nobody
+        # and rely on natural completions (plus the passive floor).
 
     def get_memory_claim_stats(self) -> Dict[str, Any]:
         """Claim observability for /health (side-effect free)."""

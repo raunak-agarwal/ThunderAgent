@@ -71,6 +71,13 @@ def main() -> int:
                              "shorter waits see the plain greedy scheduler. The "
                              "protection curve still uses the full wait at "
                              "activation (default: 0 = claim may start immediately)")
+    parser.add_argument("--memory-claim-demotion", choices=["floor", "admit"],
+                        default="floor",
+                        help="Demotion policy while a claim is active: 'floor' "
+                             "demotes tool-call residents until real free capacity "
+                             "covers the growing protected level; 'admit' demotes "
+                             "only when the evictions complete the owner's admission "
+                             "in the same pass (default: floor)")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -101,6 +108,7 @@ def main() -> int:
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_max_wait=args.memory_claim_max_wait,
         memory_claim_min_wait=args.memory_claim_min_wait,
+        memory_claim_demotion=args.memory_claim_demotion,
     )
     set_config(config)
     

@@ -88,6 +88,14 @@ class Config:
     # full wait, not zero. Must be finite and >= 0; 0 = a claim may start
     # immediately.
     memory_claim_min_wait: float = 0.0
+    # Demotion policy while a claim is active. "floor": demote tool-call
+    # residents until real free capacity covers protected(w), banking freed
+    # memory as the floor grows. "admit": demote only when the evictions
+    # complete the owner's admission in the same pass; infeasible passes
+    # demote nobody (an eviction that merely feeds the floor requeues work
+    # whose own wait then earns the next claim). Non-owner admission
+    # enforcement is identical in both modes.
+    memory_claim_demotion: str = "floor"
 
 
 # Global config instance (set by __main__.py before app starts)
