@@ -10,13 +10,16 @@ directly (the scheduler loop is never started) so every step is deterministic.
 """
 import asyncio
 import math
+import time
 
 import pytest
 
 from conftest import make_router
 
+from ThunderAgent.backend.state import BUFFER_PER_PROGRAM
 from ThunderAgent.program import ProgramState, ProgramStatus
 from ThunderAgent.scheduler import MultiBackendRouter
+from ThunderAgent.scheduler.router import MemoryClaim
 
 
 PAYLOAD = {"messages": [{"role": "user", "content": "hello world"}]}
@@ -145,8 +148,9 @@ def test_claim_activates_with_full_wait_curve():
 def test_survivor_below_min_wait_ends_claim():
     """Cancelling the owner's oldest request while a younger request of the
     SAME program survives drops the owner's wait below min_wait: the claim
-    ends on the next reconcile and no new claim starts until the survivor
-    itself crosses the threshold."""
+    ends AT the cancellation itself (the _claim_wait_end state-transition
+    hook — never a clock re-read in _claim_snapshot), and no new claim
+    starts until the survivor itself crosses the threshold."""
     async def body():
         router = make_gated_router(min_wait=10.0)
         p1, t1 = await queue_waiter(router, "p1")
@@ -159,7 +163,9 @@ def test_survivor_below_min_wait_ends_claim():
         t1.cancel()
         await asyncio.sleep(0.05)       # let the wait token unwind
         assert p1.wait_starts, "the younger request must still be waiting"
-        # Enforcement dies immediately, cleanup happens on the reconcile.
+        # The claim RECORD is gone immediately — existence is state-based,
+        # so every snapshot (any clock) agrees from this point on.
+        assert router._claim is None
         assert router._claim_snapshot() is None
         await router._reconcile()
         assert router._claim is None
@@ -195,7 +201,80 @@ def test_default_zero_starts_claim_immediately():
 
 
 # -----------------------------------------------------------------------------
-# 5. Constructor validation
+# 5. Audit pin: claim existence must never depend on which clock reads it
+# -----------------------------------------------------------------------------
+
+def test_stale_pass_now_agrees_with_fresh_clock_on_claim_existence():
+    """Audit pin (min-wait cycle 1): _demote_to_fit computes reclaim units
+    from _claim_snapshot(now) with the PASS-level now while its capacity
+    view (_placement_capacity) reads fresh time.time(). When the min-wait
+    gate lived inside _claim_eligible, an owner whose wait crossed the
+    threshold between those two reads made the stale read say "no claim"
+    (base reclaim units) while the fresh read enforced the protected floor
+    — overestimating reclaim and demoting victims without placing the
+    candidate. Existence is state-only now: both reads must agree, and the
+    claim-aware units must make the infeasible swap demote NOTHING."""
+    async def body():
+        min_wait = 10.0
+        router = make_router(
+            capacity=10_000,
+            victim_policy="idleness",
+            acting_token_weight=0.5,  # real reclaim = half the counted weight
+            memory_claim_min_wait=min_wait,
+        )
+        url = "http://backend0"
+        b0 = router.backends[url]
+
+        # Two fresh-ACTING tool-callers: decayed weight ~= full tokens, but
+        # a demotion only returns tool_coefficient x tokens of REAL space.
+        victims = []
+        for pid in ("v1", "v2"):
+            v = add_program(router, pid, tokens=2000,
+                            status=ProgramStatus.ACTING, backend_url=url)
+            v.acting_since = time.time()
+            v.step_windows.append([0.1, 30.0])  # idle enough to be a victim
+            victims.append(v)
+        add_program(router, "occ", tokens=4000,
+                    status=ProgramStatus.REASONING, backend_url=url)
+
+        # Claim owner whose wait crossed min_wait AFTER the pass captured
+        # its now but BEFORE the fresh reads inside _demote_to_fit.
+        owner = add_program(router, "owner", tokens=4900,
+                            status=ProgramStatus.REASONING)
+        owner.state = ProgramState.PAUSED
+        owner.waiting_event = asyncio.Event()
+        router._add_to_global_waiting_queue_sync("owner", owner, backend=b0)
+        fresh = time.time()
+        owner.wait_starts[object()] = fresh - (min_wait + 0.2)
+        t_pass = fresh - 1.0  # wait(t_pass) = 9.2 < 10 <= wait(fresh)
+        router._claim = MemoryClaim(program_id="owner", backend_url=url,
+                                    started_at=fresh)
+
+        stale = router._claim_snapshot(t_pass)
+        assert stale is not None, (
+            "stale-now snapshot disagreed with the fresh clock about the "
+            "claim's existence")
+        assert router._claim_snapshot() is not None
+
+        # Non-owner swap candidate the claim floor makes infeasible: the
+        # preflight must see the claim-aware min(counted, real) units and
+        # demote nothing (never demote-without-placing).
+        cand = add_program(router, "cand", tokens=2400,
+                           status=ProgramStatus.REASONING)
+        cand.state = ProgramState.PAUSED
+        target = router._demote_to_fit(
+            cand, cand.total_tokens + BUFFER_PER_PROGRAM, t_pass, [b0])
+        assert target is None
+        for v in victims:
+            assert v.state == ProgramState.ACTIVE, (
+                f"{v.program_id} was demoted without placing the candidate")
+
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# 6. Constructor validation
 # -----------------------------------------------------------------------------
 
 def test_min_wait_validation():
