@@ -520,19 +520,34 @@ class MultiBackendRouter:
             return [info.origin_backend]
         return None
 
-    def _select_backend_for_new_program(self, estimated_tokens: int = 0) -> Optional[str]:
+    def _select_backend_for_new_program(
+        self, estimated_tokens: int = 0, state: Optional[Program] = None,
+    ) -> Optional[str]:
         """Select a backend for a new program (TR mode only).
 
         This function is only called when scheduling_enabled=True.
 
         Args:
             estimated_tokens: Estimated token count for the new program
+            state: The arriving program, so the memory-claim floor is not
+                applied to the claim owner itself (a new program CAN own
+                the claim: its first request may have waited at the
+                weight-sync barrier long enough for a claim to start).
 
         Returns:
             backend_url if can assign directly (queue empty + has capacity)
             None if should wait in queue
         """
         from ..backend.state import BUFFER_PER_PROGRAM
+
+        # Memory-claim floor for direct admissions: on the claim's target, a
+        # non-owner may only be admitted into free memory ABOVE the claim —
+        # real free capacity after the admission must still cover
+        # protected(w). Other backends are unaffected. (The fairness gate
+        # below already blocks direct admission whenever a request-ready
+        # QUEUED program exists; this floor also covers owners that are not
+        # queued, e.g. one waiting only at the weight-sync barrier.)
+        claim_snap = self._claim_snapshot()
 
         # Fairness gate: only request-ready queued programs block direct
         # admission. Parked ACTING entries (no pending request) can sit in
@@ -566,6 +581,13 @@ class MultiBackendRouter:
                 continue  # a queued CPU-tier program has priority here
             if backend.remaining_capacity() < required_capacity:
                 continue  # Not enough capacity for this program
+            if (claim_snap is not None
+                    and backend.url == claim_snap.claim.backend_url
+                    and (state is None
+                         or state.program_id != claim_snap.claim.program_id)
+                    and backend.remaining_capacity() - required_capacity
+                        < claim_snap.protected):
+                continue  # would dip real free below the claim's floor
             if backend.active_program_tokens < min_tokens:
                 min_tokens = backend.active_program_tokens
                 best_backend = backend
@@ -831,7 +853,7 @@ class MultiBackendRouter:
         
         # Step 2: Handle new programs (assign backend or queue)
         if is_new_program and state.backend_url is None:
-            backend_url = self._select_backend_for_new_program(state.total_tokens)
+            backend_url = self._select_backend_for_new_program(state.total_tokens, state)
             if backend_url:
                 # Direct assignment: register program with backend
                 state.backend_url = backend_url
@@ -1377,6 +1399,41 @@ class MultiBackendRouter:
                         f"{snap.protected}/{snap.need} tokens on "
                         f"{snap.claim.backend_url} (wait {snap.wait_s:.2f}s)")
 
+    def _claim_enforce_headroom(self) -> None:
+        """Demote tool-call residents on the claim's target until REAL free
+        capacity covers protected(w).
+
+        Uses the existing pause path and victim ordering (--victim-policy):
+        only ACTING programs with no in-flight request and no live waiter
+        are ever demoted — a generating request is never cancelled,
+        preempted, or interrupted, and a marked-REASONING mechanism is
+        deliberately not used here (marking pledges future capacity; the
+        claim protects REAL free memory now). If demotion cannot reach the
+        floor (everyone on the target is generating), enforcement of
+        non-owner admissions still holds and growth resumes as tool calls
+        finish.
+        """
+        snap = self._claim_snapshot()
+        if snap is None or snap.protected <= 0:
+            return
+        backend = snap.backend
+        if not backend.healthy or not backend.cache_config:
+            return
+        demoted = 0
+        while backend.remaining_capacity() < snap.protected:
+            victims = self._get_acting_programs_sorted(backend.url, ascending=True)
+            if not victims:
+                break
+            pid, victim = victims[0]
+            self._pause_program(pid, victim)
+            demoted += 1
+        if demoted:
+            logger.info(
+                f"Memory claim freed room on {backend.url}: demoted {demoted} "
+                f"tool-call program(s) toward protected="
+                f"{snap.protected}/{snap.need} for program "
+                f"{snap.claim.program_id} (wait {snap.wait_s:.2f}s)")
+
     def get_memory_claim_stats(self) -> Dict[str, Any]:
         """Claim observability for /health (side-effect free)."""
         now = time.time()
@@ -1732,6 +1789,7 @@ class MultiBackendRouter:
         # callers of _greedy_resume see claim-less behavior unless a
         # reconcile started a claim.
         self._update_claim()
+        self._claim_enforce_headroom()
 
         # Resume waiting programs (uses decay-adjusted capacity if enabled)
         await self._greedy_resume()
@@ -1824,6 +1882,30 @@ class MultiBackendRouter:
                 if backend.use_acting_token_decay
                 else backend.remaining_capacity())
 
+    def _placement_capacity(self, backend: BackendState,
+                            program_id: Optional[str] = None) -> float:
+        """Resume-side capacity of `backend` as placement must see it for a
+        candidate, claim-adjusted. With no active claim, or on any backend
+        other than the claim's target, this is exactly _resume_capacity —
+        other backends are unaffected and disabled behavior is identical.
+
+        On the claim's target:
+        - the owner sees REAL free capacity (remaining_capacity() with all
+          live holds counted — never the decayed reading, which counts a
+          long tool call as almost free while its KV is still resident);
+        - everyone else sees min(decayed reading, real free − protected):
+          a non-owner admission is allowed only if the REAL free capacity
+          left after it still covers protected(w). Free memory ABOVE the
+          claim stays usable, so small work keeps flowing.
+        """
+        capacity = self._resume_capacity(backend)
+        snap = self._claim_snapshot()
+        if snap is None or backend.url != snap.claim.backend_url:
+            return capacity
+        if program_id is not None and program_id == snap.claim.program_id:
+            return backend.remaining_capacity()
+        return min(capacity, backend.remaining_capacity() - snap.protected)
+
     def _healthy_backends(self) -> List[BackendState]:
         return [b for b in self.backends.values() if b.healthy and b.cache_config]
 
@@ -1878,6 +1960,28 @@ class MultiBackendRouter:
                 # into the sync window; the sync exit re-kicks, so nothing
                 # is stranded by returning here.
                 return
+
+            # Memory-claim owner fast path: admit the owner the moment REAL
+            # free capacity on its target covers its full need — never the
+            # decayed reading, and never waiting for its turn in the phases
+            # below (capacity-freeing events kick a reconcile, so this runs
+            # promptly, not at the next tick). Ends the claim (satisfied)
+            # inside _resume_program.
+            claim_snap = self._claim_snapshot(now)
+            if claim_snap is not None:
+                owner, target = claim_snap.state, claim_snap.backend
+                if (owner.state == ProgramState.PAUSED
+                        and owner.program_id in self.global_waiting_queue
+                        and target.healthy and target.cache_config
+                        and target.remaining_capacity() >= claim_snap.need):
+                    self.global_waiting_queue.pop(owner.program_id, None)
+                    self._resume_program(owner, target_backend=target)
+                    logger.info(
+                        f"Memory claim satisfied: program {owner.program_id} "
+                        f"admitted to {target.url} after waiting "
+                        f"{claim_snap.wait_s:.2f}s (need={claim_snap.need}, "
+                        f"protected was {claim_snap.protected})")
+
             paused_programs = self._get_paused_programs_sorted(ascending=True)
             if not paused_programs:
                 return
@@ -2029,7 +2133,11 @@ class MultiBackendRouter:
         from ..backend.state import BUFFER_PER_PROGRAM
 
         backends = self._healthy_backends()
-        total = sum(max(0.0, self._resume_capacity(b)) for b in backends)
+        # Non-owner (claim-adjusted) view: budget below a claim's protected
+        # floor must not be handed out to the candidates walked here. The
+        # owner itself is admitted by the fast path in _greedy_resume, never
+        # through this budget, so the conservative view cannot starve it.
+        total = sum(max(0.0, self._placement_capacity(b)) for b in backends)
         largest_replica = max(
             (b.cache_config.total_tokens_capacity for b in backends),
             default=0)
@@ -2084,7 +2192,15 @@ class MultiBackendRouter:
         """
         from ..backend.state import BUFFER_PER_PROGRAM
 
-        shadow = {b.url: self._resume_capacity(b) for b in backends}
+        # Shadow capacities start from the non-owner (claim-adjusted) view:
+        # on the claim's target that is min(decayed, real − protected), so a
+        # plan can never pack non-owners into the protected zone. Both terms
+        # of the min shrink by the same amount per shadow placement, so the
+        # min stays exact under decrements. The owner-on-target case needs
+        # no special shadow: if real free covered its need, the fast path in
+        # _greedy_resume already admitted it before planning began (any
+        # mid-pass pause that frees more kicks a follow-up pass).
+        shadow = {b.url: self._placement_capacity(b) for b in backends}
         plan: List[Tuple[Tuple[Program, PausedInfo], BackendState]] = []
         for state, info in self._packing_order(selected):
             required = state.total_tokens + BUFFER_PER_PROGRAM
@@ -2098,6 +2214,7 @@ class MultiBackendRouter:
 
     def _choose_replica(
         self, required_tokens: float, backends: List[BackendState],
+        program_id: Optional[str] = None,
     ) -> Optional[BackendState]:
         """Replica choice: the fitting backend with the MOST available
         capacity — the papers' rule (ThunderAgent §4.3.2 routes a resuming
@@ -2106,12 +2223,16 @@ class MultiBackendRouter:
         available capacity first"). Load-balances across replicas: a
         tightest-fit rule would concentrate work on the busiest replica and
         leave empty ones idle. Returns None if nothing fits.
+
+        program_id identifies the candidate for the memory-claim adjustment
+        (see _placement_capacity); with no active claim the behavior is
+        exactly the historical most-available rule.
         """
         fitting = [b for b in backends
-                   if self._resume_capacity(b) >= required_tokens]
+                   if self._placement_capacity(b, program_id) >= required_tokens]
         if not fitting:
             return None
-        return max(fitting, key=self._resume_capacity)
+        return max(fitting, key=lambda b: self._placement_capacity(b, program_id))
 
     def _find_placement(
         self, state: Program, info: PausedInfo, now: float,
@@ -2138,7 +2259,7 @@ class MultiBackendRouter:
         from ..backend.state import BUFFER_PER_PROGRAM
 
         required = state.total_tokens + BUFFER_PER_PROGRAM
-        target = self._choose_replica(required, backends)
+        target = self._choose_replica(required, backends, state.program_id)
         if target is not None:
             return target
         if self.victim_policy != "idleness" or not backends:
@@ -2179,7 +2300,16 @@ class MultiBackendRouter:
         from ..backend.state import BUFFER_PER_PROGRAM
 
         candidate_idleness = candidate.idleness(now)
-        for backend in sorted(backends, key=self._resume_capacity, reverse=True):
+        snap = self._claim_snapshot(now)
+
+        def _capacity(b: BackendState) -> float:
+            # Claim-adjusted view of what the candidate may use (identical
+            # to _resume_capacity with no active claim). The claim owner on
+            # its own target sees REAL free capacity, so its reclaim must
+            # be counted in the same real units below.
+            return self._placement_capacity(b, candidate.program_id)
+
+        for backend in sorted(backends, key=_capacity, reverse=True):
             victims = [
                 (pid, s) for pid, s in self.programs.items()
                 if s.backend_url == backend.url
@@ -2192,17 +2322,25 @@ class MultiBackendRouter:
                 continue
             victims.sort(key=lambda x: (-x[1].idleness(now), x[1].total_tokens))
             # Feasibility check before touching anything, in the same units
-            # the resume capacity uses — a decayed victim frees less counted
+            # the capacity view uses — a decayed victim frees less counted
             # weight than its raw tokens, and with decay off an ACTING
             # victim frees only its tool_coefficient-weighted share — so we
-            # never demote without placing.
+            # never demote without placing. For the claim owner on its
+            # target the view is REAL free capacity, where a demotion frees
+            # the victim's full token count (never the decayed weight).
+            owner_on_target = (
+                snap is not None
+                and candidate.program_id == snap.claim.program_id
+                and backend.url == snap.claim.backend_url)
             reclaimable = sum(
-                backend.counted_resume_weight(victim, now) + BUFFER_PER_PROGRAM
+                (victim.total_tokens if owner_on_target
+                 else backend.counted_resume_weight(victim, now))
+                + BUFFER_PER_PROGRAM
                 for _, victim in victims)
-            if self._resume_capacity(backend) + reclaimable < required_tokens:
+            if _capacity(backend) + reclaimable < required_tokens:
                 continue
             for pid, victim in victims:
-                if self._resume_capacity(backend) >= required_tokens:
+                if _capacity(backend) >= required_tokens:
                     break
                 self._pause_program(pid, victim)
                 logger.info(
@@ -2210,7 +2348,7 @@ class MultiBackendRouter:
                     f"{victim.idleness(now):.3f}) for ready program "
                     f"{candidate.program_id} (idleness={candidate_idleness:.3f})"
                 )
-            if self._resume_capacity(backend) >= required_tokens:
+            if _capacity(backend) >= required_tokens:
                 return backend
         return None
 
