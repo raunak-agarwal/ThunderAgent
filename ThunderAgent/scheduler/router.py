@@ -1115,6 +1115,13 @@ class MultiBackendRouter:
             # Remove from programs dict
             self.programs.pop(program_id, None)
 
+            # A released owner's claim ends immediately (spec: release is a
+            # claim-lifecycle end); the next-longest waiter may then start a
+            # fresh claim from its OWN wait time.
+            if self._claim is not None and self._claim.program_id == program_id:
+                self._end_claim(satisfied=False, total_wait=state.wait_seconds(),
+                                reason="owner released")
+
         # Freed capacity (or a vacated queue claim) may unblock queued work
         # right now, not at the next tick. Lease-GC releases fire this during
         # a pass; the coalesced flag just schedules one cheap follow-up.
@@ -1244,6 +1251,150 @@ class MultiBackendRouter:
             f"{total_wait:.2f}s, claim active "
             f"{max(0.0, now - claim.started_at):.2f}s")
         self.kick_scheduler()
+
+    def _claim_snapshot(self, now: Optional[float] = None) -> Optional[ClaimSnapshot]:
+        """One consistent, side-effect-free read of the active claim.
+
+        Returns None when there is no claim, or when the recorded claim is
+        stale — owner gone, no live waiting request, not REASONING, or the
+        target backend no longer configured. A stale claim never blocks
+        anything; _update_claim (and the prompt hooks) do the actual
+        cleanup so read paths like /health stay pure.
+        """
+        claim = self._claim
+        if claim is None:
+            return None
+        state = self.programs.get(claim.program_id)
+        if (state is None or not state.wait_starts
+                or state.status != ProgramStatus.REASONING):
+            return None
+        backend = self.backends.get(claim.backend_url)
+        if backend is None:
+            return None
+        if now is None:
+            now = time.time()
+        from ..backend.state import BUFFER_PER_PROGRAM
+        need = state.total_tokens + BUFFER_PER_PROGRAM
+        wait_s = state.wait_seconds(now)
+        return ClaimSnapshot(claim, state, backend, need, wait_s,
+                             self._protected_tokens(need, wait_s))
+
+    def _choose_claim_backend(self, state: Program) -> Optional[BackendState]:
+        """Target backend for a claim owned by `state`.
+
+        The owner's origin backend if its cached state plausibly lives
+        there — a CPU-tier paused entry (DRAM copy on that node) or a
+        still-registered program (GPU-resident KV, e.g. a request held only
+        at the weight-sync barrier) — otherwise the backend with the most
+        REAL free capacity (never the decayed reading). None only when no
+        healthy backend exists.
+        """
+        candidates = self._healthy_backends()
+        if not candidates:
+            return None
+        origin_url = None
+        info = self.global_waiting_queue.get(state.program_id)
+        if info is not None:
+            if info.tier == "cpu" and info.origin_backend:
+                origin_url = info.origin_backend
+        elif state.backend_url:
+            origin_url = state.backend_url
+        if origin_url:
+            origin = self.backends.get(origin_url)
+            if origin is not None and origin.healthy and origin.cache_config:
+                return origin
+        return max(candidates, key=lambda b: b.remaining_capacity())
+
+    def _update_claim(self, now: Optional[float] = None) -> None:
+        """Maintain the claim singleton (called from every reconcile pass).
+
+        Ends a claim whose owner stopped being eligible without hitting a
+        prompt hook, re-targets a claim whose backend became unhealthy or
+        was removed (the ONLY re-choose triggers), starts a claim for the
+        longest-waiting eligible program when none is active, and logs
+        protected-level crossings. Eligible = status REASONING with at
+        least one live waiting request; a paused program with no pending
+        request is never eligible. No awaits: one atomic event-loop slice.
+        """
+        if not self.memory_claim_enabled:
+            return
+        if now is None:
+            now = time.time()
+
+        claim = self._claim
+        if claim is not None:
+            state = self.programs.get(claim.program_id)
+            if (state is None or not state.wait_starts
+                    or state.status != ProgramStatus.REASONING):
+                self._end_claim(satisfied=False, reason="owner no longer eligible")
+            else:
+                backend = self.backends.get(claim.backend_url)
+                if backend is None or not backend.healthy:
+                    target = self._choose_claim_backend(state)
+                    if target is not None and target.url != claim.backend_url:
+                        logger.info(
+                            f"Memory claim for program {claim.program_id} "
+                            f"re-targeted {claim.backend_url} -> {target.url} "
+                            f"(old target unhealthy or removed)")
+                        claim.backend_url = target.url
+
+        if self._claim is None:
+            owner: Optional[Program] = None
+            owner_start: Optional[float] = None
+            for state in self.programs.values():
+                if state.status != ProgramStatus.REASONING or not state.wait_starts:
+                    continue
+                start = state.oldest_wait_start()
+                if owner_start is None or start < owner_start:
+                    owner, owner_start = state, start
+            if owner is not None:
+                target = self._choose_claim_backend(owner)
+                if target is not None:
+                    self._claim = MemoryClaim(
+                        program_id=owner.program_id,
+                        backend_url=target.url,
+                        started_at=now,
+                    )
+                    self.claims_started += 1
+                    from ..backend.state import BUFFER_PER_PROGRAM
+                    logger.info(
+                        f"Memory claim started for program {owner.program_id} "
+                        f"on {target.url} (need="
+                        f"{owner.total_tokens + BUFFER_PER_PROGRAM}, waited "
+                        f"{owner.wait_seconds(now):.2f}s so far)")
+
+        # Log protected-level crossings (25/50/75/100% of need), once each.
+        snap = self._claim_snapshot(now)
+        if snap is not None:
+            pct = 100 if snap.protected >= snap.need else int(
+                100 * snap.protected / snap.need) if snap.need > 0 else 0
+            for level in (25, 50, 75, 100):
+                if pct >= level and level not in snap.claim.milestones_logged:
+                    snap.claim.milestones_logged.add(level)
+                    logger.info(
+                        f"Memory claim for program {snap.claim.program_id} "
+                        f"crossed {level}% of need: protected="
+                        f"{snap.protected}/{snap.need} tokens on "
+                        f"{snap.claim.backend_url} (wait {snap.wait_s:.2f}s)")
+
+    def get_memory_claim_stats(self) -> Dict[str, Any]:
+        """Claim observability for /health (side-effect free)."""
+        now = time.time()
+        snap = self._claim_snapshot(now)
+        active_seconds = self.claims_active_seconds
+        if self._claim is not None:
+            active_seconds += max(0.0, now - self._claim.started_at)
+        return {
+            "claim_active": snap is not None,
+            "claim_program_id": snap.claim.program_id if snap else None,
+            "claim_wait_s": round(snap.wait_s, 3) if snap else 0.0,
+            "claim_protected_tokens": snap.protected if snap else 0,
+            "claim_need_tokens": snap.need if snap else 0,
+            "claim_backend": snap.claim.backend_url if snap else None,
+            "claims_started": self.claims_started,
+            "claims_satisfied": self.claims_satisfied,
+            "claims_active_seconds": round(active_seconds, 3),
+        }
 
     # -------------------------------------------------------------------------
     # Capacity-based Scheduling (pause/resume)
@@ -1427,6 +1578,12 @@ class MultiBackendRouter:
         state.backend_url = backend.url
         state.origin_backend = None  # Clear origin_backend after resume
         state.state = ProgramState.ACTIVE
+
+        # The claim ends the moment its owner is admitted — before the
+        # waiter coroutines run (their wait-clock entries are removed as
+        # each one exits admission; the claim must not linger on them).
+        if self._claim is not None and self._claim.program_id == state.program_id:
+            self._end_claim(satisfied=True)
         
         # Signal waiting event and clear it (resume completes the pause-resume cycle)
         if state.waiting_event:
@@ -1568,6 +1725,14 @@ class MultiBackendRouter:
         capacity reaches work this pass already skipped: reconcile iterates
         to a fixed point instead of stranding it until the next event.
         """
+        # Maintain the growing memory claim first: end/start/re-target, then
+        # so the resume pass below can admit the owner (or place small work
+        # above the claim) in this same pass.
+        # Deliberately here and not in _greedy_resume: existing direct
+        # callers of _greedy_resume see claim-less behavior unless a
+        # reconcile started a claim.
+        self._update_claim()
+
         # Resume waiting programs (uses decay-adjusted capacity if enabled)
         await self._greedy_resume()
 

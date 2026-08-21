@@ -353,6 +353,12 @@ def register_routes(app: FastAPI, ta_router: MultiBackendRouter, config: Optiona
             # which is not a passive probe (it closes admission).
             "requests_in_flight": ta_router.requests_in_flight,
             "profile_enabled": ta_router.profile_enabled,
+            # Growing memory claim: claim_active, claim_program_id,
+            # claim_wait_s, claim_protected_tokens, claim_need_tokens,
+            # claim_backend, plus the claims_started / claims_satisfied /
+            # claims_active_seconds counters. Inert (claim_active false,
+            # zero counters) when the feature is disabled.
+            **ta_router.get_memory_claim_stats(),
         })
 
     @app.get("/profiles")
