@@ -529,10 +529,12 @@ class MultiBackendRouter:
 
         Args:
             estimated_tokens: Estimated token count for the new program
-            state: The arriving program, so the memory-claim floor is not
-                applied to the claim owner itself (a new program CAN own
-                the claim: its first request may have waited at the
-                weight-sync barrier long enough for a claim to start).
+            state: The arriving program, for the memory-claim owner
+                exemption. Defense in depth: with eligibility requiring
+                PAUSED, a claim owner is always queued and its requests
+                never take this direct path today — but if eligibility is
+                ever widened again, the floor must not block the owner's
+                own admission.
 
         Returns:
             backend_url if can assign directly (queue empty + has capacity)
