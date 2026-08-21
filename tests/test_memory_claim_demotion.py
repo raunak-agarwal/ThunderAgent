@@ -207,7 +207,43 @@ def test_admit_never_touches_generating_programs():
 
 
 # -----------------------------------------------------------------------------
-# 5. Constructor validation
+# 5. Audit pin: float reclaim estimate vs the backend's truncated booking
+# -----------------------------------------------------------------------------
+
+def test_admit_preflight_immune_to_truncation_boundary():
+    """Audit pin (C1 cycle 1): with tool_coefficient=0.35 a 1340-token
+    victim's float reclaim (0.35*1340 + 100 = 569.0) rounds up across the
+    integer boundary while the backend's aggregate int() booking frees
+    only 568 — the unguarded preflight demoted the victim and the owner
+    fast path then missed its need=569 by one token (eviction bought no
+    admission). The 1-token margin must reject the prefix and demote
+    NOBODY."""
+    async def body():
+        router = make_router(capacity=710,
+                             acting_token_weight=0.35,
+                             memory_claim_demotion="admit")
+        add_program(router, "occ", tokens=42,
+                    status=ProgramStatus.REASONING, backend_url=URL)
+        v = add_program(router, "v", tokens=1_340,
+                        status=ProgramStatus.ACTING, backend_url=URL)
+        # free = 710 - int(42 + 0.35*1340) - 200 = 0
+
+        owner, t_owner = await queue_waiter(router, "owner", tokens=469)
+        # need = 569 <= capacity 710, so the claim starts
+
+        for _ in range(3):
+            await router._reconcile()
+            assert v.state == ProgramState.ACTIVE, (
+                "victim demoted although its truncated reclaim cannot "
+                "cover the owner's need")
+        assert not t_owner.done()
+
+        await cleanup(router, t_owner)
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# 6. Constructor validation
 # -----------------------------------------------------------------------------
 
 def test_demotion_flag_validation():

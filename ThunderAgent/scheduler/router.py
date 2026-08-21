@@ -1611,7 +1611,15 @@ class MultiBackendRouter:
             prefix.append((pid, victim))
             reclaim += (backend.tool_coefficient * victim.total_tokens
                         + BUFFER_PER_PROGRAM)
-            if free + reclaim >= snap.need:
+            # The backend books ACTING weight as ONE aggregate truncation
+            # (active_program_tokens = int(reasoning + c*acting)), so the
+            # capacity actually freed can fall up to 1 token short of this
+            # float sum (int(S) - int(S - c*ΣT) >= c*ΣT - 1). Demand a
+            # 1-token margin so the prefix check never passes while the
+            # owner fast path then misses by the truncated token — a
+            # demotion that buys no admission is exactly what this mode
+            # exists to prevent.
+            if free + reclaim - 1.0 >= snap.need:
                 for vpid, vstate in prefix:
                     self._pause_program(vpid, vstate)
                 logger.info(
