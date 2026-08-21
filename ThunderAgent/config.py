@@ -96,6 +96,12 @@ class Config:
     # whose own wait then earns the next claim). Non-owner admission
     # enforcement is identical in both modes.
     memory_claim_demotion: str = "floor"
+    # Cap on the passive floor as a fraction of the target's total
+    # capacity: protected(w) never exceeds max_frac x capacity, so the
+    # rest of the backend always stays contestable by non-owners. The
+    # owner's admission condition (real free >= need) is not capped.
+    # Must be in (0, 1]; 1.0 = uncapped.
+    memory_claim_max_frac: float = 1.0
 
 
 # Global config instance (set by __main__.py before app starts)

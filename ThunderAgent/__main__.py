@@ -78,6 +78,12 @@ def main() -> int:
                              "covers the growing protected level; 'admit' demotes "
                              "only when the evictions complete the owner's admission "
                              "in the same pass (default: floor)")
+    parser.add_argument("--memory-claim-max-frac", type=float, default=1.0,
+                        help="Cap on the claim's protected floor as a fraction of "
+                             "the target backend's total capacity; the rest always "
+                             "stays contestable by non-owners. Owner admission "
+                             "(real free >= need) is not capped. Must be in (0, 1] "
+                             "(default: 1.0 = uncapped)")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -109,6 +115,7 @@ def main() -> int:
         memory_claim_max_wait=args.memory_claim_max_wait,
         memory_claim_min_wait=args.memory_claim_min_wait,
         memory_claim_demotion=args.memory_claim_demotion,
+        memory_claim_max_frac=args.memory_claim_max_frac,
     )
     set_config(config)
     

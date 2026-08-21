@@ -114,6 +114,7 @@ class MultiBackendRouter:
         memory_claim_max_wait: float = 60.0,
         memory_claim_min_wait: float = 0.0,
         memory_claim_demotion: str = "floor",
+        memory_claim_max_frac: float = 1.0,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
@@ -135,6 +136,11 @@ class MultiBackendRouter:
             raise ValueError(
                 f"memory_claim_demotion must be 'floor' or 'admit', "
                 f"got {memory_claim_demotion!r}")
+        # Negated interval form so NaN fails too.
+        if not (0.0 < memory_claim_max_frac <= 1.0):
+            raise ValueError(
+                f"memory_claim_max_frac must be in (0, 1], "
+                f"got {memory_claim_max_frac!r}")
         # "size": smallest-context-first (ThunderAgent paper). "idleness":
         # MORI-style — pause the most idle, resume the least idle, with
         # context size as tie-break.
@@ -218,6 +224,14 @@ class MultiBackendRouter:
         # completions. The passive floor on non-owner admissions
         # (_placement_capacity) is identical in both modes.
         self.memory_claim_demotion = memory_claim_demotion
+        # Cap on the passive floor: protected(w) never exceeds this
+        # fraction of the target's total capacity, so 1 - frac of the
+        # backend always stays contestable by non-owners no matter how
+        # long the owner waited. The owner's own admission condition
+        # (real free >= need) is NOT capped — an owner needing more than
+        # the cap is admitted through natural churn or demote-to-admit
+        # beyond it. 1.0 (default) = uncapped (previous behavior).
+        self.memory_claim_max_frac = memory_claim_max_frac
         self._claim: Optional[MemoryClaim] = None
         # Observability counters (spec: claims started / satisfied / total
         # seconds a claim was active). claims_active_seconds accumulates
@@ -1352,8 +1366,16 @@ class MultiBackendRouter:
             # and re-selects promptly.
             return None
         wait_s = state.wait_seconds(now)
-        return ClaimSnapshot(claim, state, backend, need, wait_s,
-                             self._protected_tokens(need, wait_s))
+        protected = self._protected_tokens(need, wait_s)
+        if backend.cache_config:
+            # Floor cap (--memory-claim-max-frac): the reservation never
+            # walls off more than this fraction of the backend, however
+            # long the wait. Owner admission (real free >= need) is
+            # deliberately not capped.
+            protected = min(protected, int(
+                self.memory_claim_max_frac
+                * backend.cache_config.total_tokens_capacity))
+        return ClaimSnapshot(claim, state, backend, need, wait_s, protected)
 
     @staticmethod
     def _claim_eligible(state: Program) -> bool:
