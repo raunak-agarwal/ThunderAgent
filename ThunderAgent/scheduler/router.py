@@ -115,6 +115,7 @@ class MultiBackendRouter:
         memory_claim_min_wait: float = 0.0,
         memory_claim_demotion: str = "floor",
         memory_claim_max_frac: float = 1.0,
+        memory_claim_victim_grace: float = 0.0,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
@@ -141,6 +142,11 @@ class MultiBackendRouter:
             raise ValueError(
                 f"memory_claim_max_frac must be in (0, 1], "
                 f"got {memory_claim_max_frac!r}")
+        if not (memory_claim_victim_grace >= 0.0
+                and math.isfinite(memory_claim_victim_grace)):
+            raise ValueError(
+                f"memory_claim_victim_grace must be finite and >= 0, "
+                f"got {memory_claim_victim_grace!r}")
         # "size": smallest-context-first (ThunderAgent paper). "idleness":
         # MORI-style — pause the most idle, resume the least idle, with
         # context size as tie-break.
@@ -232,6 +238,20 @@ class MultiBackendRouter:
         # the cap is admitted through natural churn or demote-to-admit
         # beyond it. 1.0 (default) = uncapped (previous behavior).
         self.memory_claim_max_frac = memory_claim_max_frac
+        # Victim grace window for CLAIM demotions: a program that entered
+        # ACTING less than this many seconds ago may not be evicted to
+        # make room for a claim owner. Rationale (measured on DeepSWE C48,
+        # 2026-08-21): tool gaps are ~0.2s at the median and 98% are under
+        # 5s, so an "idle tool-caller" is almost always a fraction of a
+        # second from its next request — evicting it just converts a
+        # resident with an instant return into the NEXT queued claimant
+        # (each rescue manufactured the next starving program; the cascade
+        # held claims active ~69% of wall time). Genuinely-away programs
+        # (long tool calls) stay evictable. Applies ONLY to the claim
+        # paths (_claim_enforce_headroom / _claim_demote_to_admit); the
+        # negative-capacity thrash guard (_pause_until_safe) is untouched.
+        # 0 (default) = no grace (previous behavior).
+        self.memory_claim_victim_grace = memory_claim_victim_grace
         self._claim: Optional[MemoryClaim] = None
         # Observability counters (spec: claims started / satisfied / total
         # seconds a claim was active). claims_active_seconds accumulates
@@ -1568,7 +1588,9 @@ class MultiBackendRouter:
             return
         demoted = 0
         while backend.remaining_capacity() < snap.protected:
-            victims = self._get_acting_programs_sorted(backend.url, ascending=True)
+            victims = self._get_acting_programs_sorted(
+                backend.url, ascending=True,
+                min_acting_age=self.memory_claim_victim_grace)
             if not victims:
                 break
             pid, victim = victims[0]
@@ -1604,7 +1626,9 @@ class MultiBackendRouter:
             # coroutine has not run yet): evicting could not buy the
             # admission this pass, so it would only requeue work.
             return
-        victims = self._get_acting_programs_sorted(backend.url, ascending=True)
+        victims = self._get_acting_programs_sorted(
+            backend.url, ascending=True,
+            min_acting_age=self.memory_claim_victim_grace)
         prefix: List[Tuple[str, Program]] = []
         reclaim = 0.0
         for pid, victim in victims:
@@ -1655,7 +1679,8 @@ class MultiBackendRouter:
     # Capacity-based Scheduling (pause/resume)
     # -------------------------------------------------------------------------
 
-    def _get_acting_programs_sorted(self, backend_url: str, ascending: bool = True) -> List[Tuple[str, Program]]:
+    def _get_acting_programs_sorted(self, backend_url: str, ascending: bool = True,
+                                    min_acting_age: float = 0.0) -> List[Tuple[str, Program]]:
         """Get ACTING programs on a backend, sorted by total_tokens.
 
         Programs with live waiters or in-flight requests are excluded: a
@@ -1670,6 +1695,13 @@ class MultiBackendRouter:
 
         Args:
             ascending: If True, smallest first. If False, largest first.
+            min_acting_age: Exclude programs that entered ACTING less than
+                this many seconds ago (the claim victim grace window —
+                a just-finished turn's next request is typically ~0.2s
+                away, so a fresh tool-caller is not "idle", it is between
+                sentences). 0 = no age filter (every caller except the
+                claim demotion paths). A missing acting_since timestamp
+                counts as old: no evidence of recent activity.
         """
         programs = [
             (pid, state) for pid, state in self.programs.items()
@@ -1678,6 +1710,13 @@ class MultiBackendRouter:
             and state.waiters == 0
             and state.in_flight == 0
         ]
+        if min_acting_age > 0.0:
+            now = time.time()
+            programs = [
+                (pid, state) for pid, state in programs
+                if state.acting_since is None
+                or now - state.acting_since >= min_acting_age
+            ]
         return self._sort_pause_victims(programs, ascending)
 
     def _get_reasoning_programs_sorted(self, backend_url: str, ascending: bool = True) -> List[Tuple[str, Program]]:

@@ -75,6 +75,12 @@ def main() -> int:
                          "target backend's total capacity; the rest always stays "
                          "contestable by non-owners. Owner admission (real free >= "
                          "need) is not capped. In (0, 1] (default: 1.0 = uncapped)")
+    ap.add_argument("--memory-claim-victim-grace", type=float, default=0.0,
+                    help="Grace window in seconds: a program that entered a tool call "
+                         "less than this long ago may not be evicted for a claim "
+                         "owner (its next request is typically ~0.2s away; evicting "
+                         "it creates the next queued claimant). Genuinely-away "
+                         "programs stay evictable (default: 0 = no grace)")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
                     help="Auto-release programs idle for this long (0 disables). "
                          "Deliberately ON here (the stock CLI defaults to 0): our "
@@ -126,6 +132,7 @@ def main() -> int:
         memory_claim_min_wait=args.memory_claim_min_wait,
         memory_claim_demotion=args.memory_claim_demotion,
         memory_claim_max_frac=args.memory_claim_max_frac,
+        memory_claim_victim_grace=args.memory_claim_victim_grace,
     )
     set_config(cfg)
 
@@ -151,6 +158,7 @@ def main() -> int:
         memory_claim_min_wait=args.memory_claim_min_wait,
         memory_claim_demotion=args.memory_claim_demotion,
         memory_claim_max_frac=args.memory_claim_max_frac,
+        memory_claim_victim_grace=args.memory_claim_victim_grace,
         # router.start() now also fails closed without a capacity reading in
         # tr mode; keep --no-require-capacity working as the escape hatch.
         require_capacity=args.require_capacity,

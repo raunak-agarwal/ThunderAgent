@@ -102,6 +102,14 @@ class Config:
     # owner's admission condition (real free >= need) is not capped.
     # Must be in (0, 1]; 1.0 = uncapped.
     memory_claim_max_frac: float = 1.0
+    # Victim grace window (seconds) for claim demotions: a program that
+    # entered ACTING less than this long ago may not be evicted for a
+    # claim owner — measured tool gaps are ~0.2s at the median, so a
+    # fresh tool-caller is moments from its next request and evicting it
+    # just creates the next queued claimant. Genuinely-away programs stay
+    # evictable; the negative-capacity thrash guard is unaffected.
+    # Must be finite and >= 0; 0 = no grace (previous behavior).
+    memory_claim_victim_grace: float = 0.0
 
 
 # Global config instance (set by __main__.py before app starts)

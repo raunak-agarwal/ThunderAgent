@@ -84,6 +84,13 @@ def main() -> int:
                              "stays contestable by non-owners. Owner admission "
                              "(real free >= need) is not capped. Must be in (0, 1] "
                              "(default: 1.0 = uncapped)")
+    parser.add_argument("--memory-claim-victim-grace", type=float, default=0.0,
+                        help="Grace window in seconds: a program that entered a tool "
+                             "call less than this long ago may not be evicted to make "
+                             "room for a claim owner (its next request is typically "
+                             "moments away; evicting it creates the next queued "
+                             "claimant). Genuinely-away programs stay evictable "
+                             "(default: 0 = no grace)")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -116,6 +123,7 @@ def main() -> int:
         memory_claim_min_wait=args.memory_claim_min_wait,
         memory_claim_demotion=args.memory_claim_demotion,
         memory_claim_max_frac=args.memory_claim_max_frac,
+        memory_claim_victim_grace=args.memory_claim_victim_grace,
     )
     set_config(config)
     
