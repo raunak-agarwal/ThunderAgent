@@ -44,7 +44,19 @@ FALLBACK_BURST_INTERVAL_S = 1.0
 # for this window (conservative: it may briefly count in both pending and
 # the scrape once materialized — under-admission, never over-admission).
 MEASURED_STALE_S = 15.0
-MEASURED_PENDING_WINDOW_S = 15.0
+# 45s, not one scrape interval: a TROUGH admits a whole wave, and the
+# wave's aggregate prefill takes far longer than 15s to show in the gauge
+# (live 2026-08-22, both measured runs: room re-granted mid-wave at 15s
+# re-slammed kv 0.95-1.0 and booked the warmup ledger to 1.11-1.52x in
+# minutes). The flat window is only the UPPER bound (stalled scrapes);
+# an entry also expires once the latest scrape post-dates it by
+# MEASURED_PENDING_MATERIALIZE_S — by then its prefill shows in the
+# gauge and keeping the charge double-counts it (audit 2026-08-22
+# finding 4: a flat 45s charge on EVERY admission shut the measured
+# door entirely at ~1 admission/s of steady load — pending outgrew
+# F x capacity with the engine half empty).
+MEASURED_PENDING_WINDOW_S = 45.0
+MEASURED_PENDING_MATERIALIZE_S = 15.0
 
 # Ceiling on LEDGER overbooking through the measured path, as a fraction
 # of capacity above 1.0. The measured gauge only sees active-request
@@ -68,6 +80,21 @@ MEASURED_MAX_OVERBOOK = 0.15
 # ~2.5k tok/s against the remaining 8% (~160k). The debt bound applies to
 # the owner's room like everyone else's.
 MEASURED_OWNER_CEILING_BONUS = 0.07
+
+# Waiter aging (size policy). A queued program whose admission wait
+# exceeds this is promoted ahead of the smallest-first restore order
+# (oldest wait first), and while any such waiter is queued, measured
+# admissions of YOUNG candidates stop creating ledger debt
+# (max_overbook 0): ledger drains then reopen the ordinary door for the
+# aged waiter instead of being consumed by fresh debt. Aged candidates
+# keep the full debt band — their admission is the bounded rescue the
+# band exists for. Live memory-claim-fix evidence (2026-08-22
+# 11:35-11:55): smallest-first handed every trough's room to small
+# programs while fat waiters aged into the 45s fallback / 60s claim
+# tolls — 36 distinct programs paid 60-240s within 15 min while bulk
+# p95 sat at 2.4s. With nobody aged this changes nothing: order and
+# debt band are exactly the pre-aging scheduler.
+AGED_WAITER_PROMOTE_S = 20.0
 
 
 @dataclass
@@ -323,6 +350,13 @@ class MultiBackendRouter:
         # KV the next scrape may not include yet; summed into pending for
         # MEASURED_PENDING_WINDOW_S (see _measured_pending_sum).
         self._measured_pending: Dict[str, Deque[Tuple[float, int]]] = {}
+        # Aged-waiter scan memo (see _aged_waiter_present) and the count
+        # of admissions that happened past AGED_WAITER_PROMOTE_S — every
+        # aged resume is a wait the aging machinery existed to shorten,
+        # so this trending toward zero is the feature working.
+        self._aged_check_ts: float = 0.0
+        self._aged_check_val: bool = False
+        self.aged_resumes: int = 0
         self._claim: Optional[MemoryClaim] = None
         # Observability counters (spec: claims started / satisfied / total
         # seconds a claim was active). claims_active_seconds accumulates
@@ -1408,13 +1442,21 @@ class MultiBackendRouter:
         pure ledger, identical to the pre-feature scheduler)."""
         return self.scheduling_enabled and self.measured_kv_admission > 0
 
-    def _measured_pending_sum(self, url: str, now: float) -> float:
+    def _measured_pending_sum(self, url: str, now: float,
+                              scrape_ts: Optional[float] = None) -> float:
         """Tokens admitted to `url` recently enough that the latest scrape
-        may not include their KV yet; prunes expired entries in place."""
+        may not include their KV yet; prunes expired entries in place.
+        An entry expires at the flat window, or as soon as the scrape at
+        `scrape_ts` post-dates it by MEASURED_PENDING_MATERIALIZE_S
+        (its KV is in the gauge by then; the charge would double-count).
+        With scrapes stalled (scrape_ts old or None) only the flat
+        window prunes — the blind interval keeps the full charge."""
         dq = self._measured_pending.get(url)
         if not dq:
             return 0.0
         cutoff = now - MEASURED_PENDING_WINDOW_S
+        if scrape_ts is not None:
+            cutoff = max(cutoff, scrape_ts - MEASURED_PENDING_MATERIALIZE_S)
         while dq and dq[0][0] < cutoff:
             dq.popleft()
         return float(sum(tokens for _, tokens in dq))
@@ -1459,13 +1501,16 @@ class MultiBackendRouter:
             return
         if now is None:
             now = time.time()
-        self._measured_pending_sum(backend.url, now)  # prune in place
+        metrics = backend.latest_metrics
+        scrape_ts = metrics.timestamp if metrics is not None else None
+        self._measured_pending_sum(backend.url, now, scrape_ts)  # prune
         self._measured_pending.setdefault(
             backend.url, deque()).append((now, need))
 
     def _measured_room(self, backend: BackendState,
                        now: Optional[float] = None,
-                       ceiling: Optional[float] = None) -> float:
+                       ceiling: Optional[float] = None,
+                       max_overbook: Optional[float] = None) -> float:
         """Admission room by ENGINE truth: ceiling x capacity (default
         measured_kv_admission) minus the engine's measured KV usage minus
         recently-admitted pending, and never past the ledger debt bound.
@@ -1474,7 +1519,10 @@ class MultiBackendRouter:
         reports queued requests — a backlogged engine must never take
         measured-path admissions on top (its scrape already lags the
         prefills it owes). `ceiling` exists for the claim owner's bonus
-        (MEASURED_OWNER_CEILING_BONUS); every other caller uses F."""
+        (MEASURED_OWNER_CEILING_BONUS); every other caller uses F.
+        `max_overbook` narrows the debt bound below MEASURED_MAX_OVERBOOK
+        (the aged-waiter clamp passes 0: no NEW debt while a promoted
+        waiter needs the ledger door); None keeps the full band."""
         if not self.measured_kv_enabled:
             return float("-inf")
         # vLLM-only for now (audit findings 1 and 5): SGLangMetrics has no
@@ -1500,7 +1548,8 @@ class MultiBackendRouter:
             ceiling = self.measured_kv_admission
         capacity = cfg.total_tokens_capacity
         used = metrics.kv_cache_usage_perc * capacity
-        pending = self._measured_pending_sum(backend.url, now)
+        pending = self._measured_pending_sum(backend.url, now,
+                                             metrics.timestamp)
         gauge_room = ceiling * capacity - used - pending
         # Debt bound (audit finding 2): the gauge cannot vouch for bookings
         # it cannot see, so measured admissions also stop once the ledger
@@ -1508,8 +1557,9 @@ class MultiBackendRouter:
         # IS the overbook; this term caps it, bounds the guard-bypass debt,
         # and keeps the downstream real-unit arithmetic (demote-to-admit
         # sizing, non-owner fence terms) within one wave of sanity.
-        debt_room = (MEASURED_MAX_OVERBOOK * capacity
-                     + backend.remaining_capacity())
+        if max_overbook is None:
+            max_overbook = MEASURED_MAX_OVERBOOK
+        debt_room = max_overbook * capacity + backend.remaining_capacity()
         return min(gauge_room, debt_room)
 
     def _protected_tokens(self, need: int, wait_s: float) -> int:
@@ -1850,6 +1900,7 @@ class MultiBackendRouter:
             "claims_active_seconds": round(active_seconds, 3),
             "fallback_admissions": self.fallback_admissions,
             "measured_admissions": self.measured_admissions,
+            "aged_resumes": self.aged_resumes,
         }
 
     # -------------------------------------------------------------------------
@@ -2043,6 +2094,9 @@ class MultiBackendRouter:
 
         if state.state != ProgramState.PAUSED:
             return
+
+        if state.wait_seconds() > AGED_WAITER_PROMOTE_S:
+            self.aged_resumes += 1
 
         if self.measured_kv_enabled:
             # Book this admission against measured room for the pending
@@ -2347,26 +2401,82 @@ class MultiBackendRouter:
                 if backend.use_acting_token_decay
                 else backend.remaining_capacity())
 
-    def _resume_capacity(self, backend: BackendState) -> float:
+    def _aged_waiter_present(self, now: Optional[float] = None) -> bool:
+        """Whether any REQUEST-READY queued program that could ever be
+        placed has waited past AGED_WAITER_PROMOTE_S.
+
+        Only the size policy consults this: idleness has no aging
+        promotion, so clamping there would forfeit the debt band with
+        zero fairness gain (audit 2026-08-22 finding 7). A program
+        larger than every replica's total capacity is skipped exactly
+        as every admission door skips it — it can never be admitted, so
+        it must not pin the clamp for its whole life (finding 1). Only
+        the POSITIVE answer is memoized (1s): the scan runs on every
+        capacity reading, but a cached negative delayed the clamp's
+        onset — relaxing a bound — where a cached positive only extends
+        it briefly (finding 6)."""
+        if not self._wait_clock_enabled or self.victim_policy != "size":
+            return False
+        if now is None:
+            now = time.time()
+        if self._aged_check_val and now - self._aged_check_ts <= 1.0:
+            return True
+        from ..backend.state import BUFFER_PER_PROGRAM
+        cutoff = now - AGED_WAITER_PROMOTE_S
+        largest = max(
+            (b.cache_config.total_tokens_capacity
+             for b in self._healthy_backends()), default=0)
+        present = any(
+            s.wait_starts and s.oldest_wait_start() < cutoff
+            and s.state == ProgramState.PAUSED
+            and s.status == ProgramStatus.REASONING
+            and s.total_tokens + BUFFER_PER_PROGRAM <= largest
+            for pid, s in self.programs.items()
+            if pid in self.global_waiting_queue)
+        self._aged_check_ts = now
+        self._aged_check_val = present
+        return present
+
+    def _resume_capacity(self, backend: BackendState,
+                         candidate_aged: bool = False) -> float:
         """Remaining capacity as the resume logic sees it: the ledger
         reading, or the engine's measured room when that is larger
         (--measured-kv-admission; -inf when off, so the max is exact
         ledger behavior). The claim fence is applied by the CALLERS on
         top of this reading (_placement_capacity's real-minus-protected
         term and _fallback_admissions_pass's decayed_room), so measured
-        room never weakens the owner's floor."""
+        room never weakens the owner's floor.
+
+        `candidate_aged`: the program this reading is FOR has itself
+        waited past AGED_WAITER_PROMOTE_S — it keeps the full measured
+        debt band. Young candidates lose the band (max_overbook 0) while
+        any aged waiter is queued, so ledger drains reach the promoted
+        waiter instead of being re-consumed as fresh debt."""
         ledger = self._ledger_capacity(backend)
         if not self.measured_kv_enabled:
             return ledger
-        return max(ledger, self._measured_room(backend))
+        overbook = None
+        if not candidate_aged and self._aged_waiter_present():
+            overbook = 0.0
+        return max(ledger, self._measured_room(backend,
+                                               max_overbook=overbook))
 
     def _placement_capacity(self, backend: BackendState,
                             program_id: Optional[str] = None,
-                            ledger_only: bool = False) -> float:
+                            ledger_only: bool = False,
+                            candidate_aged: Optional[bool] = None) -> float:
         """Resume-side capacity of `backend` as placement must see it for a
         candidate, claim-adjusted. With no active claim, or on any backend
-        other than the claim's target, this is exactly _resume_capacity —
-        other backends are unaffected and disabled behavior is identical.
+        other than the claim's target, this is _resume_capacity under the
+        candidate's aged/young debt-band view (identical for every
+        candidate when no aged waiter is queued) — other backends are
+        unaffected and disabled behavior is identical.
+
+        `candidate_aged`: None derives the candidate's aging from
+        program_id (the aged-waiter debt clamp, see _resume_capacity);
+        True/False forces one view — the aggregate budget and packing
+        shadow keep a pair of both views because they serve aged and
+        young candidates from one walk.
 
         On the claim's target:
         - the owner sees REAL free capacity (remaining_capacity() with all
@@ -2389,8 +2499,16 @@ class MultiBackendRouter:
         # to place ("we never demote without placing" broken). When
         # measured room already fits the candidate, direct placement has
         # taken it before any swap is consulted.
-        capacity = (self._ledger_capacity(backend) if ledger_only
-                    else self._resume_capacity(backend))
+        if ledger_only:
+            capacity = self._ledger_capacity(backend)
+        else:
+            aged = candidate_aged
+            if aged is None:
+                s = (self.programs.get(program_id)
+                     if program_id is not None else None)
+                aged = (s is not None
+                        and s.wait_seconds() > AGED_WAITER_PROMOTE_S)
+            capacity = self._resume_capacity(backend, candidate_aged=aged)
         snap = self._claim_snapshot()
         if snap is None or backend.url != snap.claim.backend_url:
             return capacity
@@ -2456,7 +2574,13 @@ class MultiBackendRouter:
             need = state.total_tokens + BUFFER_PER_PROGRAM
 
             def decayed_room(b, _state=state):
-                room = self._resume_capacity(b)
+                # Aged status from the candidate's own wait, NOT assumed:
+                # nothing forces --queue-wait-fallback above the promote
+                # threshold, and a young candidate rescued by a low
+                # fallback setting must not spend the debt band (audit
+                # 2026-08-22 finding 5).
+                aged = _state.wait_seconds(now) > AGED_WAITER_PROMOTE_S
+                room = self._resume_capacity(b, candidate_aged=aged)
                 # Owner fence in decayed units. The identity check on the
                 # live claim lifts the fence the moment the owner is
                 # admitted mid-loop (its floor is moot then).
@@ -2480,7 +2604,8 @@ class MultiBackendRouter:
             if target is None:
                 target = max(fitting, key=decayed_room)
             wait_s = state.wait_seconds(now)
-            decayed_free = self._resume_capacity(target)
+            decayed_free = self._resume_capacity(
+                target, candidate_aged=wait_s > AGED_WAITER_PROMOTE_S)
             self.global_waiting_queue.pop(state.program_id, None)
             self._resume_program(state, target_backend=target)
             self.fallback_admissions += 1
@@ -2644,7 +2769,7 @@ class MultiBackendRouter:
                 else:
                     waiting_resumed += 1
 
-            ordered = self._selection_order(waiting_ready, new_group)
+            ordered = self._selection_order(waiting_ready, new_group, now)
             placed_ids: set = set()
             # Plan before committing: greedy packing that commits each
             # placement immediately cannot roll back when a later candidate
@@ -2657,10 +2782,30 @@ class MultiBackendRouter:
             # rebuilt, so a lower-ranked candidate is never committed at a
             # higher-ranked one's expense.
             selected = self._select_within_capacity(ordered)
-            plan = self._plan_packing(selected, self._healthy_backends())
+            # With an AGED candidate promoted to the head, a candidate
+            # that fits NO replica's pass-start capacity cannot be
+            # placed by any packing this tick — its budget reservation
+            # stands (anti-starvation), but it must not enter the plan:
+            # the tail-only trim below would strip every placeable
+            # candidate behind it and admit NOBODY (audit 2026-08-22
+            # finding 3). Only the aged case needs the filter — with no
+            # aged candidate the size order puts the biggest (most
+            # fragmentation-prone) candidates last and the tail trim
+            # handles them exactly as it always did, preserving
+            # pre-aging behavior bit for bit.
+            placeable = selected
+            if any(s.wait_seconds(now) > AGED_WAITER_PROMOTE_S
+                   for s, _ in selected):
+                from ..backend.state import BUFFER_PER_PROGRAM as _BUF
+                healthy = self._healthy_backends()
+                placeable = [
+                    (s, i) for s, i in selected
+                    if any(self._placement_capacity(b, s.program_id)
+                           >= s.total_tokens + _BUF for b in healthy)]
+            plan = self._plan_packing(placeable, self._healthy_backends())
             while plan is None:
-                selected = selected[:-1]  # priority-ordered: drop the least
-                plan = self._plan_packing(selected, self._healthy_backends())
+                placeable = placeable[:-1]  # priority-ordered: drop the least
+                plan = self._plan_packing(placeable, self._healthy_backends())
             for (state, info), target in plan:
                 _place(state, target)
                 placed_ids.add(state.program_id)
@@ -2708,6 +2853,7 @@ class MultiBackendRouter:
         self,
         waiting_ready: List[Tuple[Program, PausedInfo]],
         new_group: List[Tuple[Program, PausedInfo]],
+        now: float,
     ) -> List[Tuple[Program, PausedInfo]]:
         """Candidate priority for cross-replica promotion (who deserves the
         GPU first). Waiting-tier ready programs come before new programs
@@ -2715,11 +2861,29 @@ class MultiBackendRouter:
         the size policy — the paper's restore score S_restore = 1/c, which
         maximizes how many programs resume (and minimizes recompute) — or
         the incoming ι order under idleness (MORI §4.3, least idle first).
-        """
+
+        Size-policy aging: candidates whose admission wait passed
+        AGED_WAITER_PROMOTE_S go FIRST within their group, oldest wait
+        first. Pure 1/c let every capacity opening go to small programs
+        while fat waiters aged into the fallback/claim tolls (live
+        2026-08-22: 36 programs paid 60-240s in 15 min); the promotion
+        bounds how long the order itself can starve anyone. With no aged
+        candidate (wait clock off, or a healthy queue) the order is
+        exactly 1/c."""
         if self.victim_policy == "idleness":
             return waiting_ready + new_group
-        return (sorted(waiting_ready, key=lambda c: c[0].total_tokens)
-                + sorted(new_group, key=lambda c: c[0].total_tokens))
+
+        def order(group: List[Tuple[Program, PausedInfo]]):
+            aged = [c for c in group
+                    if c[0].wait_seconds(now) > AGED_WAITER_PROMOTE_S]
+            if not aged:
+                return sorted(group, key=lambda c: c[0].total_tokens)
+            aged_ids = {c[0].program_id for c in aged}
+            young = [c for c in group if c[0].program_id not in aged_ids]
+            return (sorted(aged, key=lambda c: c[0].oldest_wait_start())
+                    + sorted(young, key=lambda c: c[0].total_tokens))
+
+        return order(waiting_ready) + order(new_group)
 
     def _select_within_capacity(
         self, candidates: List[Tuple[Program, PausedInfo]],
@@ -2750,19 +2914,41 @@ class MultiBackendRouter:
         # floor must not be handed out to the candidates walked here. The
         # owner itself is admitted by the fast path in _greedy_resume, never
         # through this budget, so the conservative view cannot starve it.
-        total = sum(max(0.0, self._placement_capacity(b)) for b in backends)
+        # Two views of the budget (identical with no aged waiter queued):
+        # aged candidates spend from the full measured debt band, young
+        # candidates only from the clamped view — so the band stays a
+        # rescue resource for promoted waiters, never young-admission fuel.
+        now = time.time()
+        total_full = sum(
+            max(0.0, self._placement_capacity(b, candidate_aged=True))
+            for b in backends)
+        total_young = sum(
+            max(0.0, self._placement_capacity(b, candidate_aged=False))
+            for b in backends)
         largest_replica = max(
             (b.cache_config.total_tokens_capacity for b in backends),
             default=0)
         selected: List[Tuple[Program, PausedInfo]] = []
-        cumulative = 0.0
+        # Two remaining budgets, coupled the same way as the packing
+        # shadows: an aged admission spends from the full view and only
+        # re-couples the young view (its band spend was never young
+        # budget — audit 2026-08-22 finding 2b: charging one cumulative
+        # against the young total refused young candidates whose need
+        # fit the real ledger room).
+        rem_full = total_full
+        rem_young = total_young
         for state, info in candidates:
             required = state.total_tokens + BUFFER_PER_PROGRAM
             if required > largest_replica:
                 continue  # permanently unplaceable; never charged
-            if cumulative + required <= total:
+            aged = state.wait_seconds(now) > AGED_WAITER_PROMOTE_S
+            if required <= (rem_full if aged else rem_young):
                 selected.append((state, info))
-                cumulative += required
+                rem_full -= required
+                if aged:
+                    rem_young = min(rem_young, rem_full)
+                else:
+                    rem_young -= required
         return selected
 
     def _packing_order(
@@ -2813,15 +2999,37 @@ class MultiBackendRouter:
         # no special shadow: if real free covered its need, the fast path in
         # _greedy_resume already admitted it before planning began (any
         # mid-pass pause that frees more kicks a follow-up pass).
-        shadow = {b.url: self._placement_capacity(b) for b in backends}
+        # Shadow pair mirrors _select_within_capacity's two budget views:
+        # aged candidates place against the full measured debt band, young
+        # ones against the clamped view; every placement decrements both.
+        now = time.time()
+        shadow_full = {
+            b.url: self._placement_capacity(b, candidate_aged=True)
+            for b in backends}
+        shadow_young = {
+            b.url: self._placement_capacity(b, candidate_aged=False)
+            for b in backends}
         plan: List[Tuple[Tuple[Program, PausedInfo], BackendState]] = []
         for state, info in self._packing_order(selected):
             required = state.total_tokens + BUFFER_PER_PROGRAM
+            aged = state.wait_seconds(now) > AGED_WAITER_PROMOTE_S
+            shadow = shadow_full if aged else shadow_young
             fitting = [b for b in backends if shadow[b.url] >= required]
             if not fitting:
                 return None
             target = max(fitting, key=lambda b: shadow[b.url])
-            shadow[target.url] -= required
+            shadow_full[target.url] -= required
+            if aged:
+                # The young view never held the band an aged placement
+                # spends from: subtracting `required` from it charged the
+                # band twice, drove the young shadow negative, and the
+                # "infeasible" plan then trimmed the AGED candidate to
+                # admit a young one (audit 2026-08-22 finding 2).
+                # Re-couple instead: young may never exceed full.
+                shadow_young[target.url] = min(shadow_young[target.url],
+                                               shadow_full[target.url])
+            else:
+                shadow_young[target.url] -= required
             plan.append(((state, info), target))
         return plan
 
