@@ -164,7 +164,69 @@ def test_missing_acting_since_is_evictable():
 
 
 # -----------------------------------------------------------------------------
-# 4. Constructor validation
+# 4. Thrash guard prefers victims outside the grace window (audit pin,
+#    user-approved 2026-08-22)
+# -----------------------------------------------------------------------------
+
+def test_pause_until_safe_prefers_aged_victims():
+    """A queue-wait-fallback admission books the REAL ledger negative and
+    lands in _pause_until_safe, which had no grace filter — evicting the
+    fresh tool-caller the grace flag exists to protect (the cascade's side
+    door). The guard now takes aged/away victims first, even when a fresh
+    one is smaller."""
+    async def body():
+        router = make_router(capacity=10_000,
+                             memory_claim_victim_grace=3.0)
+        add_program(router, "occ", tokens=8_000,
+                    status=ProgramStatus.REASONING, backend_url=URL)
+        fresh = add_program(router, "fresh", tokens=1_000,
+                            status=ProgramStatus.ACTING, backend_url=URL,
+                            acting_age=1.0)
+        aged = add_program(router, "aged", tokens=2_000,
+                           status=ProgramStatus.ACTING, backend_url=URL,
+                           acting_age=10.0)
+        backend = router.backends[URL]
+        assert backend.remaining_capacity() == -1_300  # overbooked
+
+        await router._pause_until_safe(backend)
+
+        # The old smallest-first order would have paused `fresh` (1000 <
+        # 2000); the grace preference pauses `aged`, which resolves the
+        # overbooking, and the fresh tool-caller survives.
+        assert aged.state == ProgramState.PAUSED
+        assert fresh.state == ProgramState.ACTIVE
+        assert backend.remaining_capacity() >= 0
+
+        await router.client.aclose()
+    run(body())
+
+
+def test_pause_until_safe_grace_is_preference_not_refusal():
+    """When only grace-window programs can resolve the overbooking, the
+    guard still pauses them — its guarantee (overbooking always resolves
+    when any victim exists) is unchanged."""
+    async def body():
+        router = make_router(capacity=10_000,
+                             memory_claim_victim_grace=3.0)
+        add_program(router, "occ", tokens=9_000,
+                    status=ProgramStatus.REASONING, backend_url=URL)
+        fresh = add_program(router, "fresh", tokens=1_500,
+                            status=ProgramStatus.ACTING, backend_url=URL,
+                            acting_age=1.0)
+        backend = router.backends[URL]
+        assert backend.remaining_capacity() == -700
+
+        await router._pause_until_safe(backend)
+
+        assert fresh.state == ProgramState.PAUSED
+        assert backend.remaining_capacity() >= 0
+
+        await router.client.aclose()
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# 5. Constructor validation
 # -----------------------------------------------------------------------------
 
 def test_victim_grace_validation():

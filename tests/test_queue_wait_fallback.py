@@ -157,14 +157,17 @@ def test_overdue_owner_fallback_ends_claim_satisfied():
 def test_throttle_two_per_pass_longest_first():
     async def body():
         assert FALLBACK_ADMISSIONS_PER_PASS == 2  # the pace this file pins
-        router = make_router(capacity=10_000, queue_wait_fallback=45.0)
-        stale_acting_blocker(router)
+        router = make_router(capacity=100_000, queue_wait_fallback=45.0)
+        stale_acting_blocker(router, tokens=89_000)
+        # real free = 100000 - 89100 = 900; decayed free ~= 99900.
         # The claim must survive every pass here, so its owner is the
         # LONGEST waiter (claims go to the longest-waiting eligible
-        # program) and too large even for the decayed reading (need 9950 >
-        # ~9900 decayed free): overdue, but the fallback still respects
-        # the decayed ledger and skips it, so the floor stays pinned.
-        owner = add_queued_program(router, "owner", tokens=9_850,
+        # program) and too large even for the decayed reading (need 99950
+        # > ~99900 decayed free): overdue, but the fallback still respects
+        # the decayed ledger and skips it, so the floor stays pinned. Its
+        # protected level caps at 0.9 x 100000 = 90000, leaving ~9900
+        # decayed room above the owner fence for the non-owners below.
+        owner = add_queued_program(router, "owner", tokens=99_850,
                                    waited=120.0)
         p0 = add_queued_program(router, "p0", tokens=1_000, waited=90.0)
         p1 = add_queued_program(router, "p1", tokens=1_000, waited=70.0)
@@ -361,7 +364,48 @@ def test_fallback_works_with_memory_claim_zero():
 
 
 # -----------------------------------------------------------------------------
-# 8. Constructor validation
+# 8. Audit pin: the owner's floor survives in decayed units — overdue
+#    non-owners cannot eat it and starve the longest waiter
+# -----------------------------------------------------------------------------
+
+def test_owner_floor_fences_nonowner_fallback():
+    """Audit pin (2026-08-22, user-approved fix): a non-owner admitted by
+    the fallback onto the claim's target must fit decayed free MINUS
+    protected. Before the fix, shorter overdue waiters ate the floor as
+    permanent REASONING weight and the owner — the longest waiter, whom
+    the claim exists for — was left with only the 1800s backstop."""
+    async def body():
+        router = make_router(capacity=10_000, queue_wait_fallback=45.0)
+        stale_acting_blocker(router)   # real free 900, decayed ~9900
+        # Owner: longest waiter, unadmittable even by the decayed reading
+        # (need 9950 > ~9900), protected caps at 9000 -> fence room ~900.
+        owner = add_queued_program(router, "owner", tokens=9_850,
+                                   waited=120.0)
+        p = add_queued_program(router, "p", tokens=1_000, waited=60.0)
+
+        for _ in range(3):
+            router._fallback_last_burst -= 2.0
+            await router._reconcile()
+            assert router._claim is not None
+            assert router._claim.program_id == "owner"
+            assert p.state == ProgramState.PAUSED, (
+                "non-owner admitted through the owner's decayed-ledger "
+                "fence (need 1100 > fence room ~900)")
+        assert router.fallback_admissions == 0
+
+        # Once the claim is gone the fence is gone: p is admitted off the
+        # plain decayed reading (normal pass or fallback, either is fine).
+        await router.release_program("owner")
+        router._fallback_last_burst -= 2.0
+        await router._reconcile()
+        assert p.state == ProgramState.ACTIVE
+
+        await close(router)
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# 9. Constructor validation
 # -----------------------------------------------------------------------------
 
 def test_queue_wait_fallback_validation():

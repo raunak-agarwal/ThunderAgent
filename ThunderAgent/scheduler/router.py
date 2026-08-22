@@ -2099,6 +2099,17 @@ class MultiBackendRouter:
 
         Priority: ACTING first (smallest tokens), then REASONING (smallest tokens).
 
+        Within ACTING, programs outside the victim grace window go first
+        (user-approved 2026-08-22): a queue-wait-fallback admission books
+        the REAL ledger negative by design, which lands here — and evicting
+        a tool-caller ~0.2s from its next request just manufactures the
+        next queued claimant (the ambush cascade, through a side door).
+        Unlike the claim demotion path the grace filter is a PREFERENCE
+        here, never a refusal: when only grace-window programs can resolve
+        the overbooking, they are still paused — the guard's guarantee
+        (overbooking always resolves if any victim exists) is unchanged,
+        and with grace 0 the behavior is byte-identical to before.
+
         The loop condition credits future_paused_tokens: marking a REASONING
         victim frees nothing yet, so testing raw remaining_capacity() would
         keep marking until every REASONING program is a victim even when one
@@ -2107,8 +2118,14 @@ class MultiBackendRouter:
         paused_count = 0
 
         while backend.capacity_overflow(include_future_release=True) > 0:
-            # Priority 1: Pause ACTING programs (smallest first)
-            acting_programs = self._get_acting_programs_sorted(backend.url, ascending=True)
+            # Priority 1: Pause ACTING programs (smallest first; aged/away
+            # before grace-window residents)
+            acting_programs = self._get_acting_programs_sorted(
+                backend.url, ascending=True,
+                min_acting_age=self.memory_claim_victim_grace)
+            if not acting_programs:
+                acting_programs = self._get_acting_programs_sorted(
+                    backend.url, ascending=True)
             if acting_programs:
                 program_id, state = acting_programs[0]
                 self._pause_program(program_id, state)
@@ -2186,6 +2203,13 @@ class MultiBackendRouter:
         DRAM, and 98% of reloaded tokens come from cache — but unlike the
         normal CPU pass it falls through to any fitting backend rather
         than stay wedged: past the deadline, placement beats affinity.
+        The claim OWNER's floor survives in DECAYED units (user-approved
+        2026-08-22): a non-owner admitted here onto the claim's target
+        must fit decayed free MINUS protected — the REAL-ledger wedge is
+        still fully bypassed (that ledger books offloaded KV as resident),
+        but overdue non-owners can no longer eat the floor out from under
+        the owner as permanent REASONING weight and starve the longest
+        waiter behind shorter ones. The owner itself is never fenced.
         Caller holds pause_resume_lock (called from _greedy_resume only,
         at the END of the pass — see the call-site comment).
 
@@ -2202,6 +2226,7 @@ class MultiBackendRouter:
 
         if now - self._fallback_last_burst < FALLBACK_BURST_INTERVAL_S:
             return
+        snap = self._claim_snapshot(now)
         overdue = sorted(
             (s for pid, s in self.programs.items()
              if pid in self.global_waiting_queue
@@ -2215,9 +2240,21 @@ class MultiBackendRouter:
             if admitted >= FALLBACK_ADMISSIONS_PER_PASS:
                 break
             need = state.total_tokens + BUFFER_PER_PROGRAM
+
+            def decayed_room(b, _state=state):
+                room = self._resume_capacity(b)
+                # Owner fence in decayed units. The identity check on the
+                # live claim lifts the fence the moment the owner is
+                # admitted mid-loop (its floor is moot then).
+                if (snap is not None and self._claim is snap.claim
+                        and b.url == snap.claim.backend_url
+                        and _state.program_id != snap.claim.program_id):
+                    room -= snap.protected
+                return room
+
             fitting = [b for b in self._healthy_backends()
                        if b.cache_config.total_tokens_capacity >= need
-                       and self._resume_capacity(b) >= need]
+                       and decayed_room(b) >= need]
             if not fitting:
                 continue
             target = None
@@ -2227,7 +2264,7 @@ class MultiBackendRouter:
                 if origin is not None and origin in fitting:
                     target = origin
             if target is None:
-                target = max(fitting, key=self._resume_capacity)
+                target = max(fitting, key=decayed_room)
             wait_s = state.wait_seconds(now)
             decayed_free = self._resume_capacity(target)
             self.global_waiting_queue.pop(state.program_id, None)
