@@ -331,6 +331,15 @@ class MultiBackendRouter:
         self.queue_wait_fallback = queue_wait_fallback
         self.fallback_admissions: int = 0
         self._fallback_last_burst: float = 0.0
+        # Owner fast-path pacer (governor audit 2026-08-22 finding 1):
+        # ending a claim kicks a reconcile, and the next pass can hand
+        # the claim to the next overdue waiter immediately — chained
+        # passes admitted 20 owners / 1M tokens into a gauge-0.95 engine
+        # in 9ms. When the governor makes the claim the only open door,
+        # that unpaced drain IS the preemption wave. One owner admission
+        # per FALLBACK_BURST_INTERVAL_S bounds it (~1/s), matching the
+        # fallback valve's pacing rationale.
+        self._owner_last_admit: float = 0.0
         # --measured-kv-admission F (0 = off): admission may also pass on
         # the ENGINE's measured KV usage — room = F x capacity - measured
         # used - recently-admitted pending — taken as max() with the
@@ -752,6 +761,25 @@ class MultiBackendRouter:
                 continue  # a queued CPU-tier program has priority here
             if backend.remaining_capacity() < required_capacity:
                 continue  # Not enough capacity for this program
+            # Measured governor: the direct door is where a 48-program
+            # warmup lands in one slam, and the real ledger says nothing
+            # about the engine's gauge (live aged-waiter run 2026-08-22:
+            # +144 preemptions in warmup minute 5 through this door at
+            # gauge 0.92+). With a healthy gate, engine truth must also
+            # fit the admission; backlogged admits nobody; blind keeps
+            # the pure-ledger rule. The claim owner is exempt, mirroring
+            # the floor check below (defense in depth: eligibility keeps
+            # owners PAUSED today, but the docstring's promise that
+            # nothing here blocks the owner's own admission must hold).
+            is_owner = (claim_snap is not None and state is not None
+                        and state.program_id == claim_snap.claim.program_id)
+            if not is_owner:
+                gate = self._measured_gate(backend)
+                if gate == "backlogged":
+                    continue
+                if (gate == "healthy"
+                        and self._measured_room(backend) < required_capacity):
+                    continue
             if (claim_snap is not None
                     and backend.url == claim_snap.claim.backend_url
                     and (state is None
@@ -1483,8 +1511,15 @@ class MultiBackendRouter:
         fiction the admission-side debt bound already caps."""
         if not self.measured_kv_enabled or backend.cache_config is None:
             return 0.0
-        if self._measured_room(backend) == float("-inf"):
-            return 0.0  # stale/missing/backlogged: full ledger repair
+        if self._measured_gate(backend) == "blind":
+            return 0.0  # stale/missing scrape: full ledger repair
+        # 'backlogged' keeps the band (governor audit 2026-08-22 finding
+        # 5): a preemption storm sets waiting>0, and withdrawing the
+        # allowance at that exact edge made the guard mass-pause
+        # actively-decoding residents INTO the storm — pausing frees
+        # bookings, never gauge blocks, so it amplified the backlog it
+        # was reacting to. A fresh scrape still vouches for the debt
+        # bound reasoning either way.
         return MEASURED_MAX_OVERBOOK * backend.cache_config.total_tokens_capacity
 
     def _measured_note_admission(self, backend: BackendState, need: int,
@@ -1507,6 +1542,40 @@ class MultiBackendRouter:
         self._measured_pending.setdefault(
             backend.url, deque()).append((now, need))
 
+    def _measured_gate(self, backend: BackendState,
+                       now: Optional[float] = None) -> str:
+        """State of the engine-truth gate for `backend`:
+        - 'healthy': fresh scrape, no engine backlog — measured room is
+          authoritative for non-owner admissions (the GOVERNOR).
+        - 'backlogged': fresh scrape shows queued engine requests — the
+          engine already owes prefills its gauge cannot show; no
+          non-owner admission at all until the queue clears.
+        - 'blind': feature off, unsupported client, or missing/stale
+          scrape — the pure-ledger scheduler (pre-measured behavior).
+
+        vLLM-only for now (audit findings 1 and 5): SGLangMetrics has no
+        kv_cache_usage_perc at all (AttributeError killed every reconcile
+        pass on an IDLE sglang backend — the waiting>0 gate saved busy
+        ones), and SkyRL's field is 0-100 where vLLM's is 0-1 (a 100x
+        phantom usage: fail-safe, but a silent no-op). Other engines get
+        the pure-ledger scheduler until their clients grow a normalized
+        reading."""
+        if not self.measured_kv_enabled:
+            return "blind"
+        if not isinstance(backend.metrics_client, VLLMMetricsClient):
+            return "blind"
+        cfg = backend.cache_config
+        metrics = backend.latest_metrics
+        if cfg is None or cfg.total_tokens_capacity <= 0 or metrics is None:
+            return "blind"
+        if now is None:
+            now = time.time()
+        if now - metrics.timestamp > MEASURED_STALE_S:
+            return "blind"
+        if metrics.num_requests_waiting > 0:
+            return "backlogged"
+        return "healthy"
+
     def _measured_room(self, backend: BackendState,
                        now: Optional[float] = None,
                        ceiling: Optional[float] = None,
@@ -1514,36 +1583,18 @@ class MultiBackendRouter:
         """Admission room by ENGINE truth: ceiling x capacity (default
         measured_kv_admission) minus the engine's measured KV usage minus
         recently-admitted pending, and never past the ledger debt bound.
-        -inf (never contributes to a max()) when the feature is off, the
-        scrape is missing or older than MEASURED_STALE_S, or the engine
-        reports queued requests — a backlogged engine must never take
-        measured-path admissions on top (its scrape already lags the
-        prefills it owes). `ceiling` exists for the claim owner's bonus
-        (MEASURED_OWNER_CEILING_BONUS); every other caller uses F.
-        `max_overbook` narrows the debt bound below MEASURED_MAX_OVERBOOK
-        (the aged-waiter clamp passes 0: no NEW debt while a promoted
-        waiter needs the ledger door); None keeps the full band."""
-        if not self.measured_kv_enabled:
-            return float("-inf")
-        # vLLM-only for now (audit findings 1 and 5): SGLangMetrics has no
-        # kv_cache_usage_perc at all (AttributeError killed every reconcile
-        # pass on an IDLE sglang backend — the waiting>0 gate saved busy
-        # ones), and SkyRL's field is 0-100 where vLLM's is 0-1 (a 100x
-        # phantom usage: fail-safe, but a silent no-op). Other engines get
-        # the pure-ledger scheduler until their clients grow a normalized
-        # reading.
-        if not isinstance(backend.metrics_client, VLLMMetricsClient):
+        -inf whenever _measured_gate is not 'healthy'. `ceiling` exists
+        for the claim owner's bonus (MEASURED_OWNER_CEILING_BONUS); every
+        other caller uses F. `max_overbook` narrows the debt bound below
+        MEASURED_MAX_OVERBOOK (the aged-waiter clamp passes 0: no NEW
+        debt while a promoted waiter needs the ledger door); None keeps
+        the full band."""
+        if now is None:
+            now = time.time()
+        if self._measured_gate(backend, now) != "healthy":
             return float("-inf")
         cfg = backend.cache_config
         metrics = backend.latest_metrics
-        if cfg is None or cfg.total_tokens_capacity <= 0 or metrics is None:
-            return float("-inf")
-        if now is None:
-            now = time.time()
-        if now - metrics.timestamp > MEASURED_STALE_S:
-            return float("-inf")
-        if metrics.num_requests_waiting > 0:
-            return float("-inf")
         if ceiling is None:
             ceiling = self.measured_kv_admission
         capacity = cfg.total_tokens_capacity
@@ -2439,27 +2490,47 @@ class MultiBackendRouter:
 
     def _resume_capacity(self, backend: BackendState,
                          candidate_aged: bool = False) -> float:
-        """Remaining capacity as the resume logic sees it: the ledger
-        reading, or the engine's measured room when that is larger
-        (--measured-kv-admission; -inf when off, so the max is exact
-        ledger behavior). The claim fence is applied by the CALLERS on
-        top of this reading (_placement_capacity's real-minus-protected
-        term and _fallback_admissions_pass's decayed_room), so measured
-        room never weakens the owner's floor.
+        """Remaining capacity as the resume logic sees it.
+
+        With --measured-kv-admission on and a healthy gate, the engine's
+        measured room GOVERNS non-owner admissions in both directions:
+        it grants room the ledger denies (the fictional-full case the
+        flag was built for) AND denies room the ledger grants (live
+        aged-waiter run 2026-08-22: the kv-blind decayed/ledger doors
+        admitted at gauge 0.92-0.98, and every such wave cost an engine
+        preemption burst — +144/+80/+107/+64 at minutes 5/10/26/37 —
+        because pausing never frees gauge blocks and decode growth has
+        no headroom). 'backlogged' reads as zero room: the engine owes
+        prefills its gauge cannot show yet. 'blind' (off / unsupported /
+        stale) falls back to the pure ledger — pre-measured behavior.
+        The claim fence is applied by the CALLERS on top of this reading
+        (_placement_capacity's real-minus-protected term and
+        _fallback_admissions_pass's decayed_room), so measured room
+        never weakens the owner's floor, and the claim OWNER's own
+        admission paths never come through here (fast-path real-capacity
+        test and the bonus ceiling are its exemptions).
 
         `candidate_aged`: the program this reading is FOR has itself
         waited past AGED_WAITER_PROMOTE_S — it keeps the full measured
         debt band. Young candidates lose the band (max_overbook 0) while
-        any aged waiter is queued, so ledger drains reach the promoted
-        waiter instead of being re-consumed as fresh debt."""
+        any aged waiter is queued, so drains reach the promoted waiter
+        instead of being re-consumed as fresh debt."""
         ledger = self._ledger_capacity(backend)
         if not self.measured_kv_enabled:
             return ledger
+        # One clock read for gate AND room: two reads let the scrape
+        # cross MEASURED_STALE_S in between, returning the -inf this
+        # contract excludes (governor audit 2026-08-22 finding 8).
+        now = time.time()
+        gate = self._measured_gate(backend, now)
+        if gate == "blind":
+            return ledger
+        if gate == "backlogged":
+            return 0.0
         overbook = None
-        if not candidate_aged and self._aged_waiter_present():
+        if not candidate_aged and self._aged_waiter_present(now):
             overbook = 0.0
-        return max(ledger, self._measured_room(backend,
-                                               max_overbook=overbook))
+        return self._measured_room(backend, now, max_overbook=overbook)
 
     def _placement_capacity(self, backend: BackendState,
                             program_id: Optional[str] = None,
@@ -2574,13 +2645,17 @@ class MultiBackendRouter:
             need = state.total_tokens + BUFFER_PER_PROGRAM
 
             def decayed_room(b, _state=state):
-                # Aged status from the candidate's own wait, NOT assumed:
-                # nothing forces --queue-wait-fallback above the promote
-                # threshold, and a young candidate rescued by a low
-                # fallback setting must not spend the debt band (audit
-                # 2026-08-22 finding 5).
-                aged = _state.wait_seconds(now) > AGED_WAITER_PROMOTE_S
-                room = self._resume_capacity(b, candidate_aged=aged)
+                # The LEDGER rule, deliberately ungoverned (governor
+                # audit 2026-08-22 finding 3): this valve is the
+                # documented last escape for every starvation argument in
+                # this file ("the queue-wait timeout is its only
+                # escape"), and reading governed room here let a gauge
+                # pinned >= F starve the whole queue permanently in the
+                # --memory-claim 0 rollback config. Paced at ~2/s, it is
+                # a bounded trickle, not a wave; the measured debt band
+                # is unreachable through a pure ledger reading, so the
+                # young-candidate clamp has nothing to protect here.
+                room = self._ledger_capacity(b)
                 # Owner fence in decayed units. The identity check on the
                 # live claim lifts the fence the moment the owner is
                 # admitted mid-loop (its floor is moot then).
@@ -2604,8 +2679,7 @@ class MultiBackendRouter:
             if target is None:
                 target = max(fitting, key=decayed_room)
             wait_s = state.wait_seconds(now)
-            decayed_free = self._resume_capacity(
-                target, candidate_aged=wait_s > AGED_WAITER_PROMOTE_S)
+            decayed_free = self._ledger_capacity(target)
             self.global_waiting_queue.pop(state.program_id, None)
             self._resume_program(state, target_backend=target)
             self.fallback_admissions += 1
@@ -2687,11 +2761,17 @@ class MultiBackendRouter:
                 if (owner.state == ProgramState.PAUSED
                         and owner.program_id in self.global_waiting_queue
                         and target.healthy and target.cache_config
+                        # Pacer: at most one owner admission per interval
+                        # (see _owner_last_admit) — chained claim
+                        # handoffs must not become an unpaced wave.
+                        and now - self._owner_last_admit
+                            >= FALLBACK_BURST_INTERVAL_S
                         and (target.remaining_capacity() >= claim_snap.need
                              or self._measured_room(
                                  target, now, ceiling=owner_ceiling)
                              >= claim_snap.need)):
                     self.global_waiting_queue.pop(owner.program_id, None)
+                    self._owner_last_admit = now
                     self._resume_program(owner, target_backend=target)
                     # Ledger/measured clause only when the feature is on:
                     # with the flag off this log line must match the parent
@@ -3085,8 +3165,21 @@ class MultiBackendRouter:
             return target
         if self.victim_policy != "idleness" or not backends:
             return None
+        # Measured governor (audit 2026-08-22 finding 2): the swap sizes
+        # against the ledger (demotions only move the ledger), so on a
+        # backend whose LEDGER already fits the candidate it demotes
+        # nobody and places directly — bypassing the governor that just
+        # refused this candidate in _choose_replica. Engine truth vetoes
+        # the swap the same way it vetoes direct placement.
+        swap_backends = [
+            b for b in backends
+            if self._measured_gate(b) != "backlogged"
+            and not (self._measured_gate(b) == "healthy"
+                     and self._measured_room(b) < required)]
+        if not swap_backends:
+            return None
         self.global_waiting_queue.pop(state.program_id, None)
-        target = self._demote_to_fit(state, required, now, backends)
+        target = self._demote_to_fit(state, required, now, swap_backends)
         if target is None:
             self.global_waiting_queue[state.program_id] = info
         return target
