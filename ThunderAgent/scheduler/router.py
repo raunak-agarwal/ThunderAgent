@@ -5,7 +5,8 @@ import logging
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, NamedTuple, Optional, Callable, Awaitable, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, NamedTuple, Optional, Callable, Awaitable, Tuple
 
 import httpx
 from fastapi.responses import Response
@@ -23,17 +24,6 @@ from .vllm_request_processor import (
 
 logger = logging.getLogger(__name__)
 
-# Cap on the claim's protected floor as a fraction of the target backend's
-# total capacity. NOT a contestability guarantee: non-owners see
-# real free - protected, which is usually negative under demote-to-admit
-# regardless of the cap — the cap only bounds how much an oversized claim
-# can RESERVE, so when real free does run high (> 90% of the backend), the
-# top 10% stays takeable. The owner's own admission test (real free >=
-# need) is not capped. Was the --memory-claim-max-frac flag; at its 0.75
-# launch value it never bound across a full day of C48 runs, so it is an
-# internal backstop now, not a tunable.
-CLAIM_FLOOR_MAX_FRAC = 0.9
-
 # Queue-wait fallback throttle: at most FALLBACK_ADMISSIONS_PER_PASS
 # admissions per burst, and at most one burst per FALLBACK_BURST_INTERVAL_S
 # — a sustained ceiling of ~2 admissions/second however fast kicked
@@ -44,6 +34,17 @@ CLAIM_FLOOR_MAX_FRAC = 0.9
 # deliberately not flags.
 FALLBACK_ADMISSIONS_PER_PASS = 2
 FALLBACK_BURST_INTERVAL_S = 1.0
+
+# Measured-KV admission (--measured-kv-admission) internals. STALE: a
+# scrape older than this cannot vouch for the engine (the monitor polls
+# every ~5s; 15s = three missed scrapes) — the measured path disables
+# itself rather than admit on stale truth. PENDING: an admission's KV
+# materializes over prefill seconds and is invisible to scrapes taken
+# before that, so each admission is double-counted against measured room
+# for this window (conservative: it may briefly count in both pending and
+# the scrape once materialized — under-admission, never over-admission).
+MEASURED_STALE_S = 15.0
+MEASURED_PENDING_WINDOW_S = 15.0
 
 
 @dataclass
@@ -136,6 +137,7 @@ class MultiBackendRouter:
         memory_claim_halflife: float = 5.0,
         memory_claim_victim_grace: float = 0.0,
         queue_wait_fallback: float = 0.0,
+        measured_kv_admission: float = 0.0,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
@@ -159,6 +161,12 @@ class MultiBackendRouter:
             raise ValueError(
                 f"queue_wait_fallback must be finite and >= 0, "
                 f"got {queue_wait_fallback!r}")
+        # Negated form again so NaN fails; a ceiling above 1.0 would aim
+        # admissions past the engine's whole KV pool.
+        if not (0.0 <= measured_kv_admission <= 1.0):
+            raise ValueError(
+                f"measured_kv_admission must be in [0, 1], "
+                f"got {measured_kv_admission!r}")
         # "size": smallest-context-first (ThunderAgent paper). "idleness":
         # MORI-style — pause the most idle, resume the least idle, with
         # context size as tie-break.
@@ -273,6 +281,25 @@ class MultiBackendRouter:
         self.queue_wait_fallback = queue_wait_fallback
         self.fallback_admissions: int = 0
         self._fallback_last_burst: float = 0.0
+        # --measured-kv-admission F (0 = off): admission may also pass on
+        # the ENGINE's measured KV usage — room = F x capacity - measured
+        # used - recently-admitted pending — taken as max() with the
+        # booking-ledger reading in _resume_capacity. The ledgers book each
+        # resident's full conversation KV, but vLLM only counts
+        # active-request blocks (reclaimable prefix blocks read as free),
+        # so under long-context loads the books say full while the engine
+        # runs 60-85% (2026-08-22 run: booked 0.99, engine kv 0.57-0.84,
+        # 17 running of 48 users). F is the utilization ceiling the
+        # override aims at, NOT a target the router drives to: admissions
+        # through it stop the moment measured use + pending crosses
+        # F x capacity, and the path disables itself entirely on stale
+        # metrics or a non-empty engine waiting queue (see _measured_room).
+        self.measured_kv_admission = measured_kv_admission
+        self.measured_admissions: int = 0
+        # Per-backend (admit_time, need_tokens) of recent admissions whose
+        # KV the next scrape may not include yet; summed into pending for
+        # MEASURED_PENDING_WINDOW_S (see _measured_pending_sum).
+        self._measured_pending: Dict[str, Deque[Tuple[float, int]]] = {}
         self._claim: Optional[MemoryClaim] = None
         # Observability counters (spec: claims started / satisfied / total
         # seconds a claim was active). claims_active_seconds accumulates
@@ -1348,6 +1375,50 @@ class MultiBackendRouter:
         return self.scheduling_enabled and (
             self.memory_claim > 0 or self.queue_wait_fallback > 0)
 
+    @property
+    def measured_kv_enabled(self) -> bool:
+        """Whether measured-KV admission is active (--measured-kv-admission
+        0 disables it: no pending is recorded and every reading is the
+        pure ledger, identical to the pre-feature scheduler)."""
+        return self.scheduling_enabled and self.measured_kv_admission > 0
+
+    def _measured_pending_sum(self, url: str, now: float) -> float:
+        """Tokens admitted to `url` recently enough that the latest scrape
+        may not include their KV yet; prunes expired entries in place."""
+        dq = self._measured_pending.get(url)
+        if not dq:
+            return 0.0
+        cutoff = now - MEASURED_PENDING_WINDOW_S
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+        return float(sum(tokens for _, tokens in dq))
+
+    def _measured_room(self, backend: BackendState,
+                       now: Optional[float] = None) -> float:
+        """Admission room by ENGINE truth: measured_kv_admission x capacity
+        minus the engine's measured KV usage minus recently-admitted
+        pending. -inf (never contributes to a max()) when the feature is
+        off, the scrape is missing or older than MEASURED_STALE_S, or the
+        engine reports queued requests — a backlogged engine must never
+        take measured-path admissions on top (its scrape already lags the
+        prefills it owes)."""
+        if not self.measured_kv_enabled:
+            return float("-inf")
+        cfg = backend.cache_config
+        metrics = backend.latest_metrics
+        if cfg is None or cfg.total_tokens_capacity <= 0 or metrics is None:
+            return float("-inf")
+        if now is None:
+            now = time.time()
+        if now - metrics.timestamp > MEASURED_STALE_S:
+            return float("-inf")
+        if metrics.num_requests_waiting > 0:
+            return float("-inf")
+        capacity = cfg.total_tokens_capacity
+        used = metrics.kv_cache_usage_perc * capacity
+        pending = self._measured_pending_sum(backend.url, now)
+        return self.measured_kv_admission * capacity - used - pending
+
     def _protected_tokens(self, need: int, wait_s: float) -> int:
         """The claim fence for a wait of `wait_s` seconds.
 
@@ -1426,14 +1497,6 @@ class MultiBackendRouter:
             return None
         wait_s = state.wait_seconds(now)
         protected = self._protected_tokens(need, wait_s)
-        if backend.cache_config:
-            # Internal floor cap: the reservation never walls off more
-            # than CLAIM_FLOOR_MAX_FRAC of the backend, however long the
-            # wait. Owner admission (real free >= need) is deliberately
-            # not capped.
-            protected = min(protected, int(
-                CLAIM_FLOOR_MAX_FRAC
-                * backend.cache_config.total_tokens_capacity))
         return ClaimSnapshot(claim, state, backend, need, wait_s, protected)
 
     @staticmethod
@@ -1693,6 +1756,7 @@ class MultiBackendRouter:
             "claims_satisfied": self.claims_satisfied,
             "claims_active_seconds": round(active_seconds, 3),
             "fallback_admissions": self.fallback_admissions,
+            "measured_admissions": self.measured_admissions,
         }
 
     # -------------------------------------------------------------------------
@@ -1887,6 +1951,21 @@ class MultiBackendRouter:
         if state.state != ProgramState.PAUSED:
             return
 
+        if self.measured_kv_enabled:
+            # Book this admission against measured room for the pending
+            # window (its KV is invisible to scrapes until prefill runs),
+            # and count it when the ledger alone would have refused —
+            # approximate attribution: a fallback admission that measured
+            # room also covers lands here too.
+            from ..backend.state import BUFFER_PER_PROGRAM
+            need = state.total_tokens + BUFFER_PER_PROGRAM
+            admit_now = time.time()
+            if (self._ledger_capacity(backend) < need
+                    and self._measured_room(backend, admit_now) >= need):
+                self.measured_admissions += 1
+            self._measured_pending.setdefault(
+                backend.url, deque()).append((admit_now, need))
+
         # Register with target backend
         backend.register_program(state.program_id, state)
         state.backend_url = backend.url
@@ -2054,6 +2133,15 @@ class MultiBackendRouter:
         # Check thrashing and pause if needed (uses original capacity, no decay)
         for url, backend in self.backends.items():
             if backend.cache_config and backend.remaining_capacity() < 0:
+                # Measured-KV admissions overbook the ledger BY DESIGN
+                # (the books count offloaded/reclaimable KV as resident).
+                # While a fresh scrape shows the engine at or under the
+                # ceiling, pausing residents to fix the books would evict
+                # working programs to satisfy fiction; the guard re-arms
+                # by itself when metrics go stale (room -> -inf) or the
+                # engine genuinely fills past the ceiling (room < 0).
+                if self._measured_room(backend) >= 0:
+                    continue
                 await self._pause_until_safe(backend)
 
     async def _release_expired_programs(self):
@@ -2150,11 +2238,24 @@ class MultiBackendRouter:
         if paused_count > 0:
             logger.info(f"Scheduler paused/marked {paused_count} programs on {backend.url}")
 
-    def _resume_capacity(self, backend: BackendState) -> float:
-        """Remaining capacity as the resume logic sees it (decayed if enabled)."""
+    def _ledger_capacity(self, backend: BackendState) -> float:
+        """Remaining capacity by the booking ledger alone (decayed if enabled)."""
         return (backend.remaining_capacity_with_decay()
                 if backend.use_acting_token_decay
                 else backend.remaining_capacity())
+
+    def _resume_capacity(self, backend: BackendState) -> float:
+        """Remaining capacity as the resume logic sees it: the ledger
+        reading, or the engine's measured room when that is larger
+        (--measured-kv-admission; -inf when off, so the max is exact
+        ledger behavior). The claim fence is applied by the CALLERS on
+        top of this reading (_placement_capacity's real-minus-protected
+        term and _fallback_admissions_pass's decayed_room), so measured
+        room never weakens the owner's floor."""
+        ledger = self._ledger_capacity(backend)
+        if not self.measured_kv_enabled:
+            return ledger
+        return max(ledger, self._measured_room(backend))
 
     def _placement_capacity(self, backend: BackendState,
                             program_id: Optional[str] = None) -> float:
@@ -2340,17 +2441,25 @@ class MultiBackendRouter:
             claim_snap = self._claim_snapshot(now)
             if claim_snap is not None:
                 owner, target = claim_snap.state, claim_snap.backend
+                # REAL free is the ledger test; the measured reading gives
+                # the owner the same engine-truth door as everyone else —
+                # the 2026-08-22 run had owners starved 150-230s behind
+                # books that said full while the engine held 5x their need.
                 if (owner.state == ProgramState.PAUSED
                         and owner.program_id in self.global_waiting_queue
                         and target.healthy and target.cache_config
-                        and target.remaining_capacity() >= claim_snap.need):
+                        and (target.remaining_capacity() >= claim_snap.need
+                             or self._measured_room(target, now)
+                             >= claim_snap.need)):
                     self.global_waiting_queue.pop(owner.program_id, None)
                     self._resume_program(owner, target_backend=target)
                     logger.info(
                         f"Memory claim satisfied: program {owner.program_id} "
                         f"admitted to {target.url} after waiting "
                         f"{claim_snap.wait_s:.2f}s (need={claim_snap.need}, "
-                        f"protected was {claim_snap.protected})")
+                        f"protected was {claim_snap.protected}, real free "
+                        f"{target.remaining_capacity():.0f}, measured room "
+                        f"{self._measured_room(target, now):.0f})")
 
             paused_programs = self._get_paused_programs_sorted(ascending=True)
             if not paused_programs:

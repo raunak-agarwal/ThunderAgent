@@ -462,6 +462,7 @@ def _create_router() -> MultiBackendRouter:
         memory_claim_halflife=config.memory_claim_halflife,
         memory_claim_victim_grace=config.memory_claim_victim_grace,
         queue_wait_fallback=config.queue_wait_fallback,
+        measured_kv_admission=config.measured_kv_admission,
     )
 
 

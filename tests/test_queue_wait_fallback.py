@@ -157,16 +157,20 @@ def test_overdue_owner_fallback_ends_claim_satisfied():
 def test_throttle_two_per_pass_longest_first():
     async def body():
         assert FALLBACK_ADMISSIONS_PER_PASS == 2  # the pace this file pins
-        router = make_router(capacity=100_000, queue_wait_fallback=45.0)
+        router = make_router(capacity=100_000, queue_wait_fallback=45.0,
+                             memory_claim_halflife=36.0)
         stale_acting_blocker(router, tokens=89_000)
         # real free = 100000 - 89100 = 900; decayed free ~= 99900.
         # The claim must survive every pass here, so its owner is the
         # LONGEST waiter (claims go to the longest-waiting eligible
         # program) and too large even for the decayed reading (need 99950
         # > ~99900 decayed free): overdue, but the fallback still respects
-        # the decayed ledger and skips it, so the floor stays pinned. Its
-        # protected level caps at 0.9 x 100000 = 90000, leaving ~9900
-        # decayed room above the owner fence for the non-owners below.
+        # the decayed ledger and skips it, so the floor stays pinned.
+        # halflife 36 keeps the growing fence partial at the owner's 120s
+        # wait: protected = ceil(99950 x (1 - 2^(-120/36))) ~= 90034,
+        # leaving ~9,900 decayed room above the fence for the non-owners
+        # below (uncapped, a fully-closed fence would wall off the whole
+        # backend and starve the trickle this test pins).
         owner = add_queued_program(router, "owner", tokens=99_850,
                                    waited=120.0)
         p0 = add_queued_program(router, "p0", tokens=1_000, waited=90.0)

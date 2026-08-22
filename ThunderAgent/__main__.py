@@ -83,6 +83,15 @@ def main() -> int:
                              "owner's strict real-free test, throttled to ~2 "
                              "admissions per pass (default: 0 = off; the 1800s "
                              "force-resume backstop always remains)")
+    parser.add_argument("--measured-kv-admission", type=float, default=0.0,
+                        help="Utilization ceiling in [0, 1]: admission may also "
+                             "pass when the engine's MEASURED KV usage plus "
+                             "recently-admitted pending stays under this fraction "
+                             "of capacity — the booking ledgers count offloaded/"
+                             "reclaimable KV as resident and can read full while "
+                             "the engine runs 60-85%. Disables itself on stale "
+                             "metrics or a non-empty engine queue "
+                             "(default: 0 = off)")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -114,6 +123,7 @@ def main() -> int:
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_victim_grace=args.memory_claim_victim_grace,
         queue_wait_fallback=args.queue_wait_fallback,
+        measured_kv_admission=args.measured_kv_admission,
     )
     set_config(config)
     

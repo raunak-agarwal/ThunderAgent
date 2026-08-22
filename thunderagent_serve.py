@@ -79,6 +79,15 @@ def main() -> int:
                          "whenever queues are deep — that is the flag working. "
                          "(default: 0 = off; the 1800s force-resume backstop "
                          "always remains)")
+    ap.add_argument("--measured-kv-admission", type=float, default=0.0,
+                    help="Utilization ceiling in [0, 1]: admission may also pass "
+                         "when the engine's MEASURED KV usage plus recently-"
+                         "admitted pending stays under this fraction of capacity "
+                         "— the booking ledgers count offloaded/reclaimable KV "
+                         "as resident and can read full while the engine runs "
+                         "60-85% (2026-08-22 C48 run: booked 0.99, kv 0.57). "
+                         "Disables itself on stale metrics or a non-empty engine "
+                         "queue (default: 0 = off)")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
                     help="Auto-release programs idle for this long (0 disables). "
                          "Deliberately ON here (the stock CLI defaults to 0): our "
@@ -129,6 +138,7 @@ def main() -> int:
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_victim_grace=args.memory_claim_victim_grace,
         queue_wait_fallback=args.queue_wait_fallback,
+        measured_kv_admission=args.measured_kv_admission,
     )
     set_config(cfg)
 
@@ -153,6 +163,7 @@ def main() -> int:
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_victim_grace=args.memory_claim_victim_grace,
         queue_wait_fallback=args.queue_wait_fallback,
+        measured_kv_admission=args.measured_kv_admission,
         # router.start() now also fails closed without a capacity reading in
         # tr mode; keep --no-require-capacity working as the escape hatch.
         require_capacity=args.require_capacity,

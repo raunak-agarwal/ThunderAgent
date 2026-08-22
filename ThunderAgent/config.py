@@ -106,6 +106,13 @@ class Config:
     # 1800s force-resume, which remains as the capacity-blind backstop.
     # Must be finite and >= 0; 0 (default) = off.
     queue_wait_fallback: float = 0.0
+    # Measured-KV admission ceiling (--measured-kv-admission): admission
+    # may also pass when the ENGINE's measured KV usage plus
+    # recently-admitted pending stays under this fraction of capacity —
+    # the booking ledgers count offloaded/reclaimable KV as resident and
+    # read full while the engine runs 60-85%. Must be in [0, 1];
+    # 0 (default) = off.
+    measured_kv_admission: float = 0.0
 
 
 # Global config instance (set by __main__.py before app starts)
