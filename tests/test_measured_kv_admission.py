@@ -422,3 +422,28 @@ def test_demote_to_fit_sizes_against_ledger_not_measured():
         assert v2.state == ProgramState.ACTIVE
         await close(router)
     run(body())
+
+
+def test_owner_ceiling_bonus():
+    """Live-run finding (measured85-mc20, min 12-16): owners waited
+    135-240s drain-bound while engine kv sat just above the uniform
+    ceiling with physically enough room. The claim OWNER may use
+    F + MEASURED_OWNER_CEILING_BONUS; bulk admissions keep F."""
+    async def body():
+        from ThunderAgent.scheduler.router import MEASURED_OWNER_CEILING_BONUS
+        router = make_router(capacity=100_000, measured_kv_admission=0.85)
+        # kv 0.88: above the 0.85 general ceiling, below 0.85+0.07
+        reasoning_blocker(router, tokens=97_000)
+        set_measured(router, kv=0.88)
+        owner = add_queued_program(router, "owner", tokens=3_000, waited=60.0)
+        small = add_queued_program(router, "small", tokens=500, waited=30.0)
+        await router._reconcile()
+        # owner room = 0.92x100k - 88k = 4000 >= need 3100 (debt room:
+        # remaining 2900 + 15000 = 17900, not binding) -> admitted
+        assert owner.state == ProgramState.ACTIVE
+        # the general ceiling refuses everyone else at kv 0.88 (gauge room
+        # = 85k - 88k - pending < 0)
+        assert small.state == ProgramState.PAUSED
+        assert MEASURED_OWNER_CEILING_BONUS == 0.07  # the pin
+        await close(router)
+    run(body())

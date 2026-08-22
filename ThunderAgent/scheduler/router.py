@@ -57,6 +57,18 @@ MEASURED_PENDING_WINDOW_S = 15.0
 # slack, and the largest single wave the re-armed guard can owe.
 MEASURED_MAX_OVERBOOK = 0.15
 
+# Extra measured headroom the claim OWNER may use above the general
+# ceiling (a single bounded slam for the longest waiter; bulk admissions
+# keep F). Live measured85-mc20 evidence (2026-08-22 02:20-02:50): owners
+# needing 46-92k waited 135-240s drain-bound behind marked victims'
+# in-flight requests while engine kv sat at 0.86 — physically enough room
+# for the owner (0.86 + 46.7k/2.04M = 0.88 < 1.0) but above the uniform
+# 0.85 ceiling. At F=0.85 the owner reaches 0.92; vLLM's own preemption
+# threshold is ~1.0 and generation growth of ~30 running conversations is
+# ~2.5k tok/s against the remaining 8% (~160k). The debt bound applies to
+# the owner's room like everyone else's.
+MEASURED_OWNER_CEILING_BONUS = 0.07
+
 
 @dataclass
 class PausedInfo:
@@ -1426,14 +1438,17 @@ class MultiBackendRouter:
             backend.url, deque()).append((now, need))
 
     def _measured_room(self, backend: BackendState,
-                       now: Optional[float] = None) -> float:
-        """Admission room by ENGINE truth: measured_kv_admission x capacity
-        minus the engine's measured KV usage minus recently-admitted
-        pending. -inf (never contributes to a max()) when the feature is
-        off, the scrape is missing or older than MEASURED_STALE_S, or the
-        engine reports queued requests — a backlogged engine must never
-        take measured-path admissions on top (its scrape already lags the
-        prefills it owes)."""
+                       now: Optional[float] = None,
+                       ceiling: Optional[float] = None) -> float:
+        """Admission room by ENGINE truth: ceiling x capacity (default
+        measured_kv_admission) minus the engine's measured KV usage minus
+        recently-admitted pending, and never past the ledger debt bound.
+        -inf (never contributes to a max()) when the feature is off, the
+        scrape is missing or older than MEASURED_STALE_S, or the engine
+        reports queued requests — a backlogged engine must never take
+        measured-path admissions on top (its scrape already lags the
+        prefills it owes). `ceiling` exists for the claim owner's bonus
+        (MEASURED_OWNER_CEILING_BONUS); every other caller uses F."""
         if not self.measured_kv_enabled:
             return float("-inf")
         # vLLM-only for now (audit findings 1 and 5): SGLangMetrics has no
@@ -1455,10 +1470,12 @@ class MultiBackendRouter:
             return float("-inf")
         if metrics.num_requests_waiting > 0:
             return float("-inf")
+        if ceiling is None:
+            ceiling = self.measured_kv_admission
         capacity = cfg.total_tokens_capacity
         used = metrics.kv_cache_usage_perc * capacity
         pending = self._measured_pending_sum(backend.url, now)
-        gauge_room = self.measured_kv_admission * capacity - used - pending
+        gauge_room = ceiling * capacity - used - pending
         # Debt bound (audit finding 2): the gauge cannot vouch for bookings
         # it cannot see, so measured admissions also stop once the ledger
         # is MEASURED_MAX_OVERBOOK past capacity. remaining_capacity() < 0
@@ -2504,11 +2521,15 @@ class MultiBackendRouter:
                 # the owner the same engine-truth door as everyone else —
                 # the 2026-08-22 run had owners starved 150-230s behind
                 # books that said full while the engine held 5x their need.
+                owner_ceiling = min(
+                    1.0,
+                    self.measured_kv_admission + MEASURED_OWNER_CEILING_BONUS)
                 if (owner.state == ProgramState.PAUSED
                         and owner.program_id in self.global_waiting_queue
                         and target.healthy and target.cache_config
                         and (target.remaining_capacity() >= claim_snap.need
-                             or self._measured_room(target, now)
+                             or self._measured_room(
+                                 target, now, ceiling=owner_ceiling)
                              >= claim_snap.need)):
                     self.global_waiting_queue.pop(owner.program_id, None)
                     self._resume_program(owner, target_backend=target)
