@@ -24,20 +24,26 @@ from .vllm_request_processor import (
 logger = logging.getLogger(__name__)
 
 # Cap on the claim's protected floor as a fraction of the target backend's
-# total capacity: 10% of the backend always stays contestable by non-owners
-# no matter how long the owner waited, so a huge claim can never wall off an
-# entire replica. The owner's own admission test (real free >= need) is not
-# capped. Was the --memory-claim-max-frac flag; at its 0.75 launch value it
-# never bound across a full day of C48 runs, so it is an internal backstop
-# now, not a tunable.
+# total capacity. NOT a contestability guarantee: non-owners see
+# real free - protected, which is usually negative under demote-to-admit
+# regardless of the cap — the cap only bounds how much an oversized claim
+# can RESERVE, so when real free does run high (> 90% of the backend), the
+# top 10% stays takeable. The owner's own admission test (real free >=
+# need) is not capped. Was the --memory-claim-max-frac flag; at its 0.75
+# launch value it never bound across a full day of C48 runs, so it is an
+# internal backstop now, not a tunable.
 CLAIM_FLOOR_MAX_FRAC = 0.9
 
-# Queue-wait fallback throttle: at most this many fallback admissions per
-# reconcile pass, so a deep pile of overdue waiters reaches the engine as a
-# paced trickle instead of one slam (each admission re-prefills up to a full
-# context; vLLM absorbs a couple at a time gracefully, kv 0.99 + a dozen at
-# once forces preemption bursts). Internal, deliberately not a flag.
+# Queue-wait fallback throttle: at most FALLBACK_ADMISSIONS_PER_PASS
+# admissions per burst, and at most one burst per FALLBACK_BURST_INTERVAL_S
+# — a sustained ceiling of ~2 admissions/second however fast kicked
+# reconcile passes chain. A deep pile of overdue waiters thus reaches the
+# engine as a paced trickle instead of one slam (each admission re-loads up
+# to a full context's KV; vLLM absorbs a couple at a time gracefully,
+# kv 0.99 + a dozen at once forces preemption bursts). Internal,
+# deliberately not flags.
 FALLBACK_ADMISSIONS_PER_PASS = 2
+FALLBACK_BURST_INTERVAL_S = 1.0
 
 
 @dataclass
@@ -266,6 +272,7 @@ class MultiBackendRouter:
         # capacity-blind backstop. 0 (default) = off.
         self.queue_wait_fallback = queue_wait_fallback
         self.fallback_admissions: int = 0
+        self._fallback_last_burst: float = 0.0
         self._claim: Optional[MemoryClaim] = None
         # Observability counters (spec: claims started / satisfied / total
         # seconds a claim was active). claims_active_seconds accumulates
@@ -760,10 +767,14 @@ class MultiBackendRouter:
     def _claim_wait_begin(self, state: Program, wait_token: List[object]) -> None:
         """Register this request's wait-start timestamp (once per request).
 
-        No-op when the claim feature is disabled — no wait clock is kept,
-        keeping disabled behavior identical to the no-claim scheduler.
+        The wait clock feeds BOTH the memory claim and the queue-wait
+        fallback, so it runs when either is enabled (audit 2026-08-22: it
+        was gated on the claim alone, which silently disabled
+        --queue-wait-fallback in the --memory-claim 0 rollback config).
+        With both features off no clock is kept, keeping disabled behavior
+        identical to the no-claim scheduler.
         """
-        if not self.memory_claim_enabled or wait_token:
+        if not self._wait_clock_enabled or wait_token:
             return
         token = object()
         wait_token.append(token)
@@ -780,6 +791,19 @@ class MultiBackendRouter:
         pass runs for it), abandoned when it was cancelled, errored, or
         refused. Owners admitted through _resume_program end their claim
         there instead, before their waiter coroutines run.
+
+        Deliberately NOT handled here: a cancellation that leaves only
+        survivors younger than the --memory-claim threshold. Ending the
+        claim at that event (as this hook once did) could fire between
+        _claim_enforce_headroom's demotions and _greedy_resume's placement
+        in the same reconcile — the awaited lock yields control there —
+        and a claim that dies in that window orphans the demotions: the
+        freed room goes to whichever candidate the claim-less pass picks
+        (audit 2026-08-22, a demote-without-placing variant of the mixed-
+        clock bug). The under-threshold owner is instead ended by
+        _update_claim's backstop at the START of the next pass, before any
+        demotion; until then the claim persists with a small protected
+        level (the survivor's own short wait drives the curve).
         """
         if not wait_token:
             return
@@ -796,15 +820,6 @@ class MultiBackendRouter:
                 total = (time.time() - started) if started is not None else None
                 self._end_claim(satisfied=admitted, total_wait=total,
                                 reason="" if admitted else "last waiting request gone")
-            elif state.wait_seconds() < self.memory_claim:
-                # Removing this (older) timestamp left only survivors
-                # younger than the activation threshold. End the claim at
-                # this state transition — the one event that ever shortens
-                # a wait — so claim existence never depends on a clock
-                # read (see _claim_eligible); the survivors re-earn a
-                # fresh claim once they cross the threshold themselves.
-                self._end_claim(satisfied=False,
-                                reason="surviving waiter below min-wait")
 
     async def _admission_flow(self, program_id: str, state: Program,
                               payload: Dict[str, Any],
@@ -1306,8 +1321,9 @@ class MultiBackendRouter:
     # a claim: an amount of REAL free capacity on one backend that non-owner
     # admissions must leave untouched. protected(w) grows from 0 with the
     # owner's wait w toward its full requirement, so waiting converts into
-    # reserved memory gradually — small programs may still be admitted into
-    # free memory ABOVE the claim, and the owner is admitted the moment real
+    # reserved memory gradually — non-owners may only take real free
+    # capacity ABOVE the protected level (rarely available under
+    # demote-to-admit), and the owner is admitted the moment real
     # free capacity covers its full need. All claim arithmetic uses
     # remaining_capacity() (real free, with in-flight and retired holds
     # counted); remaining_capacity_with_decay() is never consulted for any
@@ -1324,6 +1340,13 @@ class MultiBackendRouter:
         mechanism; default mode has no admission waits to convert.
         """
         return self.scheduling_enabled and self.memory_claim > 0
+
+    @property
+    def _wait_clock_enabled(self) -> bool:
+        """The admission wait clock feeds the claim AND the queue-wait
+        fallback; it runs when either consumer is on."""
+        return self.scheduling_enabled and (
+            self.memory_claim > 0 or self.queue_wait_fallback > 0)
 
     def _protected_tokens(self, need: int, wait_s: float) -> int:
         """The claim fence for a wait of `wait_s` seconds.
@@ -1434,11 +1457,11 @@ class MultiBackendRouter:
         victims without placing anyone. The --memory-claim activation
         threshold is therefore enforced at the claim's TRANSITIONS
         instead: start (_update_claim only selects owners whose wait >=
-        the threshold), the _claim_wait_end hook (removing a wait timestamp is
-        the ONLY event that ever shortens a program's wait, so a
-        cancellation leaving survivors younger than the threshold ends
-        the claim on the spot), and a reconcile-granularity backstop in
-        _update_claim's continuation check.
+        the threshold) and the backstop in _update_claim's continuation
+        check, which runs at the START of a reconcile pass — never
+        mid-pass, so a claim cannot die between headroom demotions and
+        greedy placement (see _claim_wait_end on why the eager
+        survivor-pruning hook was removed).
         """
         return (state.status == ProgramStatus.REASONING
                 and bool(state.wait_starts)
@@ -2129,8 +2152,12 @@ class MultiBackendRouter:
           long tool call as almost free while its KV is still resident);
         - everyone else sees min(decayed reading, real free − protected):
           a non-owner admission is allowed only if the REAL free capacity
-          left after it still covers protected(w). Free memory ABOVE the
-          claim stays usable, so small work keeps flowing.
+          left after it still covers protected(w). Note that under
+          demote-to-admit (the only demotion policy) nothing drives real
+          free UP toward the protected level, so for most of a claim's
+          life real free < protected and the target is simply closed to
+          non-owners; other replicas and --queue-wait-fallback are the
+          relief valves.
         """
         capacity = self._resume_capacity(backend)
         snap = self._claim_snapshot()
@@ -2148,7 +2175,8 @@ class MultiBackendRouter:
         programs whose queue wait exceeds the threshold under the DECAYED
         ledger — v2's admission rule — bypassing the claim floor and the
         claim owner's strict real-free test, longest wait first, at most
-        FALLBACK_ADMISSIONS_PER_PASS per pass.
+        FALLBACK_ADMISSIONS_PER_PASS per burst and one burst per
+        FALLBACK_BURST_INTERVAL_S.
 
         The decayed reading is still respected: a backend whose decayed
         free capacity cannot hold the candidate admits nobody through here
@@ -2158,10 +2186,22 @@ class MultiBackendRouter:
         DRAM, and 98% of reloaded tokens come from cache — but unlike the
         normal CPU pass it falls through to any fitting backend rather
         than stay wedged: past the deadline, placement beats affinity.
-        Caller holds pause_resume_lock (called from _greedy_resume only).
+        Caller holds pause_resume_lock (called from _greedy_resume only,
+        at the END of the pass — see the call-site comment).
+
+        Pacing is TIME-based, not pass-based: kicked reconcile passes can
+        chain back-to-back with no sleep (a fallback admission of the
+        owner ends the claim, which kicks), so "2 per pass" alone gave no
+        spacing at all — audit 2026-08-22 measured 30 admissions in
+        1.22ms through chained passes. A burst of up to
+        FALLBACK_ADMISSIONS_PER_PASS admissions is allowed at most once
+        per FALLBACK_BURST_INTERVAL_S, bounding the sustained drain rate
+        at ~2/s however fast passes fire.
         """
         from ..backend.state import BUFFER_PER_PROGRAM
 
+        if now - self._fallback_last_burst < FALLBACK_BURST_INTERVAL_S:
+            return
         overdue = sorted(
             (s for pid, s in self.programs.items()
              if pid in self.global_waiting_queue
@@ -2194,6 +2234,7 @@ class MultiBackendRouter:
             self._resume_program(state, target_backend=target)
             self.fallback_admissions += 1
             admitted += 1
+            self._fallback_last_burst = now
             logger.warning(
                 f"Queue-wait fallback admitted program {state.program_id} "
                 f"to {target.url} after {wait_s:.1f}s queued (need={need}, "
@@ -2273,11 +2314,6 @@ class MultiBackendRouter:
                         f"admitted to {target.url} after waiting "
                         f"{claim_snap.wait_s:.2f}s (need={claim_snap.need}, "
                         f"protected was {claim_snap.protected})")
-
-            # Queue-wait fallback: overdue waiters jump every gate except
-            # the decayed ledger itself (see the constructor comment).
-            if self.queue_wait_fallback > 0:
-                self._fallback_admissions_pass(now)
 
             paused_programs = self._get_paused_programs_sorted(ascending=True)
             if not paused_programs:
@@ -2381,6 +2417,20 @@ class MultiBackendRouter:
                         continue
                     _place(state, target)
                     _count_resumed(state)
+
+            # Queue-wait fallback LAST: overdue waiters jump every gate
+            # except the decayed ledger itself (see the constructor
+            # comment). Running it after the normal phases matters: a
+            # fallback admission of the claim OWNER ends the claim, and if
+            # that happened before the phases above, the floor that was
+            # fencing the normal budget would vanish MID-PASS and the
+            # whole decayed budget would flood out in one slam (audit
+            # 2026-08-22: 8/8 admitted in one pass, real ledger -7900).
+            # At the end of the pass nothing else runs unfenced; the next
+            # pass's _update_claim re-fences for the next-longest waiter
+            # before its normal phase.
+            if self.queue_wait_fallback > 0:
+                self._fallback_admissions_pass(now)
 
             if resumed_count > 0:
                 logger.info(

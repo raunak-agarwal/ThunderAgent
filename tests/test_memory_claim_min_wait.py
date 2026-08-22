@@ -23,6 +23,7 @@ from ThunderAgent.scheduler.router import MemoryClaim
 
 
 PAYLOAD = {"messages": [{"role": "user", "content": "hello world"}]}
+URL = "http://backend0"
 
 
 def run(coro):
@@ -139,15 +140,20 @@ def test_claim_activates_with_full_wait_curve():
 
 
 # -----------------------------------------------------------------------------
-# 3. Continuation: a surviving waiter younger than the threshold ends it
+# 3. Continuation: a surviving waiter younger than the threshold ends the
+#    claim at the NEXT pass's backstop, never mid-pass
 # -----------------------------------------------------------------------------
 
-def test_survivor_below_min_wait_ends_claim():
+def test_survivor_below_min_wait_ends_claim_at_next_pass():
     """Cancelling the owner's oldest request while a younger request of the
-    SAME program survives drops the owner's wait below min_wait: the claim
-    ends AT the cancellation itself (the _claim_wait_end state-transition
-    hook — never a clock re-read in _claim_snapshot), and no new claim
-    starts until the survivor itself crosses the threshold."""
+    SAME program survives drops the owner's wait below the threshold. The
+    claim must NOT end at the cancellation itself: _claim_wait_end can run
+    between _claim_enforce_headroom's demotions and _greedy_resume's
+    placement (the awaited lock yields there), and a claim that dies in
+    that window orphans the demotions (audit 2026-08-22). It ends at the
+    START of the next reconcile via _update_claim's backstop — before any
+    demotion — and no new claim starts until the survivor itself crosses
+    the threshold."""
     async def body():
         router = make_gated_router(min_wait=10.0)
         p1, t1 = await queue_waiter(router, "p1")
@@ -160,10 +166,10 @@ def test_survivor_below_min_wait_ends_claim():
         t1.cancel()
         await asyncio.sleep(0.05)       # let the wait token unwind
         assert p1.wait_starts, "the younger request must still be waiting"
-        # The claim RECORD is gone immediately — existence is state-based,
-        # so every snapshot (any clock) agrees from this point on.
-        assert router._claim is None
-        assert router._claim_snapshot() is None
+        # The claim survives the cancellation (no mid-pass end)...
+        assert router._claim is not None
+        assert router._claim_snapshot() is not None
+        # ...and the backstop ends it at the start of the next pass.
         await router._reconcile()
         assert router._claim is None
         assert router.claims_started == 1
@@ -175,6 +181,65 @@ def test_survivor_below_min_wait_ends_claim():
         assert router.claims_started == 2
 
         await cleanup(router, t2)
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# 3b. Audit pin: a claim ending mid-pass must not orphan headroom demotions
+# -----------------------------------------------------------------------------
+
+def test_no_orphaned_demotion_when_sibling_cancels_mid_pass():
+    """Audit pin (2026-08-22): _claim_enforce_headroom demotes a victim
+    whose eviction exactly completes the owner's admission; a sibling
+    cancellation then runs BEFORE _greedy_resume (the reconcile awaits the
+    lock in between) and drops the owner's wait below the threshold. With
+    the old eager claim-end in _claim_wait_end the claim died right there,
+    and the claim-less greedy pass handed the freed room to a queue-jumper
+    (victim demoted, owner never placed). Now the claim persists through
+    the pass and the owner is admitted by the fast path."""
+    async def body():
+        router = make_router(capacity=10_000, memory_claim=10.0)
+        add_program(router, "occ", tokens=6_750,
+                    status=ProgramStatus.REASONING, backend_url=URL)
+        victim = add_program(router, "victim", tokens=3_000,
+                             status=ProgramStatus.ACTING, backend_url=URL)
+        victim.acting_since = time.time()  # barely decayed at arrival
+        # real free = 10000 - 6850 - 3100 = 50; decayed free ~= 70 < any
+        # new arrival, so everything below genuinely queues.
+
+        owner, t_owner = await queue_waiter(router, "owner")
+        owner.total_tokens = 3_000  # need 3100 <= free 50 + reclaim 3100 - 1
+        router.global_waiting_queue["owner"].total_tokens = 3_000
+        age_wait(owner, 100.0)          # elder request, decisively over W
+        _, t_sib = await queue_waiter(router, "owner")  # young sibling
+        # A competing small program that would grab the freed room if the
+        # claim died mid-pass.
+        comp, t_comp = await queue_waiter(router, "comp")
+        comp.total_tokens = 1_000
+        router.global_waiting_queue["comp"].total_tokens = 1_000
+
+        # Drive the exact interleave by hand (the reconcile's own order):
+        router._update_claim()
+        assert router._claim is not None and router._claim.program_id == "owner"
+        router._claim_enforce_headroom()
+        assert victim.state == ProgramState.PAUSED, (
+            "victim not demoted; the layout no longer exercises the pin")
+        # Sibling cancellation lands between headroom and greedy: the
+        # elder token unwinds, only the young survivor remains.
+        t_owner.cancel()
+        await asyncio.gather(t_owner, return_exceptions=True)
+        assert owner.wait_starts and owner.wait_seconds() < 10.0
+        assert router._claim is not None, (
+            "claim died mid-pass at the cancellation (eager end is back?)")
+        await router._greedy_resume()
+        await asyncio.sleep(0.05)
+
+        # The demotion bought the OWNER's admission, not a queue-jumper's.
+        assert owner.state == ProgramState.ACTIVE
+        assert owner.backend_url == URL
+        assert router.claims_satisfied == 1
+
+        await cleanup(router, t_sib, t_comp)
     run(body())
 
 

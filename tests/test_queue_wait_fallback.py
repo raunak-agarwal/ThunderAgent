@@ -174,8 +174,8 @@ def test_throttle_two_per_pass_longest_first():
         assert router._claim is not None
         assert router._claim.program_id == "owner"
         # The two longest-waiting ADMITTABLE overdue programs went
-        # through; the third held one pass (the trickle that keeps a
-        # pile-up off the engine).
+        # through; the third held (the trickle that keeps a pile-up off
+        # the engine).
         assert p0.state == ProgramState.ACTIVE
         assert p1.state == ProgramState.ACTIVE
         assert p2.state == ProgramState.PAUSED
@@ -183,6 +183,17 @@ def test_throttle_two_per_pass_longest_first():
         assert owner.state == ProgramState.PAUSED
         assert router._claim is not None
 
+        # The throttle is TIME-based, not pass-based: an immediately
+        # chained pass (kicked reconciles run back-to-back with no sleep)
+        # must admit nobody inside the burst interval.
+        await router._reconcile()
+        assert p2.state == ProgramState.PAUSED, (
+            "burst interval ignored: a chained pass admitted more work")
+        assert router.fallback_admissions == 2
+
+        # Once the interval has passed (simulated by aging the burst
+        # stamp), the next pass admits the remaining overdue program.
+        router._fallback_last_burst -= 2.0
         await router._reconcile()
         assert p2.state == ProgramState.ACTIVE
         assert router.fallback_admissions == 3
@@ -239,7 +250,118 @@ def test_default_off_never_fires():
 
 
 # -----------------------------------------------------------------------------
-# 6. Constructor validation
+# 6. Audit pin: an owner admitted by fallback must not unfence the same
+#    pass's normal phase (the one-pass flood)
+# -----------------------------------------------------------------------------
+
+def test_owner_fallback_does_not_flood_same_pass():
+    """Audit pin (2026-08-22): the fallback runs at the END of the pass.
+    When it admits the claim OWNER, the claim ends — but nothing else runs
+    after it in that pass, so the floor that fenced the normal phase held
+    for the whole pass and the younger queue does NOT flood out in the
+    same reconcile (originally 8/8 admitted in one pass, real -7900). The
+    next pass re-fences for the next-longest waiter before its normal
+    phase runs."""
+    async def body():
+        router = make_router(capacity=10_000, queue_wait_fallback=45.0)
+        stale_acting_blocker(router)     # real free 900, decayed ~9900
+        owner = add_queued_program(router, "owner", tokens=2_000, waited=90.0)
+        young = [add_queued_program(router, f"y{i}", tokens=1_000,
+                                    waited=20.0 + i) for i in range(4)]
+
+        await router._reconcile()
+        # Fallback admitted the overdue owner (claim ended satisfied)...
+        assert owner.state == ProgramState.ACTIVE
+        assert router.claims_satisfied == 1
+        assert router.fallback_admissions == 1
+        # ...and NONE of the younger queue flooded out in the same pass.
+        for y in young:
+            assert y.state == ProgramState.PAUSED, (
+                f"{y.program_id} flooded out in the owner's pass")
+
+        # Next pass: the next-longest waiter's claim re-fences first, so
+        # the young queue still only moves through claim/fallback rules
+        # (none is overdue; real free is far below any need).
+        router._fallback_last_burst -= 2.0
+        await router._reconcile()
+        assert router._claim is not None
+        assert router._claim.program_id == "y3"  # longest of the young
+        admitted = [y for y in young if y.state == ProgramState.ACTIVE]
+        assert not admitted, (
+            f"{[y.program_id for y in admitted]} admitted with real free "
+            "below need and nobody overdue")
+
+        await close(router)
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# 7. Audit pin: the fallback works with the claim feature OFF
+# -----------------------------------------------------------------------------
+
+def test_fallback_works_with_memory_claim_zero():
+    """Audit pin (2026-08-22): the wait clock feeds both features, so it
+    must run whenever EITHER is enabled. Gating it on the claim alone made
+    --queue-wait-fallback a silent no-op in the --memory-claim 0 rollback
+    config. Exercised through the REAL admission path (no hand-set
+    wait_starts): a CPU-tier program wedged on its full origin backend is
+    rescued cross-replica once overdue."""
+    async def body():
+        router = make_router(num_backends=2, capacity=10_000,
+                             memory_claim=0.0, queue_wait_fallback=45.0,
+                             cpu_cache_tokens=100_000)
+        assert router.memory_claim_enabled is False
+
+        # p lives on backend0, goes ACTING, and is demoted to the CPU tier
+        # (origin affinity backend0); backend0 then fills completely.
+        p = add_program(router, "p", tokens=1_000,
+                        status=ProgramStatus.ACTING, backend_url=URL,
+                        acting_age=60.0)
+        p.step_count = 3  # established program: CPU tier is origin-only
+        router._pause_program("p", p)
+        info = router.global_waiting_queue["p"]
+        assert info.tier == "cpu" and info.origin_backend == URL
+        add_program(router, "occ0", tokens=9_800,
+                    status=ProgramStatus.REASONING, backend_url=URL)
+        add_program(router, "occ1", tokens=9_800,
+                    status=ProgramStatus.REASONING,
+                    backend_url="http://backend1")
+
+        # p's next request arrives through the real path and queues; the
+        # REAL _claim_wait_begin hook must stamp the wait clock even with
+        # the claim off.
+        task = asyncio.create_task(
+            router.update_program_before_request(
+                "p", p, {"messages": [{"role": "user", "content": "hi"}]}))
+        await asyncio.sleep(0.05)
+        assert p.state == ProgramState.PAUSED
+        assert p.wait_starts, (
+            "wait clock not running with --memory-claim 0: the fallback "
+            "can never fire")
+
+        # backend1 frees, but the CPU pass only tries the (full) origin —
+        # the wedge the fallback exists to break.
+        await router.release_program("occ1")
+        await router._reconcile()
+        assert p.state == ProgramState.PAUSED
+
+        for k in list(p.wait_starts):
+            p.wait_starts[k] -= 50.0
+        await router._reconcile()
+        await asyncio.sleep(0.05)
+        assert p.state == ProgramState.ACTIVE
+        assert p.backend_url == "http://backend1"
+        assert router.fallback_admissions == 1
+        assert task.done()
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await close(router)
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# 8. Constructor validation
 # -----------------------------------------------------------------------------
 
 def test_queue_wait_fallback_validation():
