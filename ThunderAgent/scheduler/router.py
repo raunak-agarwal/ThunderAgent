@@ -1419,6 +1419,32 @@ class MultiBackendRouter:
             dq.popleft()
         return float(sum(tokens for _, tokens in dq))
 
+    def _measured_guard_ceiling(self) -> float:
+        """The gauge level above which the overbooking guard re-arms (and
+        up to which the claim owner may slam): F + the owner bonus. The
+        hysteresis band between F and this keeps the guard from converting
+        every gauge crossing of F into a pause wave — admissions already
+        stopped at F, so the band coasts: no admits, no evictions, the
+        engine drains on its own (live measured85-mc20 evidence: guard
+        waves at every 0.85 crossing put 32 of 49 programs into
+        pause/resume rotation and doubled median TTFT)."""
+        return min(1.0,
+                   self.measured_kv_admission + MEASURED_OWNER_CEILING_BONUS)
+
+    def _measured_debt_allowance(self, backend: BackendState) -> float:
+        """Ledger overbooking tolerated while a fresh scrape vouches for
+        the engine: MEASURED_MAX_OVERBOOK x capacity, else 0. Pausing
+        residents frees BOOKINGS, never gauge blocks (a paused ACTING
+        program's blocks were already reclaimable), so draining the books
+        all the way to capacity buys no engine relief — it only rotates
+        programs. The allowance keeps _pause_until_safe from repairing
+        fiction the admission-side debt bound already caps."""
+        if not self.measured_kv_enabled or backend.cache_config is None:
+            return 0.0
+        if self._measured_room(backend) == float("-inf"):
+            return 0.0  # stale/missing/backlogged: full ledger repair
+        return MEASURED_MAX_OVERBOOK * backend.cache_config.total_tokens_capacity
+
     def _measured_note_admission(self, backend: BackendState, need: int,
                                  now: Optional[float] = None) -> None:
         """Record an admission against measured room for the pending
@@ -2202,11 +2228,15 @@ class MultiBackendRouter:
                 # Measured-KV admissions overbook the ledger BY DESIGN
                 # (the books count offloaded/reclaimable KV as resident).
                 # While a fresh scrape shows the engine at or under the
-                # ceiling, pausing residents to fix the books would evict
-                # working programs to satisfy fiction; the guard re-arms
-                # by itself when metrics go stale (room -> -inf) or the
-                # engine genuinely fills past the ceiling (room < 0).
-                if self._measured_room(backend) >= 0:
+                # GUARD ceiling (F + bonus — hysteresis above the admission
+                # ceiling F, where the system coasts), pausing residents to
+                # fix the books would evict working programs to satisfy
+                # fiction; the guard re-arms by itself when metrics go
+                # stale (room -> -inf) or the engine genuinely fills past
+                # the guard ceiling (room < 0).
+                if self._measured_room(
+                        backend,
+                        ceiling=self._measured_guard_ceiling()) >= 0:
                     continue
                 await self._pause_until_safe(backend)
 
@@ -2271,7 +2301,14 @@ class MultiBackendRouter:
         """
         paused_count = 0
 
-        while backend.capacity_overflow(include_future_release=True) > 0:
+        # With a fresh scrape vouching for the engine, tolerate the
+        # admission-side debt band instead of draining the books to
+        # capacity — see _measured_debt_allowance (0 with the feature off
+        # or the scrape stale: byte-identical full repair).
+        allowance = self._measured_debt_allowance(backend)
+
+        while (backend.capacity_overflow(include_future_release=True)
+               - allowance) > 0:
             # Priority 1: Pause ACTING programs (smallest first; aged/away
             # before grace-window residents)
             acting_programs = self._get_acting_programs_sorted(
@@ -2521,9 +2558,7 @@ class MultiBackendRouter:
                 # the owner the same engine-truth door as everyone else —
                 # the 2026-08-22 run had owners starved 150-230s behind
                 # books that said full while the engine held 5x their need.
-                owner_ceiling = min(
-                    1.0,
-                    self.measured_kv_admission + MEASURED_OWNER_CEILING_BONUS)
+                owner_ceiling = self._measured_guard_ceiling()
                 if (owner.state == ProgramState.PAUSED
                         and owner.program_id in self.global_waiting_queue
                         and target.healthy and target.cache_config

@@ -447,3 +447,52 @@ def test_owner_ceiling_bonus():
         assert MEASURED_OWNER_CEILING_BONUS == 0.07  # the pin
         await close(router)
     run(body())
+
+
+def test_guard_hysteresis_band_coasts():
+    """Live-run finding: guard waves at every gauge crossing of F put 32
+    of 49 programs into rotation. Between F and the guard ceiling
+    (F + bonus) the system must coast: no admissions (gauge > F) and no
+    pause wave either."""
+    async def body():
+        router = make_router(capacity=10_000, memory_claim=0.0,
+                             measured_kv_admission=0.85)
+        reasoning_blocker(router, tokens=9_900)
+        victim = add_program(router, "victim", tokens=900,
+                             status=ProgramStatus.ACTING, backend_url=URL)
+        set_measured(router, kv=0.88)  # above F, below F+0.07
+        await router._reconcile()
+        # books 11000/10000 but the fresh scrape vouches at the guard
+        # ceiling: nobody paused, and nobody admitted either
+        assert victim.state == ProgramState.ACTIVE
+        p = add_queued_program(router, "p", tokens=500, waited=30.0)
+        await router._reconcile()
+        assert p.state == ProgramState.PAUSED  # gauge > F: no admission
+        await close(router)
+    run(body())
+
+
+def test_guard_pauses_only_down_to_debt_allowance():
+    """Above the guard ceiling the guard fires, but with a fresh scrape it
+    repairs the books only down to the tolerated debt band — draining to
+    capacity frees no gauge blocks and only rotates programs."""
+    async def body():
+        from ThunderAgent.scheduler.router import MEASURED_MAX_OVERBOOK
+        router = make_router(capacity=10_000, memory_claim=0.0,
+                             measured_kv_admission=0.85)
+        reasoning_blocker(router, tokens=9_900)
+        v1 = add_program(router, "v1", tokens=900,
+                         status=ProgramStatus.ACTING, backend_url=URL)
+        v2 = add_program(router, "v2", tokens=900,
+                         status=ProgramStatus.ACTING, backend_url=URL,
+                         acting_age=50.0)
+        set_measured(router, kv=0.95)  # above the guard ceiling
+        await router._reconcile()
+        # required 12000 vs capacity 10000: overflow 2000 > allowance
+        # 1500 -> exactly one smallest ACTING victim paused (frees 1000,
+        # overflow 1000 <= 1500), the other stays resident
+        paused = [p for p in (v1, v2) if p.state == ProgramState.PAUSED]
+        assert len(paused) == 1, [v1.state, v2.state]
+        assert MEASURED_MAX_OVERBOOK == 0.15  # the band this test pins
+        await close(router)
+    run(body())
