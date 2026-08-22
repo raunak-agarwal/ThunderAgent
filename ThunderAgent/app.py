@@ -458,11 +458,8 @@ def _create_router() -> MultiBackendRouter:
         program_lease_seconds=config.program_lease_seconds,
         victim_policy=config.victim_policy,
         cpu_cache_tokens=config.cpu_cache_tokens,
+        memory_claim=config.memory_claim,
         memory_claim_halflife=config.memory_claim_halflife,
-        memory_claim_max_wait=config.memory_claim_max_wait,
-        memory_claim_min_wait=config.memory_claim_min_wait,
-        memory_claim_demotion=config.memory_claim_demotion,
-        memory_claim_max_frac=config.memory_claim_max_frac,
         memory_claim_victim_grace=config.memory_claim_victim_grace,
     )
 

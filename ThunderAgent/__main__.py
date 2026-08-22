@@ -55,35 +55,19 @@ def main() -> int:
                         help="Pause/resume ordering: 'size' = smallest context first "
                              "(ThunderAgent paper), 'idleness' = most idle first on pause, "
                              "least idle first on resume (MORI-style)")
+    parser.add_argument("--memory-claim", type=float, default=5.0,
+                        help="Master switch and activation threshold (seconds) for the "
+                             "memory claim: the longest-waiting request-ready program "
+                             "earns a claim once it has waited at least this long; the "
+                             "fence still grows from the FULL wait at activation. "
+                             "0 disables the claim feature entirely (default: 5.0)")
     parser.add_argument("--memory-claim-halflife", type=float, default=5.0,
-                        help="Half-life in seconds for the growing memory claim: the "
-                             "longest-waiting request-ready program protects "
-                             "ceil(need*(1-2^(-wait/halflife))) tokens on one backend, "
-                             "which other programs may not use. 0 disables the claim "
-                             "feature entirely (default: 5.0)")
-    parser.add_argument("--memory-claim-max-wait", type=float, default=60.0,
-                        help="Wait in seconds at which the memory claim covers the "
-                             "owner's full requirement exactly; must be >= the claim "
-                             "half-life (default: 60.0)")
-    parser.add_argument("--memory-claim-min-wait", type=float, default=0.0,
-                        help="Activation threshold in seconds: a memory claim only "
-                             "exists while its owner has waited at least this long; "
-                             "shorter waits see the plain greedy scheduler. The "
-                             "protection curve still uses the full wait at "
-                             "activation (default: 0 = claim may start immediately)")
-    parser.add_argument("--memory-claim-demotion", choices=["floor", "admit"],
-                        default="floor",
-                        help="Demotion policy while a claim is active: 'floor' "
-                             "demotes tool-call residents until real free capacity "
-                             "covers the growing protected level; 'admit' demotes "
-                             "only when the evictions complete the owner's admission "
-                             "in the same pass (default: floor)")
-    parser.add_argument("--memory-claim-max-frac", type=float, default=1.0,
-                        help="Cap on the claim's protected floor as a fraction of "
-                             "the target backend's total capacity; the rest always "
-                             "stays contestable by non-owners. Owner admission "
-                             "(real free >= need) is not capped. Must be in (0, 1] "
-                             "(default: 1.0 = uncapped)")
+                        help="Fence shape for the memory claim. > 0: the protected "
+                             "floor grows as ceil(need*(1-2^(-wait/halflife))) — the "
+                             "ceil reaches the full need at ~halflife*log2(need) "
+                             "seconds. 0: the fence is full-size the moment the claim "
+                             "starts. The off switch is --memory-claim 0, not this "
+                             "(default: 5.0)")
     parser.add_argument("--memory-claim-victim-grace", type=float, default=0.0,
                         help="Grace window in seconds: a program that entered a tool "
                              "call less than this long ago may not be evicted to make "
@@ -118,11 +102,8 @@ def main() -> int:
         program_lease_seconds=args.program_lease_seconds,
         victim_policy=args.victim_policy,
         cpu_cache_tokens=args.cpu_cache_tokens,
+        memory_claim=args.memory_claim,
         memory_claim_halflife=args.memory_claim_halflife,
-        memory_claim_max_wait=args.memory_claim_max_wait,
-        memory_claim_min_wait=args.memory_claim_min_wait,
-        memory_claim_demotion=args.memory_claim_demotion,
-        memory_claim_max_frac=args.memory_claim_max_frac,
         memory_claim_victim_grace=args.memory_claim_victim_grace,
     )
     set_config(config)

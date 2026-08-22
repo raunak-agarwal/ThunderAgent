@@ -4,10 +4,10 @@ A program that entered ACTING less than `grace` seconds ago may not be
 evicted to make room for a claim owner — measured tool gaps are ~0.2s at
 the median, so a fresh tool-caller is moments from its next request and
 evicting it merely manufactures the next queued claimant (the cascade that
-held claims active ~69% of wall in the 2026-08-21 runs). Applies to BOTH
-claim demotion paths (floor loop and demote-to-admit); genuinely-away
-programs stay evictable; default 0 = previous behavior (pinned by the
-existing demotion tests, whose victims are all fresh).
+held claims active ~69% of wall in the 2026-08-21 runs). Applies to the
+claim demotion path (demote-to-admit); genuinely-away programs stay
+evictable; default 0 = previous behavior (pinned by the existing demotion
+tests, whose victims are all fresh).
 """
 import asyncio
 import time
@@ -85,7 +85,6 @@ def full_backend(router):
 def test_admit_grace_spares_fresh_evicts_aged():
     async def body():
         router = make_router(capacity=10_000,
-                             memory_claim_demotion="admit",
                              memory_claim_victim_grace=3.0)
         v_fresh, v_old = full_backend(router)
         owner, t_owner = await queue_waiter(router, "owner", tokens=2_000)
@@ -114,7 +113,6 @@ def test_admit_grace_all_fresh_demotes_nothing():
     demoted and the owner keeps waiting on natural churn."""
     async def body():
         router = make_router(capacity=10_000,
-                             memory_claim_demotion="admit",
                              memory_claim_victim_grace=3.0)
         add_program(router, "occ", tokens=5_588,
                     status=ProgramStatus.REASONING, backend_url=URL)
@@ -138,34 +136,12 @@ def test_admit_grace_all_fresh_demotes_nothing():
 
 
 # -----------------------------------------------------------------------------
-# 3. floor mode: the grace filter applies to the headroom loop too
-# -----------------------------------------------------------------------------
-
-def test_floor_grace_spares_fresh():
-    async def body():
-        router = make_router(capacity=10_000,  # demotion defaults to floor
-                             memory_claim_victim_grace=3.0)
-        v_fresh, v_old = full_backend(router)
-        owner, t_owner = await queue_waiter(router, "owner", tokens=2_000)
-        age_wait(owner, 30.0)  # protected ~98% of need > real free
-
-        await router._reconcile()
-        assert v_old.state == ProgramState.PAUSED
-        assert v_fresh.state == ProgramState.ACTIVE, (
-            "floor loop evicted a fresh tool-caller inside its grace window")
-
-        await cleanup(router, t_owner)
-    run(body())
-
-
-# -----------------------------------------------------------------------------
-# 4. A missing acting_since counts as old (no evidence of recent activity)
+# 3. A missing acting_since counts as old (no evidence of recent activity)
 # -----------------------------------------------------------------------------
 
 def test_missing_acting_since_is_evictable():
     async def body():
         router = make_router(capacity=10_000,
-                             memory_claim_demotion="admit",
                              memory_claim_victim_grace=3.0)
         add_program(router, "occ", tokens=5_588,
                     status=ProgramStatus.REASONING, backend_url=URL)
@@ -188,7 +164,7 @@ def test_missing_acting_since_is_evictable():
 
 
 # -----------------------------------------------------------------------------
-# 5. Constructor validation
+# 4. Constructor validation
 # -----------------------------------------------------------------------------
 
 def test_victim_grace_validation():

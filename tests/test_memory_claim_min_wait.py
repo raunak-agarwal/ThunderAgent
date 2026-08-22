@@ -1,6 +1,6 @@
-"""Memory-claim activation threshold (--memory-claim-min-wait).
+"""Memory-claim activation threshold (--memory-claim, the master switch).
 
-A claim may only exist while its owner has waited at least min_wait seconds;
+A claim may only exist while its owner has waited at least the threshold;
 below that the scheduler is exactly the claim-less greedy scheduler (no claim
 starts, _claim_snapshot reports None so there is no floor, no demotion and no
 fast path). The wait CLOCK still runs from the true queue time, so at
@@ -40,10 +40,8 @@ def add_program(router, program_id, *, tokens, status, backend_url=None):
     return state
 
 
-def spec_protected(need, wait_s, halflife, max_wait):
+def spec_protected(need, wait_s, halflife):
     """The spec formula, independent of the implementation under test."""
-    if wait_s >= max_wait:
-        return need
     if wait_s <= 0 or need <= 0:
         return 0
     return min(need, math.ceil(need * (1.0 - 2.0 ** (-wait_s / halflife))))
@@ -77,7 +75,7 @@ async def cleanup(router, *tasks):
 
 
 def make_gated_router(min_wait=10.0, **kwargs):
-    kwargs.setdefault("memory_claim_min_wait", min_wait)
+    kwargs.setdefault("memory_claim", min_wait)
     router = make_router(capacity=1_000, **kwargs)
     add_program(router, "blocker", tokens=850,
                 status=ProgramStatus.REASONING,
@@ -131,8 +129,7 @@ def test_claim_activates_with_full_wait_curve():
         assert snap is not None
         assert snap.wait_s >= 12.0
         assert snap.protected == spec_protected(
-            snap.need, snap.wait_s, router.memory_claim_halflife,
-            router.memory_claim_max_wait)
+            snap.need, snap.wait_s, router.memory_claim_halflife)
         # Full-wait curve: w~12, H=5 -> ~81% of need. A curve restarted at
         # activation (w-min_wait ~ 2s -> ~24%) would fail this.
         assert snap.protected / snap.need > 0.7
@@ -182,14 +179,15 @@ def test_survivor_below_min_wait_ends_claim():
 
 
 # -----------------------------------------------------------------------------
-# 4. Default 0 preserves current behavior (claim may start immediately)
+# 4. A tiny threshold starts the claim on the first reconcile
 # -----------------------------------------------------------------------------
 
-def test_default_zero_starts_claim_immediately():
-    """With the default min_wait=0 a just-queued waiter gets a claim on the
-    very next reconcile — the pre-threshold branch behavior, unchanged."""
+def test_tiny_threshold_starts_claim_immediately():
+    """With an effectively-zero threshold a just-queued waiter gets a claim
+    on the very next reconcile — the old min_wait=0 immediate-start
+    behavior. (0 itself is the kill switch now; see the clock tests.)"""
     async def body():
-        router = make_gated_router(min_wait=0.0)
+        router = make_gated_router(min_wait=0.001)
         p1, t1 = await queue_waiter(router, "p1")
 
         await router._reconcile()
@@ -220,7 +218,7 @@ def test_stale_pass_now_agrees_with_fresh_clock_on_claim_existence():
             capacity=10_000,
             victim_policy="idleness",
             acting_token_weight=0.5,  # real reclaim = half the counted weight
-            memory_claim_min_wait=min_wait,
+            memory_claim=min_wait,
         )
         url = "http://backend0"
         b0 = router.backends[url]
@@ -280,6 +278,6 @@ def test_stale_pass_now_agrees_with_fresh_clock_on_claim_existence():
 def test_min_wait_validation():
     for bad in (-1.0, float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):
-            MultiBackendRouter(["http://backend0"], memory_claim_min_wait=bad)
-    for ok in (0.0, 8.0, 10.0):
-        MultiBackendRouter(["http://backend0"], memory_claim_min_wait=ok)
+            MultiBackendRouter(["http://backend0"], memory_claim=bad)
+    for ok in (0.0, 8.0, 10.0):  # 0 is valid: it is the off switch
+        MultiBackendRouter(["http://backend0"], memory_claim=ok)

@@ -23,6 +23,15 @@ from .vllm_request_processor import (
 
 logger = logging.getLogger(__name__)
 
+# Cap on the claim's protected floor as a fraction of the target backend's
+# total capacity: 10% of the backend always stays contestable by non-owners
+# no matter how long the owner waited, so a huge claim can never wall off an
+# entire replica. The owner's own admission test (real free >= need) is not
+# capped. Was the --memory-claim-max-frac flag; at its 0.75 launch value it
+# never bound across a full day of C48 runs, so it is an internal backstop
+# now, not a tunable.
+CLAIM_FLOOR_MAX_FRAC = 0.9
+
 
 @dataclass
 class PausedInfo:
@@ -110,38 +119,22 @@ class MultiBackendRouter:
         victim_policy: str = "size",
         cpu_cache_tokens: int = 0,
         require_capacity: bool = True,
+        memory_claim: float = 5.0,
         memory_claim_halflife: float = 5.0,
-        memory_claim_max_wait: float = 60.0,
-        memory_claim_min_wait: float = 0.0,
-        memory_claim_demotion: str = "floor",
-        memory_claim_max_frac: float = 1.0,
         memory_claim_victim_grace: float = 0.0,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
+        # All three claim thresholds use the negated >= form so NaN fails
+        # too (any comparison with NaN is False).
+        if not (memory_claim >= 0.0 and math.isfinite(memory_claim)):
+            raise ValueError(
+                f"memory_claim must be finite and >= 0, "
+                f"got {memory_claim!r}")
         if not (memory_claim_halflife >= 0.0 and math.isfinite(memory_claim_halflife)):
             raise ValueError(
                 f"memory_claim_halflife must be finite and >= 0, "
                 f"got {memory_claim_halflife!r}")
-        # Written as a negated >= so NaN fails too (any comparison with NaN
-        # is False).
-        if not (memory_claim_max_wait >= memory_claim_halflife):
-            raise ValueError(
-                f"memory_claim_max_wait ({memory_claim_max_wait!r}) must be >= "
-                f"memory_claim_halflife ({memory_claim_halflife!r})")
-        if not (memory_claim_min_wait >= 0.0 and math.isfinite(memory_claim_min_wait)):
-            raise ValueError(
-                f"memory_claim_min_wait must be finite and >= 0, "
-                f"got {memory_claim_min_wait!r}")
-        if memory_claim_demotion not in ("floor", "admit"):
-            raise ValueError(
-                f"memory_claim_demotion must be 'floor' or 'admit', "
-                f"got {memory_claim_demotion!r}")
-        # Negated interval form so NaN fails too.
-        if not (0.0 < memory_claim_max_frac <= 1.0):
-            raise ValueError(
-                f"memory_claim_max_frac must be in (0, 1], "
-                f"got {memory_claim_max_frac!r}")
         if not (memory_claim_victim_grace >= 0.0
                 and math.isfinite(memory_claim_victim_grace)):
             raise ValueError(
@@ -205,39 +198,30 @@ class MultiBackendRouter:
         # Lock for atomic claim (select + pop) from global_waiting_queue.
         self.pause_resume_lock = asyncio.Lock()
 
-        # Growing memory claim (see MemoryClaim). halflife 0 disables the
-        # feature entirely: no wait clock, no claim, admission behavior
-        # identical to the no-claim scheduler.
+        # Growing memory claim (see MemoryClaim). `memory_claim` is the
+        # MASTER SWITCH and the activation threshold in one flag
+        # (--memory-claim W). 0 disables the feature entirely: no wait
+        # clock is kept, no claim ever starts, and admission behavior is
+        # identical to the no-claim scheduler. W > 0: a claim only starts
+        # once its owner has waited >= W seconds, and ends at the
+        # waiter-cancellation that leaves only younger survivors (enforced
+        # at those transitions, never from a clock read — see
+        # _claim_eligible). Below the threshold the scheduler is the plain
+        # greedy scheduler: no floor, no demotion, no fast path. The wait
+        # CLOCK still runs from the true queue time, so at activation
+        # protected(w) starts from the full wait, not zero. (This is the
+        # threshold in seconds — distinct from self._claim, the live claim
+        # object.)
+        self.memory_claim = memory_claim
+        # Fence shape. halflife > 0: the protected floor GROWS as
+        # ceil(need x (1 - 2^(-w/halflife))); the ceil closes the
+        # asymptote at w ~ halflife*log2(need) (~85s for a 126k-token
+        # owner at halflife 5), so the full requirement is protected in
+        # bounded time with no separate snap parameter. halflife 0: the
+        # fence is FULL-SIZE from the moment the claim starts
+        # (protected = need immediately). The kill switch no longer lives
+        # here — it moved to `memory_claim` above.
         self.memory_claim_halflife = memory_claim_halflife
-        self.memory_claim_max_wait = memory_claim_max_wait
-        # Activation threshold: a claim only starts once its owner has
-        # waited >= min_wait, and ends at the waiter-cancellation that
-        # leaves only younger survivors (enforced at those transitions,
-        # never from a clock read — see _claim_eligible). Below the
-        # threshold the scheduler is the plain greedy scheduler: no floor,
-        # no demotion, no fast path. The wait CLOCK still runs from the
-        # true queue time, so at activation protected(w) starts from the
-        # full wait, not zero. 0 (default) = claims may start immediately
-        # (previous behavior).
-        self.memory_claim_min_wait = memory_claim_min_wait
-        # Demotion policy while a claim is active. "floor" (default):
-        # demote tool-call residents until real free covers protected(w) —
-        # freed memory is banked as the floor grows. "admit": demote ONLY
-        # when the evictions complete the owner's admission in the same
-        # pass; an eviction that merely feeds the floor requeues work whose
-        # own wait then earns the next claim (the convoy feedback loop),
-        # so infeasible passes demote nobody and rely on natural
-        # completions. The passive floor on non-owner admissions
-        # (_placement_capacity) is identical in both modes.
-        self.memory_claim_demotion = memory_claim_demotion
-        # Cap on the passive floor: protected(w) never exceeds this
-        # fraction of the target's total capacity, so 1 - frac of the
-        # backend always stays contestable by non-owners no matter how
-        # long the owner waited. The owner's own admission condition
-        # (real free >= need) is NOT capped — an owner needing more than
-        # the cap is admitted through natural churn or demote-to-admit
-        # beyond it. 1.0 (default) = uncapped (previous behavior).
-        self.memory_claim_max_frac = memory_claim_max_frac
         # Victim grace window for CLAIM demotions: a program that entered
         # ACTING less than this many seconds ago may not be evicted to
         # make room for a claim owner. Rationale (measured on DeepSWE C48,
@@ -248,8 +232,8 @@ class MultiBackendRouter:
         # (each rescue manufactured the next starving program; the cascade
         # held claims active ~69% of wall time). Genuinely-away programs
         # (long tool calls) stay evictable. Applies ONLY to the claim
-        # paths (_claim_enforce_headroom / _claim_demote_to_admit); the
-        # negative-capacity thrash guard (_pause_until_safe) is untouched.
+        # demotion path (_claim_demote_to_admit); the negative-capacity
+        # thrash guard (_pause_until_safe) is untouched.
         # 0 (default) = no grace (previous behavior).
         self.memory_claim_victim_grace = memory_claim_victim_grace
         self._claim: Optional[MemoryClaim] = None
@@ -782,8 +766,7 @@ class MultiBackendRouter:
                 total = (time.time() - started) if started is not None else None
                 self._end_claim(satisfied=admitted, total_wait=total,
                                 reason="" if admitted else "last waiting request gone")
-            elif (self.memory_claim_min_wait > 0.0
-                  and state.wait_seconds() < self.memory_claim_min_wait):
+            elif state.wait_seconds() < self.memory_claim:
                 # Removing this (older) timestamp left only survivors
                 # younger than the activation threshold. End the claim at
                 # this state transition — the one event that ever shortens
@@ -1303,26 +1286,29 @@ class MultiBackendRouter:
 
     @property
     def memory_claim_enabled(self) -> bool:
-        """Whether the growing-memory-claim feature is active.
+        """Whether the memory-claim feature is active.
 
-        halflife 0 disables it entirely — no wait clock is kept and no
-        claim ever starts, so admission behavior is identical to the
+        --memory-claim 0 disables it entirely — no wait clock is kept and
+        no claim ever starts, so admission behavior is identical to the
         no-claim scheduler. The claim is a tr-mode (capacity scheduling)
         mechanism; default mode has no admission waits to convert.
         """
-        return self.scheduling_enabled and self.memory_claim_halflife > 0
+        return self.scheduling_enabled and self.memory_claim > 0
 
     def _protected_tokens(self, need: int, wait_s: float) -> int:
-        """protected(w) = ceil(need × (1 − 2^(−w/halflife))), clamped to need.
+        """The claim fence for a wait of `wait_s` seconds.
 
-        0 at w=0, monotonically increasing, and exactly need once
-        w >= memory_claim_max_wait (the asymptote is snapped closed so the
-        owner's full requirement is protected in bounded time).
+        halflife > 0 (growing fence): ceil(need × (1 − 2^(−w/halflife))),
+        clamped to need — 0 at w=0, monotone, and exactly need once
+        need × 2^(−w/halflife) < 1, i.e. the ceil closes the asymptote at
+        w ~ halflife × log2(need) with no separate snap parameter.
+        halflife 0 (instant fence): the full need from the first moment a
+        claim exists.
         """
-        if wait_s >= self.memory_claim_max_wait:
-            return need
         if wait_s <= 0 or need <= 0:
             return 0
+        if self.memory_claim_halflife <= 0:
+            return need
         frac = 1.0 - 2.0 ** (-wait_s / self.memory_claim_halflife)
         return min(need, math.ceil(need * frac))
 
@@ -1388,12 +1374,12 @@ class MultiBackendRouter:
         wait_s = state.wait_seconds(now)
         protected = self._protected_tokens(need, wait_s)
         if backend.cache_config:
-            # Floor cap (--memory-claim-max-frac): the reservation never
-            # walls off more than this fraction of the backend, however
-            # long the wait. Owner admission (real free >= need) is
-            # deliberately not capped.
+            # Internal floor cap: the reservation never walls off more
+            # than CLAIM_FLOOR_MAX_FRAC of the backend, however long the
+            # wait. Owner admission (real free >= need) is deliberately
+            # not capped.
             protected = min(protected, int(
-                self.memory_claim_max_frac
+                CLAIM_FLOOR_MAX_FRAC
                 * backend.cache_config.total_tokens_capacity))
         return ClaimSnapshot(claim, state, backend, need, wait_s, protected)
 
@@ -1415,10 +1401,10 @@ class MultiBackendRouter:
         reclaim units at the pass-level `now` vs _placement_capacity's
         fresh time.time()) can disagree about whether the claim exists,
         mismatch the reclaim units against the capacity view, and demote
-        victims without placing anyone. The --memory-claim-min-wait
+        victims without placing anyone. The --memory-claim activation
         threshold is therefore enforced at the claim's TRANSITIONS
         instead: start (_update_claim only selects owners whose wait >=
-        min_wait), the _claim_wait_end hook (removing a wait timestamp is
+        the threshold), the _claim_wait_end hook (removing a wait timestamp is
         the ONLY event that ever shortens a program's wait, so a
         cancellation leaving survivors younger than the threshold ends
         the claim on the spot), and a reconcile-granularity backstop in
@@ -1477,15 +1463,15 @@ class MultiBackendRouter:
             state = self.programs.get(claim.program_id)
             if state is None or not self._claim_eligible(state):
                 self._end_claim(satisfied=False, reason="owner no longer eligible")
-            elif state.wait_seconds(now) < self.memory_claim_min_wait:
+            elif state.wait_seconds(now) < self.memory_claim:
                 # Backstop only: _claim_wait_end already ends the claim at
                 # the cancellation that leaves survivors younger than the
                 # activation threshold (the only event that shortens a
-                # wait). Never enforce min-wait from _claim_snapshot — see
-                # _claim_eligible on why existence must stay clock-free.
+                # wait). Never enforce the threshold from _claim_snapshot —
+                # see _claim_eligible on why existence must stay clock-free.
                 self._end_claim(satisfied=False,
                                 total_wait=state.wait_seconds(now),
-                                reason="owner wait below min-wait")
+                                reason="owner wait below the activation threshold")
             else:
                 need = state.total_tokens + BUFFER_PER_PROGRAM
                 backend = self.backends.get(claim.backend_url)
@@ -1520,7 +1506,7 @@ class MultiBackendRouter:
             candidates = sorted(
                 (s for s in self.programs.values()
                  if self._claim_eligible(s)
-                 and s.wait_seconds(now) >= self.memory_claim_min_wait),
+                 and s.wait_seconds(now) >= self.memory_claim),
                 key=lambda s: s.oldest_wait_start())
             for owner in candidates:
                 need = owner.total_tokens + BUFFER_PER_PROGRAM
@@ -1557,23 +1543,23 @@ class MultiBackendRouter:
                         f"{snap.claim.backend_url} (wait {snap.wait_s:.2f}s)")
 
     def _claim_enforce_headroom(self) -> None:
-        """Demote tool-call residents on the claim's target for the owner.
+        """Demote tool-call residents on the claim's target for the owner —
+        delegated to _claim_demote_to_admit: demote ONLY when the evictions
+        complete the owner's admission in this same pass. (The old "floor"
+        policy — demote until real free covers protected(w), banking freed
+        memory as the floor grows — is deleted: an eviction that merely fed
+        the floor requeued work whose own wait then earned the next claim,
+        the convoy feedback loop.)
 
-        Two policies (--memory-claim-demotion). "floor": demote until REAL
-        free capacity covers protected(w) — freed memory is banked as the
-        floor grows, even when the owner cannot yet fit. "admit": delegate
-        to _claim_demote_to_admit — demote only when the evictions
-        complete the owner's admission in this same pass.
-
-        Both use the existing pause path and victim ordering
-        (--victim-policy): only ACTING programs with no in-flight request
-        and no live waiter are ever demoted — a generating request is
-        never cancelled, preempted, or interrupted, and a marked-REASONING
-        mechanism is deliberately not used here (marking pledges future
-        capacity; the claim protects REAL free memory now). If demotion
-        cannot proceed (everyone on the target is generating), enforcement
-        of non-owner admissions still holds and growth resumes as tool
-        calls finish.
+        Uses the existing pause path and victim ordering (--victim-policy):
+        only ACTING programs with no in-flight request, no live waiter, and
+        outside the victim grace window are ever demoted — a generating
+        request is never cancelled, preempted, or interrupted, and a
+        marked-REASONING mechanism is deliberately not used here (marking
+        pledges future capacity; the claim protects REAL free memory now).
+        If demotion cannot proceed (everyone on the target is generating or
+        fresh), enforcement of non-owner admissions still holds and the
+        owner is admitted through natural completions.
         """
         snap = self._claim_snapshot()
         if snap is None:
@@ -1581,27 +1567,7 @@ class MultiBackendRouter:
         backend = snap.backend
         if not backend.healthy or not backend.cache_config:
             return
-        if self.memory_claim_demotion == "admit":
-            self._claim_demote_to_admit(snap)
-            return
-        if snap.protected <= 0:
-            return
-        demoted = 0
-        while backend.remaining_capacity() < snap.protected:
-            victims = self._get_acting_programs_sorted(
-                backend.url, ascending=True,
-                min_acting_age=self.memory_claim_victim_grace)
-            if not victims:
-                break
-            pid, victim = victims[0]
-            self._pause_program(pid, victim)
-            demoted += 1
-        if demoted:
-            logger.info(
-                f"Memory claim freed room on {backend.url}: demoted {demoted} "
-                f"tool-call program(s) toward protected="
-                f"{snap.protected}/{snap.need} for program "
-                f"{snap.claim.program_id} (wait {snap.wait_s:.2f}s)")
+        self._claim_demote_to_admit(snap)
 
     def _claim_demote_to_admit(self, snap: ClaimSnapshot) -> None:
         """Demote the shortest victim-policy-order prefix of tool-call

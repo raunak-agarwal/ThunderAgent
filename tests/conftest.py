@@ -19,6 +19,12 @@ def make_router(num_backends: int = 1, capacity: int = 10_000, **kwargs) -> Mult
     urls = [f"http://backend{i}" for i in range(num_backends)]
     kwargs.setdefault("scheduling_enabled", True)
     kwargs.setdefault("use_acting_token_decay", True)
+    # --memory-claim is the master switch AND the activation threshold
+    # (0 = feature off). Tests that predate the consolidation assume a
+    # claim may start on the first reconcile after a ~0.05s queue wait, so
+    # default to an effectively-immediate threshold; threshold tests pass
+    # their own value, kill-switch tests pass 0 explicitly.
+    kwargs.setdefault("memory_claim", 0.001)
     router = MultiBackendRouter(urls, **kwargs)
     for backend in router.backends.values():
         backend.metrics_client.cache_config = VLLMCacheConfig(

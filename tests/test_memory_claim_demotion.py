@@ -1,24 +1,22 @@
-"""Memory-claim demotion policy (--memory-claim-demotion floor|admit).
+"""Memory-claim demotion: demote-to-admit is THE policy.
 
-"floor" (default, the original behavior): while a claim is active, demote
-tool-call residents until REAL free capacity covers protected(w), banking
-freed memory even when the owner cannot yet fit. "admit": demote the
-shortest victim-policy-order prefix whose combined REAL reclaim
-(tool_coefficient x tokens + BUFFER each) completes the owner's admission in
-the same reconcile pass — and demote NOBODY when no prefix suffices, so no
-eviction ever merely feeds the floor and requeues work. Claims only start
-inside router._reconcile(); these tests drive _reconcile() directly.
+While a claim is active, demote the shortest victim-policy-order prefix of
+tool-call residents whose combined REAL reclaim (tool_coefficient x tokens
++ BUFFER each) completes the owner's admission in the same reconcile pass —
+and demote NOBODY when no prefix suffices, so no eviction ever merely banks
+memory and requeues work. (The old "floor" mode — demote toward protected(w)
+even when the owner cannot fit — was deleted in the §7c consolidation; its
+convoy feedback loop is exactly what this policy exists to prevent.)
+Claims only start inside router._reconcile(); these tests drive
+_reconcile() directly.
 """
 import asyncio
 import time
-
-import pytest
 
 from conftest import make_router
 
 from ThunderAgent.backend.state import BUFFER_PER_PROGRAM
 from ThunderAgent.program import ProgramState, ProgramStatus
-from ThunderAgent.scheduler import MultiBackendRouter
 
 
 PAYLOAD = {"messages": [{"role": "user", "content": "hello world"}]}
@@ -81,8 +79,7 @@ def test_admit_demotes_exact_prefix_and_admits_same_pass():
     suffice, so v2(1500) must survive and the owner must be resumed within
     the SAME reconcile via the fast path."""
     async def body():
-        router = make_router(capacity=10_000,
-                             memory_claim_demotion="admit")
+        router = make_router(capacity=10_000)
         add_program(router, "occ", tokens=5_688,
                     status=ProgramStatus.REASONING, backend_url=URL)
         v3 = add_program(router, "v3", tokens=1_000,
@@ -120,8 +117,7 @@ def test_admit_demotes_nothing_when_evictions_cannot_admit():
     """When even every eligible victim's reclaim cannot fit the owner, no
     one is demoted (the eviction would only requeue work), repeatedly."""
     async def body():
-        router = make_router(capacity=10_000,
-                             memory_claim_demotion="admit")
+        router = make_router(capacity=10_000)
         add_program(router, "occ", tokens=7_888,
                     status=ProgramStatus.REASONING, backend_url=URL)
         v1 = add_program(router, "v1", tokens=1_000,
@@ -145,44 +141,14 @@ def test_admit_demotes_nothing_when_evictions_cannot_admit():
 
 
 # -----------------------------------------------------------------------------
-# 3. floor (default) contrast: same infeasible layout DOES demote
-# -----------------------------------------------------------------------------
-
-def test_floor_default_still_demotes_toward_floor():
-    """Default 'floor' preserves the original branch behavior on the exact
-    layout of test 2: victims are demoted toward protected(w) even though
-    the owner still cannot be admitted."""
-    async def body():
-        router = make_router(capacity=10_000)  # demotion defaults to floor
-        add_program(router, "occ", tokens=7_888,
-                    status=ProgramStatus.REASONING, backend_url=URL)
-        v1 = add_program(router, "v1", tokens=1_000,
-                         status=ProgramStatus.ACTING, backend_url=URL)
-        v2 = add_program(router, "v2", tokens=800,
-                         status=ProgramStatus.ACTING, backend_url=URL)
-
-        owner, t_owner = await queue_waiter(router, "owner", tokens=4_900)
-        age_wait(owner, 30.0)
-
-        await router._reconcile()
-        assert v1.state == ProgramState.PAUSED
-        assert v2.state == ProgramState.PAUSED
-        assert not t_owner.done()  # freed 2012 < need 5000: not admitted
-
-        await cleanup(router, t_owner)
-    run(body())
-
-
-# -----------------------------------------------------------------------------
-# 4. admit: generating residents are never victims
+# 3. admit: generating residents are never victims
 # -----------------------------------------------------------------------------
 
 def test_admit_never_touches_generating_programs():
     """Residents with an in-flight request or a live waiter are not
     eligible victims even when evicting either one would fit the owner."""
     async def body():
-        router = make_router(capacity=10_000,
-                             memory_claim_demotion="admit")
+        router = make_router(capacity=10_000)
         add_program(router, "occ", tokens=5_600,
                     status=ProgramStatus.REASONING, backend_url=URL)
         g1 = add_program(router, "g1", tokens=2_000,
@@ -207,7 +173,7 @@ def test_admit_never_touches_generating_programs():
 
 
 # -----------------------------------------------------------------------------
-# 5. Audit pin: float reclaim estimate vs the backend's truncated booking
+# 4. Audit pin: float reclaim estimate vs the backend's truncated booking
 # -----------------------------------------------------------------------------
 
 def test_admit_preflight_immune_to_truncation_boundary():
@@ -220,8 +186,7 @@ def test_admit_preflight_immune_to_truncation_boundary():
     NOBODY."""
     async def body():
         router = make_router(capacity=710,
-                             acting_token_weight=0.35,
-                             memory_claim_demotion="admit")
+                             acting_token_weight=0.35)
         add_program(router, "occ", tokens=42,
                     status=ProgramStatus.REASONING, backend_url=URL)
         v = add_program(router, "v", tokens=1_340,
@@ -240,15 +205,3 @@ def test_admit_preflight_immune_to_truncation_boundary():
 
         await cleanup(router, t_owner)
     run(body())
-
-
-# -----------------------------------------------------------------------------
-# 6. Constructor validation
-# -----------------------------------------------------------------------------
-
-def test_demotion_flag_validation():
-    for bad in ("", "both", "ADMIT", None):
-        with pytest.raises((ValueError, TypeError)):
-            MultiBackendRouter(["http://backend0"], memory_claim_demotion=bad)
-    for ok in ("floor", "admit"):
-        MultiBackendRouter(["http://backend0"], memory_claim_demotion=ok)

@@ -3,7 +3,8 @@
 The claim owner is the request-ready program that has waited longest. It
 protects protected(w) = ceil(need * (1 - 2^(-w/halflife))) tokens of REAL
 free capacity on ONE target backend from non-owner admissions, where
-need = total_tokens + BUFFER_PER_PROGRAM. At w >= max_wait, protected == need.
+need = total_tokens + BUFFER_PER_PROGRAM. The ceil closes the asymptote:
+protected == need exactly once w > halflife * log2(need).
 
 No network, no scheduler task: claims are exercised through _reconcile()
 directly, and waits are simulated by writing aged entries into
@@ -65,11 +66,14 @@ def start_wait(state, age):
     return token
 
 
+# Far past the growing fence's closure point (halflife * log2(need) — at
+# most ~135s for the halflives and needs used here): protected == need.
+FULL_WAIT = 1_000.0
+
+
 def expected_protected(router, need, wait_s):
-    """The spec formula: ceil(need * (1 - 2^(-w/halflife))), clamped to need
-    at w >= max_wait. Mirrors the implementation rather than hardcoding."""
-    if wait_s >= router.memory_claim_max_wait:
-        return need
+    """The spec formula: ceil(need * (1 - 2^(-w/halflife))), clamped to
+    need. Mirrors the implementation rather than hardcoding."""
     if wait_s <= 0 or need <= 0:
         return 0
     frac = 1.0 - 2.0 ** (-wait_s / router.memory_claim_halflife)
@@ -156,11 +160,10 @@ def test_non_owner_blocked_below_protected_allowed_above():
                 <= pc_big
                 <= min(resume, real - before.protected))
 
-        # Exact arithmetic, drift-free: age the owner past max_wait so
-        # protected == need exactly.
-        start_wait(owner, router.memory_claim_max_wait + 100.0)
-        assert expected_protected(
-            router, need, router.memory_claim_max_wait + 100.0) == need
+        # Exact arithmetic, drift-free: age the owner past the fence's
+        # closure so protected == need exactly.
+        start_wait(owner, FULL_WAIT)
+        assert expected_protected(router, need, FULL_WAIT) == need
         assert router._placement_capacity(b0, "big") == min(
             router._resume_capacity(b0), b0.remaining_capacity() - need)
         # The owner itself always sees REAL free capacity on its target.
@@ -300,11 +303,11 @@ def test_direct_admission_floor():
         # domain (backend1, via the CPU-tier origin affinity), so new
         # arrivals may still be admitted directly onto backend0 — and only
         # the claim floor keeps them out of the protected zone there.
-        # Aged past max_wait: protected == need exactly.
+        # Aged past the fence's closure: protected == need exactly.
         owner = add_paused_program(router, "owner", tokens=7900, step_count=3,
                                    status=ProgramStatus.REASONING,
                                    origin_backend="http://backend1")
-        start_wait(owner, router.memory_claim_max_wait + 100.0)
+        start_wait(owner, FULL_WAIT)
         need = owner.total_tokens + BUFFER_PER_PROGRAM  # 8000 == protected
 
         router._claim = MemoryClaim(program_id="owner",
@@ -341,7 +344,8 @@ def test_direct_admission_floor():
 
 
 # -----------------------------------------------------------------------------
-# 5. Demotion touches only idle tool-call programs
+# 5. Victim filter + infeasibility: only idle tool-callers are candidates,
+#    and an infeasible admission demotes not even them
 # -----------------------------------------------------------------------------
 
 def test_only_idle_tool_call_programs_demoted():
@@ -360,21 +364,23 @@ def test_only_idle_tool_call_programs_demoted():
                                  backend_url="http://backend0", acting_age=5.0)
         generating.in_flight = 1
 
-        # Owner aged past max_wait: protected == need == 8100, far above the
-        # 100 tokens currently free -- and above what demotion can ever free.
+        # Owner aged past the fence's closure: need == 8100, far above the
+        # 100 tokens currently free — and above what demoting the one legal
+        # victim (reclaim 3100) could ever free. Demote-to-admit must
+        # therefore demote NOBODY: the only candidate prefix cannot
+        # complete the admission, and the generating/REASONING residents
+        # were never candidates at all.
         owner = add_paused_program(router, "owner", tokens=8000, step_count=3,
                                    status=ProgramStatus.REASONING,
                                    origin_backend="http://backend0")
-        start_wait(owner, router.memory_claim_max_wait + 100.0)
+        start_wait(owner, FULL_WAIT)
         assert b0.remaining_capacity() == 100
 
         await router._reconcile()
 
-        # Only the pure tool-call program was paused.
-        assert victim.state == ProgramState.PAUSED
-        assert victim.backend_url is None
-        assert "victim" in router.global_waiting_queue
-        assert "victim" not in b0._programs
+        # Nobody was demoted — not even the idle tool-caller.
+        assert victim.state == ProgramState.ACTIVE
+        assert "victim" in b0._programs
 
         # The generating request and the REASONING program were never touched.
         assert "reasoning" in b0._programs
@@ -385,9 +391,8 @@ def test_only_idle_tool_call_programs_demoted():
         assert generating.state == ProgramState.ACTIVE
         assert generating.in_flight == 1
 
-        # The floor (8100) is unreachable: enforcement stopped after the one
-        # legal victim and harmed nothing else; owner still waiting.
-        assert b0.remaining_capacity() == 3200
+        # Nothing was freed; the claim persists, waiting on natural churn.
+        assert b0.remaining_capacity() == 100
         assert owner.state == ProgramState.PAUSED
         assert "owner" in router.global_waiting_queue
         assert router._claim is not None
@@ -398,7 +403,8 @@ def test_only_idle_tool_call_programs_demoted():
 
 
 # -----------------------------------------------------------------------------
-# 6. Demotion order: smallest ACTING first, stop once real free >= protected
+# 6. Demotion order: smallest ACTING first, prefix stops once the
+#    evictions complete the owner's admission
 # -----------------------------------------------------------------------------
 
 def test_demotion_smallest_first_and_stops_at_floor():
@@ -413,13 +419,14 @@ def test_demotion_smallest_first_and_stops_at_floor():
                                    status=ProgramStatus.ACTING,
                                    backend_url="http://backend0", acting_age=5.0)
 
-        # protected == need == 4800 (aged past max_wait). Real free is 3800;
-        # demoting S alone frees 1100 -> 4900 >= 4800, so demotion must stop
-        # there under the size victim policy (smallest first) and L survives.
+        # need == 4800 (aged past the fence's closure). Real free is 3800;
+        # demoting S alone frees 1100 -> 4900 >= 4800, so the victim prefix
+        # must stop there under the size victim policy (smallest first) and
+        # L survives.
         owner = add_paused_program(router, "owner", tokens=4700, step_count=3,
                                    status=ProgramStatus.REASONING,
                                    origin_backend="http://backend0")
-        start_wait(owner, router.memory_claim_max_wait + 100.0)
+        start_wait(owner, FULL_WAIT)
         need = owner.total_tokens + BUFFER_PER_PROGRAM
         assert b0.remaining_capacity() == 3800
 

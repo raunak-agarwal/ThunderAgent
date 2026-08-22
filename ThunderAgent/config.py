@@ -69,39 +69,26 @@ class Config:
     # uses 1800).
     program_lease_seconds: float = 0.0
     # Growing memory claim (tr mode): the request-ready program that has
-    # waited longest holds a claim — an amount of memory on one backend that
-    # other programs may not use. The claim starts at zero and grows with
-    # waiting time w as protected(w) = ceil(need × (1 − 2^(−w/halflife)))
-    # toward the full requirement (need = total_tokens + BUFFER_PER_PROGRAM),
-    # so freed memory converts into a reservation gradually instead of being
-    # eaten chunk by chunk by smaller programs admitted behind the waiter.
-    # 0 disables the feature entirely (admission behavior is then identical
-    # to the no-claim scheduler). Must be finite and >= 0.
+    # waited longest holds a claim — an amount of memory on one backend
+    # that other programs may not use. `memory_claim` is the MASTER SWITCH
+    # and the activation threshold in one value (--memory-claim W): 0
+    # disables the feature entirely (no wait clock, no claim; admission
+    # behavior identical to the no-claim scheduler); W > 0 means a claim
+    # only starts once its owner has waited >= W seconds, and shorter
+    # waits see the plain greedy scheduler. The wait clock runs from the
+    # true queue time, so at activation the fence starts from the full
+    # wait, not zero. Must be finite and >= 0.
+    memory_claim: float = 5.0
+    # Fence shape. > 0: the protected floor grows with waiting time w as
+    # protected(w) = ceil(need × (1 − 2^(−w/halflife))) toward the full
+    # requirement (need = total_tokens + BUFFER_PER_PROGRAM), so freed
+    # memory converts into a reservation gradually instead of being eaten
+    # chunk by chunk by smaller programs admitted behind the waiter; the
+    # ceil closes the asymptote at w ~ halflife × log2(need), so the full
+    # need is protected in bounded time. 0: the fence is full-size the
+    # moment the claim starts. Must be finite and >= 0 (the off switch is
+    # memory_claim, not this).
     memory_claim_halflife: float = 5.0
-    # Wait (seconds) at which the claim stops growing asymptotically and
-    # covers the owner's full need exactly. Must be >= memory_claim_halflife.
-    memory_claim_max_wait: float = 60.0
-    # Activation threshold (seconds): a claim only exists while its owner
-    # has waited at least this long; shorter waits see the plain greedy
-    # scheduler (no floor, no demotions). The wait clock still runs from
-    # the true queue time, so at activation protected(w) starts from the
-    # full wait, not zero. Must be finite and >= 0; 0 = a claim may start
-    # immediately.
-    memory_claim_min_wait: float = 0.0
-    # Demotion policy while a claim is active. "floor": demote tool-call
-    # residents until real free capacity covers protected(w), banking freed
-    # memory as the floor grows. "admit": demote only when the evictions
-    # complete the owner's admission in the same pass; infeasible passes
-    # demote nobody (an eviction that merely feeds the floor requeues work
-    # whose own wait then earns the next claim). Non-owner admission
-    # enforcement is identical in both modes.
-    memory_claim_demotion: str = "floor"
-    # Cap on the passive floor as a fraction of the target's total
-    # capacity: protected(w) never exceeds max_frac x capacity, so the
-    # rest of the backend always stays contestable by non-owners. The
-    # owner's admission condition (real free >= need) is not capped.
-    # Must be in (0, 1]; 1.0 = uncapped.
-    memory_claim_max_frac: float = 1.0
     # Victim grace window (seconds) for claim demotions: a program that
     # entered ACTING less than this long ago may not be evicted for a
     # claim owner — measured tool gaps are ~0.2s at the median, so a

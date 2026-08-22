@@ -10,10 +10,12 @@ Spec pinned here:
   program's wait is measured from the OLDEST live timestamp.
 - Cancellation removes only its own timestamp, so a new request never
   inherits a dead request's age.
-- protected(w) = ceil(need x (1 - 2^(-w/halflife))), clamped to need and
-  snapped to need at w >= memory_claim_max_wait.
-- halflife 0 disables the whole feature (no wait clock, no claim,
-  admission behavior identical to the no-claim scheduler).
+- protected(w) = ceil(need x (1 - 2^(-w/halflife))), clamped to need; the
+  ceil closes the asymptote, so protected == need exactly once
+  need x 2^(-w/halflife) < 1, i.e. w > halflife x log2(need).
+- --memory-claim 0 disables the whole feature (no wait clock, no claim,
+  admission behavior identical to the no-claim scheduler); halflife 0 now
+  means an INSTANT full-size fence, not "off".
 """
 import asyncio
 import math
@@ -23,6 +25,7 @@ import pytest
 
 from conftest import make_router
 
+from ThunderAgent.backend.state import BUFFER_PER_PROGRAM
 from ThunderAgent.program import ProgramState, ProgramStatus
 
 
@@ -200,11 +203,11 @@ def test_cancelled_sibling_removes_only_its_own_timestamp():
 
 def test_protected_tokens_curve():
     """protected(w) = ceil(need x (1 - 2^(-w/halflife))): 0 at w=0, monotone,
-    capped at need, and snapped to exactly need at w >= max_wait so the full
-    requirement is protected in bounded time (the asymptote never closes on
-    its own)."""
+    capped at need, and closed by the ceil — protected == need exactly once
+    need x 2^(-w/halflife) < 1 (w > halflife x log2(need)), so the full
+    requirement is protected in bounded time with no snap parameter."""
     async def body():
-        router = make_router()  # defaults: halflife=5, max_wait=60
+        router = make_router()  # default halflife=5
         need = 1_000
 
         assert router._protected_tokens(need, 0.0) == 0
@@ -219,20 +222,58 @@ def test_protected_tokens_curve():
         assert samples == sorted(samples)
         assert all(0 <= v <= need for v in samples)
 
-        # Snap closed: exactly need at max_wait and beyond.
-        assert router._protected_tokens(need, 60.0) == need
+        # The ceil closes the asymptote: halflife x log2(need) is ~49.83s
+        # here, so one token is still uncovered at 49s and the full need is
+        # protected from 50s on — no separate max-wait snap required.
+        assert router._protected_tokens(need, 49.0) == need - 1
+        assert router._protected_tokens(need, 50.0) == need
         assert router._protected_tokens(need, 1e9) == need
         await router.client.aclose()
     run(body())
 
 
-def test_halflife_zero_disables_feature():
-    """halflife 0 turns the whole mechanism off: no wait clock is ever kept,
-    no claim starts in a reconcile pass, and placement capacity is exactly
-    the no-claim resume capacity."""
+def test_halflife_zero_is_instant_fence():
+    """halflife 0 no longer means "off": with the feature enabled it makes
+    the fence full-size the moment the claim exists — protected == need at
+    any positive wait, with no growth phase."""
     async def body():
-        router = make_router(memory_claim_halflife=0, memory_claim_max_wait=0,
-                             capacity=1_000)
+        router = make_router(memory_claim_halflife=0, capacity=1_000)
+        assert router.memory_claim_enabled is True
+        assert router._protected_tokens(500, 0.001) == 500
+        assert router._protected_tokens(500, 1e9) == 500
+        assert router._protected_tokens(500, 0.0) == 0   # no claim, no fence
+        assert router._protected_tokens(0, 5.0) == 0     # nothing needed
+
+        # End to end: a just-queued waiter's claim starts on the first
+        # reconcile and immediately protects its full need.
+        add_program(router, "big", tokens=850, status=ProgramStatus.REASONING,
+                    backend_url="http://backend0")
+        p2 = router.get_or_create_program("p2")
+        task = asyncio.create_task(
+            router.update_program_before_request("p2", p2, PAYLOAD))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        p2.total_tokens = 100
+        router.global_waiting_queue["p2"].total_tokens = 100
+
+        await router._reconcile()
+        snap = router._claim_snapshot()
+        assert snap is not None
+        assert snap.protected == snap.need == 100 + BUFFER_PER_PROGRAM
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await router.client.aclose()
+    run(body())
+
+
+def test_memory_claim_zero_disables_feature():
+    """--memory-claim 0 turns the whole mechanism off: no wait clock is ever
+    kept, no claim starts in a reconcile pass, and placement capacity is
+    exactly the no-claim resume capacity. (The kill switch moved here from
+    halflife=0 in the §7c consolidation.)"""
+    async def body():
+        router = make_router(memory_claim=0, capacity=1_000)
         assert router.memory_claim_enabled is False
 
         add_program(router, "big", tokens=950, status=ProgramStatus.REASONING,
@@ -263,29 +304,37 @@ def test_halflife_zero_disables_feature():
 # -----------------------------------------------------------------------------
 
 def test_constructor_validation():
-    """halflife must be finite and >= 0; max_wait must be >= halflife (the
-    comparisons are written so NaN fails both). halflife 0 with max_wait 0 is
-    the valid explicit off switch; the defaults are valid and enabled."""
+    """memory_claim and halflife must each be finite and >= 0 (the
+    comparisons are written so NaN fails too). memory_claim 0 is the valid
+    explicit off switch; halflife 0 is a valid instant fence; the bare
+    router defaults are valid and enabled."""
     async def body():
         for kwargs in (
+            {"memory_claim": -1.0},
+            {"memory_claim": math.inf},
+            {"memory_claim": math.nan},
             {"memory_claim_halflife": -1.0},
             {"memory_claim_halflife": math.inf},
             {"memory_claim_halflife": math.nan},
-            {"memory_claim_halflife": 5.0, "memory_claim_max_wait": 1.0},
-            {"memory_claim_max_wait": math.nan},
         ):
             with pytest.raises(ValueError):
                 make_router(**kwargs)
 
-        # Valid: explicit off switch (halflife 0 requires max_wait >= 0 only).
-        router = make_router(memory_claim_halflife=0, memory_claim_max_wait=0)
+        # Valid: the explicit off switch.
+        router = make_router(memory_claim=0)
         assert router.memory_claim_enabled is False
         await router.client.aclose()
 
-        # Valid: defaults enable the feature.
-        router = make_router()
-        assert router.memory_claim_halflife == 5.0
-        assert router.memory_claim_max_wait == 60.0
+        # Valid: instant fence with the feature on.
+        router = make_router(memory_claim=5.0, memory_claim_halflife=0)
         assert router.memory_claim_enabled is True
         await router.client.aclose()
+
+        # The bare constructor defaults (no conftest override): threshold 5,
+        # growing fence at halflife 5, feature enabled.
+        from ThunderAgent.scheduler import MultiBackendRouter
+        router = MultiBackendRouter(["http://backend0"])
+        assert router.memory_claim == 5.0
+        assert router.memory_claim_halflife == 5.0
+        assert router.memory_claim_enabled is True
     run(body())
