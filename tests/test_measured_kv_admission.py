@@ -214,8 +214,8 @@ def test_pending_consumes_room():
         # Window expiry releases the pending hold: age the entries and the
         # third admission goes through against the same scrape.
         dq = router._measured_pending[URL]
-        aged = [(ts - (MEASURED_PENDING_WINDOW_S + 1.0), tok)
-                for ts, tok in dq]
+        aged = [(entry[0] - (MEASURED_PENDING_WINDOW_S + 1.0), *entry[1:])
+                for entry in dq]
         dq.clear()
         dq.extend(aged)
         await router._reconcile()
@@ -306,8 +306,8 @@ def test_debt_bound_stops_regranting_room():
             # alone would re-grant the full room each pass
             dq = router._measured_pending.get(URL)
             if dq:
-                aged = [(ts - (MEASURED_PENDING_WINDOW_S + 1.0), tok)
-                        for ts, tok in dq]
+                aged = [(entry[0] - (MEASURED_PENDING_WINDOW_S + 1.0), *entry[1:])
+                        for entry in dq]
                 dq.clear()
                 dq.extend(aged)
             await router._reconcile()

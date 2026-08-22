@@ -114,6 +114,12 @@ class Config:
     # 0 (default) = off.
     measured_kv_admission: float = 0.0
 
+    # Turn-level admission: admit per TURN, not per resident program — a
+    # program books no capacity between turns and every arriving request
+    # must fit its full context under the measured ceiling. Requires
+    # measured_kv_admission > 0 to have any effect.
+    turn_level_admission: bool = False
+
 
 # Global config instance (set by __main__.py before app starts)
 _config: Config = Config()

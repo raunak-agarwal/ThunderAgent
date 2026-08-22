@@ -146,6 +146,28 @@ MEASURED_OWNER_CEILING_BONUS = 0.07
 # debt band are exactly the pre-aging scheduler.
 AGED_WAITER_PROMOTE_S = 20.0
 
+# Turn-level admission (--turn-level-admission). Seven live runs
+# (2026-08-16..22, see Run-Ledger.md) located one root defect in the
+# ledger scheduler: a RESIDENT program stays booked at its full
+# conversation length between turns, when the engine has already freed
+# its blocks into prefix/LMCache — measured booked-vs-gauge gaps of
+# 25-104 percentage points, engines idling at 44-71% usage while 30+
+# programs queued in 45-1200s admission lines, and every compensating
+# mechanism (debt bands, claim fences, pause waves) computing from the
+# same fiction. Under this mode the unit of admission is one TURN:
+# a program books nothing between turns, and an arriving request is
+# forwarded only if its full context fits under the measured ceiling
+# (gauge + pending; no ledger term — the live turns ARE the occupancy).
+# Queued turns release strictly oldest-first — no leapfrogging, which is
+# the v2 whale-starvation bug — with one refinement: turns whose waits
+# began inside the same TURN_WAVE_BUCKET_S window release
+# largest-context first, because evicted whale KV is the most expensive
+# thing in the system to rebuild (a 150-200k re-prefill) while a small
+# context re-enters in ~1-2s at the measured 0.8+ hit rates.
+TURN_TINY_FRAC = 0.005      # requests under 0.5% of capacity skip the queue
+TURN_TINY_MAX_KV = 0.95     # ...unless the gauge is at the absolute edge
+TURN_WAVE_BUCKET_S = 10.0
+
 
 @dataclass
 class PausedInfo:
@@ -238,6 +260,7 @@ class MultiBackendRouter:
         memory_claim_victim_grace: float = 0.0,
         queue_wait_fallback: float = 0.0,
         measured_kv_admission: float = 0.0,
+        turn_level_admission: bool = False,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
@@ -263,6 +286,13 @@ class MultiBackendRouter:
                 f"got {queue_wait_fallback!r}")
         # Negated form again so NaN fails; a ceiling above 1.0 would aim
         # admissions past the engine's whole KV pool.
+        if turn_level_admission and not measured_kv_admission > 0:
+            # Fail fast: without a measured ceiling the gate would read
+            # blind forever and the flag would be silently inert (fourth
+            # audit, low finding).
+            raise ValueError(
+                "--turn-level-admission requires --measured-kv-admission"
+                " > 0 (the ceiling every turn is gated against)")
         if not (0.0 <= measured_kv_admission <= 1.0):
             raise ValueError(
                 f"measured_kv_admission must be in [0, 1], "
@@ -405,6 +435,11 @@ class MultiBackendRouter:
         # metrics or a non-empty engine waiting queue (see _measured_room).
         self.measured_kv_admission = measured_kv_admission
         self.measured_admissions: int = 0
+        # Turn-level admission (see the TURN_* constants): requires a
+        # measured ceiling to gate against; without one the flag is inert
+        # and the ledger scheduler runs unchanged.
+        self.turn_level_admission = bool(turn_level_admission)
+        self.turn_holds: int = 0  # arriving turns held at the gate
         # Per-backend (admit_time, need_tokens) of recent admissions whose
         # KV the next scrape may not include yet; summed into pending for
         # MEASURED_PENDING_WINDOW_S (see _measured_pending_sum).
@@ -1098,6 +1133,10 @@ class MultiBackendRouter:
         # ---------------------------------------------------------------------
         # TR mode: scheduler-based capacity management
         # ---------------------------------------------------------------------
+        # Set when this request was released by the scheduler in Step 1:
+        # its release WAS its turn admission (charged against pending),
+        # so the Step-3 turn gate must not re-price it against itself.
+        admitted_by_scheduler = False
         # Step 1: Handle PAUSED programs (wait for resume)
         # Note: waiting_event is created in _pause_program and cleared in _resume_program.
         # If waiting_event is not None, the program is still PAUSED and we must wait.
@@ -1123,6 +1162,7 @@ class MultiBackendRouter:
             # - Set state.state = ACTIVE
             # - Cleared waiting_event = None
             # Fall through to Step 3
+            admitted_by_scheduler = True
         
         # Step 2: Handle new programs (assign backend or queue)
         if is_new_program and state.backend_url is None:
@@ -1171,7 +1211,41 @@ class MultiBackendRouter:
         if not backend:
             logger.error(f"Program {program_id} has no valid backend")
             return False
-        
+
+        # Turn-level admission: a resident's next turn must also fit the
+        # measured ceiling — this unconditional pass is where every
+        # 2026-08-22 warmup slam entered the engine (48 residents' turns
+        # forwarded with no check while the gauge climbed to 0.99).
+        # A request the scheduler just released skips the gate (its
+        # pending charge would double-count against itself).
+        if not admitted_by_scheduler and self.turn_level_admission:
+            if self._turn_gate_holds(backend, state):
+                self._pause_program(program_id, state)
+                if state.waiting_event is not None:
+                    self.turn_holds += 1
+                    self._claim_wait_begin(state, wait_token)
+                    await self._wait_for_resume_or_release(program_id,
+                                                           state)
+                    if self.programs.get(program_id) is not state:
+                        # Released while queued: refuse instead of
+                        # proxying outside scheduler accounting (Step 1).
+                        return False
+                # else: the pause was refused (a sibling raced in and
+                # holds live work) — still registered; proceed ungated.
+            elif self.measured_kv_enabled and state.in_flight == 0:
+                # The PASS is an admission and must charge pending like
+                # any other door (fourth audit, defect 1: uncharged
+                # passes let every turn arriving inside one scrape
+                # window see the same room — the double-grant hole of
+                # governor-audit finding 4, reopened). Keyed by program
+                # so the charge is dropped the moment the turn
+                # finalizes. Siblings (in_flight > 0) add only decode
+                # growth — their context is already in the gauge.
+                from ..backend.state import BUFFER_PER_PROGRAM
+                self._measured_note_admission(
+                    backend, state.total_tokens + BUFFER_PER_PROGRAM,
+                    key=program_id)
+
         state.status = ProgramStatus.REASONING
         state.acting_since = None
         return True
@@ -1193,6 +1267,17 @@ class MultiBackendRouter:
             prompt_tokens: Prompt/prefill tokens from vLLM response
             cached_tokens: Prefix-cache hits reported for this request's prompt
         """
+        # Turn-level mode: the finalizing turn's pending charge is repaid
+        # here — the engine has freed (or is freeing) its blocks, and
+        # keeping the charge for the full materialize window turns
+        # pending into a one-way ratchet that caps release throughput at
+        # F*capacity per window regardless of the engine (fourth audit,
+        # defect 2: gauge 0.000, gate healthy, 24 clients queued, zero
+        # admissions). Before the identity check: an orphaned program's
+        # KV is freed too.
+        if self.turn_level_admission:
+            self._measured_pending_drop(program_id)
+
         if self.programs.get(program_id) is not state:
             # The program was released (or replaced) while this request was
             # in flight; the orphan object must not touch live accounting.
@@ -1293,6 +1378,15 @@ class MultiBackendRouter:
         self.kick_scheduler()
 
     async def rollback_abandoned_admission(self, program_id: str, state: Program) -> None:
+        # Turn-level mode: repay the abandoned turn's pending charge —
+        # its KV never materializes (see update_program_after_request).
+        if self.turn_level_admission:
+            self._measured_pending_drop(program_id)
+        return await self._rollback_abandoned_admission_body(program_id,
+                                                             state)
+
+    async def _rollback_abandoned_admission_body(
+            self, program_id: str, state: Program) -> None:
         """Undo an admission whose request never reached a backend.
 
         The disconnect/cancellation paths between admit_request and
@@ -1520,10 +1614,12 @@ class MultiBackendRouter:
 
     @property
     def _wait_clock_enabled(self) -> bool:
-        """The admission wait clock feeds the claim AND the queue-wait
-        fallback; it runs when either consumer is on."""
+        """The admission wait clock feeds the claim, the queue-wait
+        fallback, AND the turn-release ordering; it runs when any
+        consumer is on."""
         return self.scheduling_enabled and (
-            self.memory_claim > 0 or self.queue_wait_fallback > 0)
+            self.memory_claim > 0 or self.queue_wait_fallback > 0
+            or self.turn_level_admission)
 
     @property
     def measured_kv_enabled(self) -> bool:
@@ -1549,7 +1645,21 @@ class MultiBackendRouter:
             cutoff = max(cutoff, scrape_ts - MEASURED_PENDING_MATERIALIZE_S)
         while dq and dq[0][0] < cutoff:
             dq.popleft()
-        return float(sum(tokens for _, tokens in dq))
+        return float(sum(entry[1] for entry in dq))
+
+    def _measured_pending_drop(self, key: str) -> None:
+        """Drop the pending charge keyed to `key` (a program_id) on
+        whichever backend holds it — called when the keyed turn
+        FINALIZES (fourth audit, defects 1-2: without release-on-
+        finalize, pending is a one-way ratchet that caps system-wide
+        turn throughput at F*capacity per materialize window and holds
+        phantom charges for KV the engine has provably freed; the
+        time-based expiry stays as the backstop for lost finalizes)."""
+        for dq in self._measured_pending.values():
+            for entry in dq:
+                if len(entry) > 2 and entry[2] == key:
+                    dq.remove(entry)
+                    return
 
     def _measured_guard_ceiling(self) -> float:
         """The gauge level above which the overbooking guard re-arms (and
@@ -1585,7 +1695,8 @@ class MultiBackendRouter:
         return MEASURED_MAX_OVERBOOK * backend.cache_config.total_tokens_capacity
 
     def _measured_note_admission(self, backend: BackendState, need: int,
-                                 now: Optional[float] = None) -> None:
+                                 now: Optional[float] = None,
+                                 key: Optional[str] = None) -> None:
         """Record an admission against measured room for the pending
         window. Called on EVERY path that books new KV while the feature
         is on — _resume_program AND the direct new-program assignment
@@ -1602,7 +1713,7 @@ class MultiBackendRouter:
         scrape_ts = metrics.timestamp if metrics is not None else None
         self._measured_pending_sum(backend.url, now, scrape_ts)  # prune
         self._measured_pending.setdefault(
-            backend.url, deque()).append((now, need))
+            backend.url, deque()).append((now, need, key))
 
     def _measured_direct_need(self, backend: BackendState,
                               required: int) -> int:
@@ -1621,6 +1732,12 @@ class MultiBackendRouter:
         starved a 300s-aged waiter once the scrape returned)."""
         cfg = backend.cache_config
         if not self.measured_kv_enabled or cfg is None:
+            return required
+        if self.turn_level_admission:
+            # Turn mode prices every request at its real context estimate
+            # and gates every SUBSEQUENT turn too, so the cold-start blind
+            # spot the floor exists for (a cohort of no-history programs
+            # whose growth lands ungated) does not arise.
             return required
         if self._measured_gate(backend) != "healthy":
             return required
@@ -1693,6 +1810,154 @@ class MultiBackendRouter:
         if base is None or base is latest:
             return False
         return latest.num_preemptions > base.num_preemptions
+
+    # -------------------------------------------------------------------------
+    # Turn-level admission (--turn-level-admission; see the TURN_* constants)
+    # -------------------------------------------------------------------------
+
+    def _turn_room(self, backend: BackendState,
+                   now: Optional[float] = None) -> float:
+        """Admission room in TURN-level mode: measured ceiling minus the
+        engine gauge minus the pending charge — deliberately NO ledger
+        term. In this mode the resident set IS the set of live turns, so
+        the gauge (plus pending covering scrape lag) is the occupancy
+        truth that the debt bound only approximates elsewhere; routing
+        through _measured_room would re-import the between-turns fiction
+        via remaining_capacity(). -inf unless the gate is healthy."""
+        if now is None:
+            now = time.time()
+        if self._measured_gate(backend, now) != "healthy":
+            return float("-inf")
+        cfg = backend.cache_config
+        metrics = backend.latest_metrics
+        capacity = cfg.total_tokens_capacity
+        used = metrics.kv_cache_usage_perc * capacity
+        pending = self._measured_pending_sum(backend.url, now,
+                                             metrics.timestamp)
+        return self.measured_kv_admission * capacity - used - pending
+
+    def _turn_gate_holds(self, backend: BackendState, state: Program,
+                         now: Optional[float] = None) -> bool:
+        """True when an arriving turn must queue instead of being
+        forwarded. Passes (returns False) when: the mode is off; the gate
+        is blind (stale/missing scrape — the pre-turn scheduler's
+        unconditional Step-3 pass is the rollback behavior); a sibling
+        request is decoding (the program's context is already live in the
+        engine, so this request adds only decode growth); the request is
+        tiny (TURN_TINY_FRAC) and the gauge is not at the edge; or the
+        turn's full context fits the measured room."""
+        if not self.turn_level_admission or not self.scheduling_enabled:
+            return False
+        if state.in_flight > 0:
+            return False
+        if now is None:
+            now = time.time()
+        gate = self._measured_gate(backend, now)
+        if gate == "blind":
+            return False
+        if gate == "backlogged":
+            # Before the tiny bypass (fourth audit, defect 4): a
+            # backlogged/storming engine owes prefill its gauge cannot
+            # show — nothing rides into that, however small.
+            return True
+        from ..backend.state import BUFFER_PER_PROGRAM
+        need = state.total_tokens + BUFFER_PER_PROGRAM
+        cfg = backend.cache_config
+        capacity = cfg.total_tokens_capacity
+        if need <= TURN_TINY_FRAC * capacity:
+            # Tiny fast lane, budgeted against its own higher ceiling
+            # (TURN_TINY_MAX_KV, above F): an interactive request must
+            # not queue behind whales at a busy-but-not-critical gauge —
+            # that is the lane's whole purpose — while the pending
+            # charge every pass takes (defect 1 fix) makes a BURST of
+            # tiny requests consume this budget and self-close the lane
+            # (fourth audit, defect 4). The backlogged/storm test above
+            # already keeps the lane shut in a preemption trough.
+            tiny_budget = (TURN_TINY_MAX_KV * capacity
+                           - backend.latest_metrics.kv_cache_usage_perc
+                             * capacity
+                           - self._measured_pending_sum(
+                                 backend.url, now,
+                                 backend.latest_metrics.timestamp))
+            if need <= tiny_budget:
+                return False
+        room = self._turn_room(backend, now)
+        # Fairness (defect 3, mirroring the new-program door): while any
+        # request-ready program is queued, arriving turns join the queue
+        # instead of leapfrogging it — the release pass's ordering is
+        # authoritative. The tiny lane above is the ONE sanctioned
+        # exception.
+        for qpid in self.global_waiting_queue:
+            qs = self.programs.get(qpid)
+            if (qs is not None and qs.state == ProgramState.PAUSED
+                    and qs.status == ProgramStatus.REASONING):
+                return True
+        return room < need
+
+    def _turn_release_pass(self, now: Optional[float] = None) -> None:
+        """Release queued turns, strictly oldest-first (same-window ties:
+        largest context first — see the TURN_* constants). A blocked
+        entry RESERVES its need from its best backend rather than
+        stopping the pass: younger entries may spend only room beyond
+        every older blocked entry's share. Leapfrogging is the v2
+        whale-starvation bug; the reservation keeps its guarantee
+        without holding other backends' idle room hostage (fourth
+        audit, defects 5-6)."""
+        if now is None:
+            now = time.time()
+        from ..backend.state import BUFFER_PER_PROGRAM
+        room: Dict[str, float] = {}
+        for url, b in self.backends.items():
+            if b.healthy:
+                r = self._turn_room(b, now)
+                if r > float("-inf"):
+                    room[url] = r
+        if not room:
+            return
+        entries = []
+        for pid, info in self.global_waiting_queue.items():
+            state = self.programs.get(pid)
+            if state is None or state.state != ProgramState.PAUSED:
+                continue
+            if state.status != ProgramStatus.REASONING:
+                continue  # no pending request: nothing to release
+            start = state.oldest_wait_start()
+            if start is None:
+                start = info.paused_at
+            entries.append((math.floor(start / TURN_WAVE_BUCKET_S),
+                            -state.total_tokens, start, pid, state, info))
+        entries.sort()
+        for _, _, _, pid, state, info in entries:
+            need = state.total_tokens + BUFFER_PER_PROGRAM
+            candidates = sorted(room, key=lambda u: -room[u])
+            if info.tier == "cpu" and info.origin_backend in room:
+                # CPU-tier entries prefer their origin (their offloaded
+                # KV lives there), but affinity is an optimization, not
+                # a correctness constraint: an origin that is blind or
+                # full must not pin the entry (fourth audit, defect 6 —
+                # a CPU-tier head bound to a blind origin stalled every
+                # other backend at 0% usage).
+                candidates.remove(info.origin_backend)
+                candidates.insert(0, info.origin_backend)
+            target = None
+            for url in candidates:
+                if room.get(url, float("-inf")) >= need:
+                    target = url
+                    break
+            if target is None:
+                # RESERVE instead of stalling (fourth audit, defect 5):
+                # earmark the head's need from its best backend so later
+                # (younger) entries can only spend room BEYOND every
+                # older blocked entry's share — no leapfrog, no
+                # starvation, and no idle room held hostage on OTHER
+                # backends. The reservation is per-pass; the head admits
+                # as soon as the engine frees its share.
+                if candidates:
+                    room[candidates[0]] -= need
+                continue
+            room[target] -= need
+            self.global_waiting_queue.pop(pid, None)
+            self._resume_program(state, self.backends[target])
 
     def _measured_room(self, backend: BackendState,
                        now: Optional[float] = None,
@@ -2074,6 +2339,7 @@ class MultiBackendRouter:
             "fallback_admissions": self.fallback_admissions,
             "measured_admissions": self.measured_admissions,
             "aged_resumes": self.aged_resumes,
+            "turn_holds": self.turn_holds,
         }
 
     # -------------------------------------------------------------------------
@@ -2151,8 +2417,13 @@ class MultiBackendRouter:
     def _pause_program(self, program_id: str, state: Program) -> None:
         """Pause a program: remove from active and total, add to global paused pool.
 
-        Only call this for ACTING programs. REASONING programs should be marked instead.
-        Sets backend_url to None and saves origin_backend for resume.
+        Only call this for programs with no live work: ACTING programs
+        (REASONING ones with a request decoding should be marked instead),
+        or — turn-level mode — a between-turns program whose newly arrived
+        request is being held at the turn gate (in_flight and waiters are
+        both 0 there; the arriving request's coroutine parks on the
+        waiting_event this creates). Sets backend_url to None and saves
+        origin_backend for resume.
         """
         if state.in_flight > 0 or state.waiters > 0:
             # Final choke-point guard (victim selection already filters
@@ -2283,7 +2554,10 @@ class MultiBackendRouter:
             if (self._ledger_capacity(backend) < need
                     and self._measured_room(backend, admit_now) >= need):
                 self.measured_admissions += 1
-            self._measured_note_admission(backend, need, admit_now)
+            self._measured_note_admission(
+                backend, need, admit_now,
+                key=(state.program_id if self.turn_level_admission
+                     else None))
 
         # Register with target backend
         backend.register_program(state.program_id, state)
@@ -2437,6 +2711,26 @@ class MultiBackendRouter:
         capacity reaches work this pass already skipped: reconcile iterates
         to a fixed point instead of stranding it until the next event.
         """
+        # Turn-level mode: a single release pass replaces the claim,
+        # fallback, selection, and overbooking-guard machinery below —
+        # those exist to reconcile the booking ledger with reality, and
+        # in this mode the ledger's residents are exactly the live turns
+        # (nothing to reconcile). When every healthy backend's gate is
+        # blind (stale or missing scrape), fall through to the ledger
+        # scheduler: the rollback path, same rule as everywhere else.
+        if self.turn_level_admission:
+            if any(self._measured_gate(b) != "blind"
+                   for b in self.backends.values() if b.healthy):
+                # A claim that started during a blind window must not
+                # survive into turn mode frozen (fourth audit, low
+                # finding H): its fence would corrupt diagnostics and a
+                # later rollback. Turn mode has no claims.
+                if self._claim is not None:
+                    self._end_claim(satisfied=False,
+                                    reason="turn-level mode")
+                self._turn_release_pass()
+                return
+
         # Maintain the growing memory claim first: end/start/re-target, then
         # so the resume pass below can admit the owner (or place small work
         # above the claim) in this same pass.

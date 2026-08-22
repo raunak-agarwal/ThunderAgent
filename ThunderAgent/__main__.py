@@ -93,6 +93,16 @@ def main() -> int:
                              "metrics or an engine queue deeper than the fed-engine "
                              "target (a small standing queue is healthy) "
                              "(default: 0 = off)")
+    parser.add_argument("--turn-level-admission", action="store_true",
+                        help="Admit per TURN, not per resident program: a "
+                             "program books no capacity between turns, and "
+                             "every arriving request must fit its full "
+                             "context under the measured ceiling "
+                             "(--measured-kv-admission, required) before "
+                             "it is forwarded. Queued turns release "
+                             "strictly oldest-first; requests under 0.5%% "
+                             "of capacity bypass the queue. Replaces the "
+                             "claim/fallback/guard machinery while on.")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -125,6 +135,7 @@ def main() -> int:
         memory_claim_victim_grace=args.memory_claim_victim_grace,
         queue_wait_fallback=args.queue_wait_fallback,
         measured_kv_admission=args.measured_kv_admission,
+        turn_level_admission=args.turn_level_admission,
     )
     set_config(config)
     
