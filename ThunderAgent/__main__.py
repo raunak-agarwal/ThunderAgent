@@ -103,6 +103,11 @@ def main() -> int:
                              "strictly oldest-first; requests under 0.5%% "
                              "of capacity bypass the queue. Replaces the "
                              "claim/fallback/guard machinery while on.")
+    parser.add_argument("--turn-decode-allowance", type=int, default=8192,
+                        help="Turn-level mode: tokens charged per live "
+                             "turn on top of its context estimate, "
+                             "covering decode output the account cannot "
+                             "see (default 8192).")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -136,6 +141,7 @@ def main() -> int:
         queue_wait_fallback=args.queue_wait_fallback,
         measured_kv_admission=args.measured_kv_admission,
         turn_level_admission=args.turn_level_admission,
+        turn_decode_allowance=args.turn_decode_allowance,
     )
     set_config(config)
     

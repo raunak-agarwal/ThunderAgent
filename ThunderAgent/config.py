@@ -119,6 +119,7 @@ class Config:
     # must fit its full context under the measured ceiling. Requires
     # measured_kv_admission > 0 to have any effect.
     turn_level_admission: bool = False
+    turn_decode_allowance: int = 8192
 
 
 # Global config instance (set by __main__.py before app starts)

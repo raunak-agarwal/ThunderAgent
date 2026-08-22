@@ -99,6 +99,13 @@ def main() -> int:
                          "oldest-first; requests under 0.5%% of capacity "
                          "bypass the queue. Replaces the claim/fallback/"
                          "guard machinery while on.")
+    ap.add_argument("--turn-decode-allowance", type=int, default=8192,
+                    help="Turn-level mode: tokens charged per live turn "
+                         "on top of its context estimate, covering decode "
+                         "output the account cannot see (default 8192 "
+                         "covers the p95-p99 per-turn completion of the "
+                         "measured workload; clients' max_tokens=32000 "
+                         "would idle the engine).")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
                     help="Auto-release programs idle for this long (0 disables). "
                          "Deliberately ON here (the stock CLI defaults to 0): our "
@@ -151,6 +158,7 @@ def main() -> int:
         queue_wait_fallback=args.queue_wait_fallback,
         measured_kv_admission=args.measured_kv_admission,
         turn_level_admission=args.turn_level_admission,
+        turn_decode_allowance=args.turn_decode_allowance,
     )
     set_config(cfg)
 
@@ -177,6 +185,7 @@ def main() -> int:
         queue_wait_fallback=args.queue_wait_fallback,
         measured_kv_admission=args.measured_kv_admission,
         turn_level_admission=args.turn_level_admission,
+        turn_decode_allowance=args.turn_decode_allowance,
         # router.start() now also fails closed without a capacity reading in
         # tr mode; keep --no-require-capacity working as the escape hatch.
         require_capacity=args.require_capacity,
