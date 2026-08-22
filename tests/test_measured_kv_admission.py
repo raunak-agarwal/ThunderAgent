@@ -28,6 +28,7 @@ from ThunderAgent.backend.state import BUFFER_PER_PROGRAM
 from ThunderAgent.backend.vllm_metrics import VLLMMetrics
 from ThunderAgent.program import ProgramState, ProgramStatus
 from ThunderAgent.scheduler.router import (
+    MEASURED_MAX_OVERBOOK,
     MEASURED_PENDING_WINDOW_S,
     MEASURED_STALE_S,
 )
@@ -141,7 +142,10 @@ def test_measured_admits_past_full_ledger():
 def test_claim_owner_admitted_through_measured_room():
     async def body():
         router = make_router(capacity=10_000, measured_kv_admission=0.85)
-        reasoning_blocker(router)
+        # blocker 6000: ledger remaining 3900 refuses the owner (need 5100)
+        # but leaves debt room 1500+3900=5400 >= 5100 so the debt bound
+        # (audit finding 2) does not bind the single whale admission
+        reasoning_blocker(router, tokens=6_000)
         set_measured(router, kv=0.1)
         owner = add_queued_program(router, "owner", tokens=5_000, waited=60.0)
         await router._reconcile()
@@ -186,8 +190,11 @@ def test_pending_consumes_room():
     async def body():
         router = make_router(capacity=10_000, memory_claim=0.0,
                              measured_kv_admission=0.5)
-        reasoning_blocker(router)
-        set_measured(router, kv=0.0)  # room = 5000
+        # blocker 3600: p0/p1 fit the ledger (remaining 6300), pending is
+        # still recorded for them, and the debt bound leaves p2's eventual
+        # measured admission room (1500 + 1000 = 2500 = exactly its need)
+        reasoning_blocker(router, tokens=3_600)
+        set_measured(router, kv=0.0)  # gauge room = 5000
         p0 = add_queued_program(router, "p0", tokens=2_400, waited=40.0)
         p1 = add_queued_program(router, "p1", tokens=2_400, waited=30.0)
         p2 = add_queued_program(router, "p2", tokens=2_400, waited=20.0)
@@ -268,5 +275,150 @@ def test_overbook_guard_defers_to_fresh_measurement():
         set_measured(router, kv=0.0, age=MEASURED_STALE_S + 5.0)
         await router._reconcile()
         assert victim.state == ProgramState.PAUSED
+        await close(router)
+    run(body())
+
+
+# -----------------------------------------------------------------------------
+# 8. Audit fixes (2026-08-22): debt bound, non-vllm gate, direct-path pending,
+#    prune-at-append, ledger-only demotion sizing
+# -----------------------------------------------------------------------------
+
+def test_debt_bound_stops_regranting_room():
+    """Audit finding 2: the gauge sees only active blocks, so without a
+    debt term the same room is re-granted every pending window forever.
+    Bookings through the measured path must stop at
+    (1 + MEASURED_MAX_OVERBOOK) x capacity however low the gauge reads."""
+    async def body():
+        router = make_router(capacity=10_000, memory_claim=0.0,
+                             measured_kv_admission=0.85)
+        reasoning_blocker(router, tokens=9_900)
+        set_measured(router, kv=0.10)  # gauge stuck low forever
+        backend = router.backends[URL]
+        admitted = 0
+        for i in range(20):
+            p = add_queued_program(router, f"p{i}", tokens=900, waited=30.0)
+            # age every pending entry past the window: the gauge-room term
+            # alone would re-grant the full room each pass
+            dq = router._measured_pending.get(URL)
+            if dq:
+                aged = [(ts - (MEASURED_PENDING_WINDOW_S + 1.0), tok)
+                        for ts, tok in dq]
+                dq.clear()
+                dq.extend(aged)
+            await router._reconcile()
+            if p.state == ProgramState.ACTIVE:
+                admitted += 1
+        overbook = -backend.remaining_capacity()
+        assert overbook <= MEASURED_MAX_OVERBOOK * 10_000 + 1_000, overbook
+        assert admitted < 20  # the debt bound refused the tail
+        # and the remaining room cannot cover another admission
+        assert router._measured_room(backend) < 1_000
+        await close(router)
+    run(body())
+
+
+def test_non_vllm_metrics_client_disables_measured():
+    """Audit findings 1/5: SGLangMetrics has no kv_cache_usage_perc
+    (AttributeError killed every reconcile on an idle sglang backend) and
+    SkyRL's is 0-100 scale. Non-vllm clients must read -inf, never raise."""
+    async def body():
+        router = make_router(capacity=10_000, memory_claim=0.0,
+                             measured_kv_admission=0.85)
+        reasoning_blocker(router)
+        set_measured(router, kv=0.0)
+        backend = router.backends[URL]
+
+        class SGLangShapedMetrics:
+            token_usage = 0.05
+            num_used_tokens = 500
+            timestamp = time.time()
+
+        class FakeClient:
+            cache_config = backend.metrics_client.cache_config
+            latest_metrics = SGLangShapedMetrics()
+            healthy = True
+            is_monitoring = True
+
+        backend.metrics_client = FakeClient()
+        p = add_queued_program(router, "p", tokens=1_000, waited=30.0)
+        # must not raise, must not admit through measured
+        assert router._measured_room(backend) == float("-inf")
+        await router._reconcile()
+        assert p.state == ProgramState.PAUSED
+        assert router.measured_admissions == 0
+        await close(router)
+    run(body())
+
+
+def test_direct_new_program_admission_records_pending():
+    """Audit finding 4: the direct new-program assignment books KV the
+    scrape cannot see yet; skipping pending let measured room double-grant
+    inside one scrape window."""
+    async def body():
+        router = make_router(capacity=10_000, memory_claim=0.0,
+                             measured_kv_admission=0.85)
+        set_measured(router, kv=0.0)
+        state = router.get_or_create_program("newp")
+        state.total_tokens = 2_600
+        ok = router._select_backend_for_new_program(2_600, state)
+        assert ok == URL
+        backend = router.backends[URL]
+        state.backend_url = ok
+        backend.register_program("newp", state)
+        router._measured_note_admission(
+            backend, 2_600 + BUFFER_PER_PROGRAM)
+        room = router._measured_room(backend)
+        assert room <= 0.85 * 10_000 - 2_700 + 1, room
+        await close(router)
+    run(body())
+
+
+def test_pending_pruned_at_append_behind_closed_gate():
+    """Audit finding 6: a backend whose gate stays closed (engine backlog)
+    never reaches the lazy pruner; append-time pruning must bound it."""
+    async def body():
+        router = make_router(capacity=10_000, memory_claim=0.0,
+                             measured_kv_admission=0.85)
+        set_measured(router, kv=0.0, waiting=5)  # gate closed
+        backend = router.backends[URL]
+        dq_seed = [(time.time() - (MEASURED_PENDING_WINDOW_S + 100.0), 100)
+                   for _ in range(50)]
+        from collections import deque as _dq
+        router._measured_pending[URL] = _dq(dq_seed)
+        router._measured_note_admission(backend, 200)
+        assert len(router._measured_pending[URL]) == 1  # 50 stale pruned
+        await close(router)
+    run(body())
+
+
+def test_demote_to_fit_sizes_against_ledger_not_measured():
+    """Audit finding 3: demotions move the ledger, never the measured term
+    of the max. The swap preflight must refuse (demoting nobody) when the
+    ledger cannot reach required, however wide the measured room reads."""
+    async def body():
+        router = make_router(capacity=10_000, memory_claim=0.0,
+                             measured_kv_admission=0.85,
+                             victim_policy="idleness")
+        # ledger deeply negative: resident REASONING 9900 + idle ACTING
+        # victims; measured wide open
+        reasoning_blocker(router, tokens=9_900)
+        v1 = add_program(router, "v1", tokens=300,
+                         status=ProgramStatus.ACTING, backend_url=URL,
+                         acting_age=500.0)
+        v2 = add_program(router, "v2", tokens=300,
+                         status=ProgramStatus.ACTING, backend_url=URL,
+                         acting_age=500.0)
+        set_measured(router, kv=0.0)
+        candidate = router.get_or_create_program("cand")
+        candidate.total_tokens = 8_000
+        candidate.status = ProgramStatus.REASONING
+        target = router._demote_to_fit(
+            candidate, 8_100, time.time(), [router.backends[URL]])
+        # required 8100 is unreachable in ledger units (ledger is negative,
+        # reclaim ~700): must return None AND pause nobody
+        assert target is None
+        assert v1.state == ProgramState.ACTIVE
+        assert v2.state == ProgramState.ACTIVE
         await close(router)
     run(body())

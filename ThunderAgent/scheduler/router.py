@@ -46,6 +46,17 @@ FALLBACK_BURST_INTERVAL_S = 1.0
 MEASURED_STALE_S = 15.0
 MEASURED_PENDING_WINDOW_S = 15.0
 
+# Ceiling on LEDGER overbooking through the measured path, as a fraction
+# of capacity above 1.0. The measured gauge only sees active-request
+# blocks, so it bounds nothing about the resident set: without this term
+# the room re-granted every pending-window handed out unbounded bookings
+# (audit 2026-08-22 finding 2: 7.2x capacity booked in 10 passes at a
+# steady low gauge; live measured85-mc20 run: booked drifted 1.02 -> 1.09
+# in ~15 min), repaid as one mass pause wave when the guard re-armed.
+# 0.15 of a 2.04M-token backend is ~300k — a few whale programs of
+# slack, and the largest single wave the re-armed guard can owe.
+MEASURED_MAX_OVERBOOK = 0.15
+
 
 @dataclass
 class PausedInfo:
@@ -995,6 +1006,9 @@ class MultiBackendRouter:
                 state.backend_url = backend_url
                 backend = self.backends[backend_url]
                 backend.register_program(program_id, state)
+                from ..backend.state import BUFFER_PER_PROGRAM
+                self._measured_note_admission(
+                    backend, state.total_tokens + BUFFER_PER_PROGRAM)
                 logger.debug(f"Assigned new program {program_id} to {backend_url}")
                 state.status = ProgramStatus.REASONING
                 state.acting_since = None
@@ -1393,6 +1407,24 @@ class MultiBackendRouter:
             dq.popleft()
         return float(sum(tokens for _, tokens in dq))
 
+    def _measured_note_admission(self, backend: BackendState, need: int,
+                                 now: Optional[float] = None) -> None:
+        """Record an admission against measured room for the pending
+        window. Called on EVERY path that books new KV while the feature
+        is on — _resume_program AND the direct new-program assignment
+        (audit finding 4: unpended direct admissions let measured room
+        double-grant inside one scrape window). Prunes expired entries at
+        append time (audit finding 6: a backend whose gate stayed closed —
+        engine backlog — never reached the lazy pruner in
+        _measured_pending_sum and grew one tuple per admission forever)."""
+        if not self.measured_kv_enabled:
+            return
+        if now is None:
+            now = time.time()
+        self._measured_pending_sum(backend.url, now)  # prune in place
+        self._measured_pending.setdefault(
+            backend.url, deque()).append((now, need))
+
     def _measured_room(self, backend: BackendState,
                        now: Optional[float] = None) -> float:
         """Admission room by ENGINE truth: measured_kv_admission x capacity
@@ -1403,6 +1435,15 @@ class MultiBackendRouter:
         take measured-path admissions on top (its scrape already lags the
         prefills it owes)."""
         if not self.measured_kv_enabled:
+            return float("-inf")
+        # vLLM-only for now (audit findings 1 and 5): SGLangMetrics has no
+        # kv_cache_usage_perc at all (AttributeError killed every reconcile
+        # pass on an IDLE sglang backend — the waiting>0 gate saved busy
+        # ones), and SkyRL's field is 0-100 where vLLM's is 0-1 (a 100x
+        # phantom usage: fail-safe, but a silent no-op). Other engines get
+        # the pure-ledger scheduler until their clients grow a normalized
+        # reading.
+        if not isinstance(backend.metrics_client, VLLMMetricsClient):
             return float("-inf")
         cfg = backend.cache_config
         metrics = backend.latest_metrics
@@ -1417,7 +1458,16 @@ class MultiBackendRouter:
         capacity = cfg.total_tokens_capacity
         used = metrics.kv_cache_usage_perc * capacity
         pending = self._measured_pending_sum(backend.url, now)
-        return self.measured_kv_admission * capacity - used - pending
+        gauge_room = self.measured_kv_admission * capacity - used - pending
+        # Debt bound (audit finding 2): the gauge cannot vouch for bookings
+        # it cannot see, so measured admissions also stop once the ledger
+        # is MEASURED_MAX_OVERBOOK past capacity. remaining_capacity() < 0
+        # IS the overbook; this term caps it, bounds the guard-bypass debt,
+        # and keeps the downstream real-unit arithmetic (demote-to-admit
+        # sizing, non-owner fence terms) within one wave of sanity.
+        debt_room = (MEASURED_MAX_OVERBOOK * capacity
+                     + backend.remaining_capacity())
+        return min(gauge_room, debt_room)
 
     def _protected_tokens(self, need: int, wait_s: float) -> int:
         """The claim fence for a wait of `wait_s` seconds.
@@ -1963,8 +2013,7 @@ class MultiBackendRouter:
             if (self._ledger_capacity(backend) < need
                     and self._measured_room(backend, admit_now) >= need):
                 self.measured_admissions += 1
-            self._measured_pending.setdefault(
-                backend.url, deque()).append((admit_now, need))
+            self._measured_note_admission(backend, need, admit_now)
 
         # Register with target backend
         backend.register_program(state.program_id, state)
@@ -2258,7 +2307,8 @@ class MultiBackendRouter:
         return max(ledger, self._measured_room(backend))
 
     def _placement_capacity(self, backend: BackendState,
-                            program_id: Optional[str] = None) -> float:
+                            program_id: Optional[str] = None,
+                            ledger_only: bool = False) -> float:
         """Resume-side capacity of `backend` as placement must see it for a
         candidate, claim-adjusted. With no active claim, or on any backend
         other than the claim's target, this is exactly _resume_capacity —
@@ -2277,7 +2327,16 @@ class MultiBackendRouter:
           non-owners; other replicas and --queue-wait-fallback are the
           relief valves.
         """
-        capacity = self._resume_capacity(backend)
+        # ledger_only: the view for demotion sizing (_demote_to_fit).
+        # Demotions move the LEDGER, never the measured term of the max —
+        # audit 2026-08-22 (finding 3): with the maxed reading, the swap
+        # preflight credited reclaim against a measured number the
+        # demotions could not raise, paused every victim, and still failed
+        # to place ("we never demote without placing" broken). When
+        # measured room already fits the candidate, direct placement has
+        # taken it before any swap is consulted.
+        capacity = (self._ledger_capacity(backend) if ledger_only
+                    else self._resume_capacity(backend))
         snap = self._claim_snapshot()
         if snap is None or backend.url != snap.claim.backend_url:
             return capacity
@@ -2453,13 +2512,18 @@ class MultiBackendRouter:
                              >= claim_snap.need)):
                     self.global_waiting_queue.pop(owner.program_id, None)
                     self._resume_program(owner, target_backend=target)
+                    # Ledger/measured clause only when the feature is on:
+                    # with the flag off this log line must match the parent
+                    # commit byte for byte (audit finding 8, cosmetic).
+                    measured_note = (
+                        f", real free {target.remaining_capacity():.0f}, "
+                        f"measured room {self._measured_room(target, now):.0f}"
+                        if self.measured_kv_enabled else "")
                     logger.info(
                         f"Memory claim satisfied: program {owner.program_id} "
                         f"admitted to {target.url} after waiting "
                         f"{claim_snap.wait_s:.2f}s (need={claim_snap.need}, "
-                        f"protected was {claim_snap.protected}, real free "
-                        f"{target.remaining_capacity():.0f}, measured room "
-                        f"{self._measured_room(target, now):.0f})")
+                        f"protected was {claim_snap.protected}{measured_note})")
 
             paused_programs = self._get_paused_programs_sorted(ascending=True)
             if not paused_programs:
@@ -2796,11 +2860,14 @@ class MultiBackendRouter:
         snap = self._claim_snapshot(now)
 
         def _capacity(b: BackendState) -> float:
-            # Claim-adjusted view of what the candidate may use (identical
-            # to _resume_capacity with no active claim). The claim owner on
-            # its own target sees REAL free capacity, so its reclaim must
-            # be counted in the same real units below.
-            return self._placement_capacity(b, candidate.program_id)
+            # Claim-adjusted LEDGER view of what the candidate may use.
+            # Never the measured-maxed reading: demotions raise only the
+            # ledger term, so sizing the swap against measured room pauses
+            # victims that cannot make the number move (audit finding 3).
+            # The claim owner on its own target sees REAL free capacity,
+            # so its reclaim must be counted in the same real units below.
+            return self._placement_capacity(b, candidate.program_id,
+                                            ledger_only=True)
 
         for backend in sorted(backends, key=_capacity, reverse=True):
             victims = [
