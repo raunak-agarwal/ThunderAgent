@@ -32,6 +32,13 @@ logger = logging.getLogger(__name__)
 # now, not a tunable.
 CLAIM_FLOOR_MAX_FRAC = 0.9
 
+# Queue-wait fallback throttle: at most this many fallback admissions per
+# reconcile pass, so a deep pile of overdue waiters reaches the engine as a
+# paced trickle instead of one slam (each admission re-prefills up to a full
+# context; vLLM absorbs a couple at a time gracefully, kv 0.99 + a dozen at
+# once forces preemption bursts). Internal, deliberately not a flag.
+FALLBACK_ADMISSIONS_PER_PASS = 2
+
 
 @dataclass
 class PausedInfo:
@@ -122,6 +129,7 @@ class MultiBackendRouter:
         memory_claim: float = 5.0,
         memory_claim_halflife: float = 5.0,
         memory_claim_victim_grace: float = 0.0,
+        queue_wait_fallback: float = 0.0,
     ) -> None:
         if victim_policy not in ("size", "idleness"):
             raise ValueError(f"victim_policy must be 'size' or 'idleness', got {victim_policy!r}")
@@ -140,6 +148,11 @@ class MultiBackendRouter:
             raise ValueError(
                 f"memory_claim_victim_grace must be finite and >= 0, "
                 f"got {memory_claim_victim_grace!r}")
+        if not (queue_wait_fallback >= 0.0
+                and math.isfinite(queue_wait_fallback)):
+            raise ValueError(
+                f"queue_wait_fallback must be finite and >= 0, "
+                f"got {queue_wait_fallback!r}")
         # "size": smallest-context-first (ThunderAgent paper). "idleness":
         # MORI-style — pause the most idle, resume the least idle, with
         # context size as tie-break.
@@ -236,6 +249,23 @@ class MultiBackendRouter:
         # thrash guard (_pause_until_safe) is untouched.
         # 0 (default) = no grace (previous behavior).
         self.memory_claim_victim_grace = memory_claim_victim_grace
+        # Queue-wait fallback (--queue-wait-fallback): a hard ceiling on
+        # router-side queueing. Any request-ready queued program that has
+        # waited longer than this many seconds is admitted under the
+        # DECAYED ledger — the plain greedy (v2) admission rule — bypassing
+        # the claim floor and the claim owner's strict real-free test.
+        # Rationale (grace3 run, 2026-08-21): the strict-real claim path
+        # wedged with the GPU 40% empty — the REAL ledger booked
+        # grace-protected long-idlers at full weight for KV the engine had
+        # already offloaded, so owners waited 150-230s against books that
+        # said full while the silicon sat empty. The decayed reading is
+        # exactly the signal that discounts those idle holds. Throttled to
+        # FALLBACK_ADMISSIONS_PER_PASS per pass; an admitted owner's claim
+        # ends satisfied (in _resume_program). This generalizes the 1800s
+        # force-resume in _wait_for_resume, which remains as the ultimate
+        # capacity-blind backstop. 0 (default) = off.
+        self.queue_wait_fallback = queue_wait_fallback
+        self.fallback_admissions: int = 0
         self._claim: Optional[MemoryClaim] = None
         # Observability counters (spec: claims started / satisfied / total
         # seconds a claim was active). claims_active_seconds accumulates
@@ -1639,6 +1669,7 @@ class MultiBackendRouter:
             "claims_started": self.claims_started,
             "claims_satisfied": self.claims_satisfied,
             "claims_active_seconds": round(active_seconds, 3),
+            "fallback_admissions": self.fallback_admissions,
         }
 
     # -------------------------------------------------------------------------
@@ -2112,6 +2143,64 @@ class MultiBackendRouter:
     def _healthy_backends(self) -> List[BackendState]:
         return [b for b in self.backends.values() if b.healthy and b.cache_config]
 
+    def _fallback_admissions_pass(self, now: float) -> None:
+        """Queue-wait fallback (--queue-wait-fallback): admit request-ready
+        programs whose queue wait exceeds the threshold under the DECAYED
+        ledger — v2's admission rule — bypassing the claim floor and the
+        claim owner's strict real-free test, longest wait first, at most
+        FALLBACK_ADMISSIONS_PER_PASS per pass.
+
+        The decayed reading is still respected: a backend whose decayed
+        free capacity cannot hold the candidate admits nobody through here
+        (that engine is genuinely busy, and slamming it would only convert
+        router queueing into engine preemption). A CPU-tier candidate
+        prefers its origin when the origin fits — its KV is in that node's
+        DRAM, and 98% of reloaded tokens come from cache — but unlike the
+        normal CPU pass it falls through to any fitting backend rather
+        than stay wedged: past the deadline, placement beats affinity.
+        Caller holds pause_resume_lock (called from _greedy_resume only).
+        """
+        from ..backend.state import BUFFER_PER_PROGRAM
+
+        overdue = sorted(
+            (s for pid, s in self.programs.items()
+             if pid in self.global_waiting_queue
+             and s.state == ProgramState.PAUSED
+             and s.status == ProgramStatus.REASONING
+             and s.wait_starts
+             and s.wait_seconds(now) > self.queue_wait_fallback),
+            key=lambda s: s.oldest_wait_start())
+        admitted = 0
+        for state in overdue:
+            if admitted >= FALLBACK_ADMISSIONS_PER_PASS:
+                break
+            need = state.total_tokens + BUFFER_PER_PROGRAM
+            fitting = [b for b in self._healthy_backends()
+                       if b.cache_config.total_tokens_capacity >= need
+                       and self._resume_capacity(b) >= need]
+            if not fitting:
+                continue
+            target = None
+            info = self.global_waiting_queue.get(state.program_id)
+            if info is not None and info.tier == "cpu" and info.origin_backend:
+                origin = self.backends.get(info.origin_backend)
+                if origin is not None and origin in fitting:
+                    target = origin
+            if target is None:
+                target = max(fitting, key=self._resume_capacity)
+            wait_s = state.wait_seconds(now)
+            decayed_free = self._resume_capacity(target)
+            self.global_waiting_queue.pop(state.program_id, None)
+            self._resume_program(state, target_backend=target)
+            self.fallback_admissions += 1
+            admitted += 1
+            logger.warning(
+                f"Queue-wait fallback admitted program {state.program_id} "
+                f"to {target.url} after {wait_s:.1f}s queued (need={need}, "
+                f"decayed free was {decayed_free:.0f}, real free now "
+                f"{target.remaining_capacity():.0f}; claim floor and "
+                f"strict-real test bypassed)")
+
     async def _greedy_resume(self):
         """Promote request-ready paused programs, one at a time in priority order.
 
@@ -2184,6 +2273,11 @@ class MultiBackendRouter:
                         f"admitted to {target.url} after waiting "
                         f"{claim_snap.wait_s:.2f}s (need={claim_snap.need}, "
                         f"protected was {claim_snap.protected})")
+
+            # Queue-wait fallback: overdue waiters jump every gate except
+            # the decayed ledger itself (see the constructor comment).
+            if self.queue_wait_fallback > 0:
+                self._fallback_admissions_pass(now)
 
             paused_programs = self._get_paused_programs_sorted(ascending=True)
             if not paused_programs:

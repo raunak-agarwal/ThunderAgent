@@ -69,6 +69,16 @@ def main() -> int:
                          "owner (its next request is typically ~0.2s away; evicting "
                          "it creates the next queued claimant). Genuinely-away "
                          "programs stay evictable (default: 0 = no grace)")
+    ap.add_argument("--queue-wait-fallback", type=float, default=0.0,
+                    help="Hard ceiling in seconds on router-side queueing: a "
+                         "request-ready program waiting longer than this is "
+                         "admitted under the DECAYED capacity reading (the plain "
+                         "greedy rule), bypassing the claim floor and the owner's "
+                         "strict real-free test, throttled to ~2 admissions per "
+                         "reconcile pass. Worst-case TTFT ~= this + a few seconds "
+                         "whenever queues are deep — that is the flag working. "
+                         "(default: 0 = off; the 1800s force-resume backstop "
+                         "always remains)")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
                     help="Auto-release programs idle for this long (0 disables). "
                          "Deliberately ON here (the stock CLI defaults to 0): our "
@@ -118,6 +128,7 @@ def main() -> int:
         memory_claim=args.memory_claim,
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_victim_grace=args.memory_claim_victim_grace,
+        queue_wait_fallback=args.queue_wait_fallback,
     )
     set_config(cfg)
 
@@ -141,6 +152,7 @@ def main() -> int:
         memory_claim=args.memory_claim,
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_victim_grace=args.memory_claim_victim_grace,
+        queue_wait_fallback=args.queue_wait_fallback,
         # router.start() now also fails closed without a capacity reading in
         # tr mode; keep --no-require-capacity working as the escape hatch.
         require_capacity=args.require_capacity,

@@ -97,6 +97,15 @@ class Config:
     # evictable; the negative-capacity thrash guard is unaffected.
     # Must be finite and >= 0; 0 = no grace (previous behavior).
     memory_claim_victim_grace: float = 0.0
+    # Queue-wait fallback (seconds): a hard ceiling on router-side
+    # queueing. Any request-ready queued program that has waited longer
+    # than this is admitted under the DECAYED capacity reading (the plain
+    # greedy admission rule), bypassing the claim floor and the owner's
+    # strict real-free test — throttled to ~2 admissions per reconcile
+    # pass so a pile-up cannot slam the engine at once. Generalizes the
+    # 1800s force-resume, which remains as the capacity-blind backstop.
+    # Must be finite and >= 0; 0 (default) = off.
+    queue_wait_fallback: float = 0.0
 
 
 # Global config instance (set by __main__.py before app starts)

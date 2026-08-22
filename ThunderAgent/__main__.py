@@ -75,6 +75,14 @@ def main() -> int:
                              "moments away; evicting it creates the next queued "
                              "claimant). Genuinely-away programs stay evictable "
                              "(default: 0 = no grace)")
+    parser.add_argument("--queue-wait-fallback", type=float, default=0.0,
+                        help="Hard ceiling in seconds on router-side queueing: a "
+                             "request-ready program waiting longer than this is "
+                             "admitted under the DECAYED capacity reading (plain "
+                             "greedy rule), bypassing the claim floor and the "
+                             "owner's strict real-free test, throttled to ~2 "
+                             "admissions per pass (default: 0 = off; the 1800s "
+                             "force-resume backstop always remains)")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "
                              "activity, for clients that never call /programs/release. "
@@ -105,6 +113,7 @@ def main() -> int:
         memory_claim=args.memory_claim,
         memory_claim_halflife=args.memory_claim_halflife,
         memory_claim_victim_grace=args.memory_claim_victim_grace,
+        queue_wait_fallback=args.queue_wait_fallback,
     )
     set_config(config)
     
