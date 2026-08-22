@@ -86,8 +86,9 @@ def main() -> int:
                          "— the booking ledgers count offloaded/reclaimable KV "
                          "as resident and can read full while the engine runs "
                          "60-85% (2026-08-22 C48 run: booked 0.99, kv 0.57). "
-                         "Disables itself on stale metrics or a non-empty engine "
-                         "queue (default: 0 = off)")
+                         "Disables itself on stale metrics or an engine queue "
+                         "deeper than the fed-engine target; a small standing "
+                         "queue is healthy (default: 0 = off)")
     ap.add_argument("--program-lease-seconds", type=float, default=1800.0,
                     help="Auto-release programs idle for this long (0 disables). "
                          "Deliberately ON here (the stock CLI defaults to 0): our "

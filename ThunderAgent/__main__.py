@@ -90,7 +90,8 @@ def main() -> int:
                              "of capacity — the booking ledgers count offloaded/"
                              "reclaimable KV as resident and can read full while "
                              "the engine runs 60-85%. Disables itself on stale "
-                             "metrics or a non-empty engine queue "
+                             "metrics or an engine queue deeper than the fed-engine "
+                             "target (a small standing queue is healthy) "
                              "(default: 0 = off)")
     parser.add_argument("--program-lease-seconds", type=float, default=0.0,
                         help="Auto-release programs after this many seconds without "

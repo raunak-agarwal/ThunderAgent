@@ -65,9 +65,59 @@ MEASURED_PENDING_MATERIALIZE_S = 15.0
 # (audit 2026-08-22 finding 2: 7.2x capacity booked in 10 passes at a
 # steady low gauge; live measured85-mc20 run: booked drifted 1.02 -> 1.09
 # in ~15 min), repaid as one mass pause wave when the guard re-armed.
-# 0.15 of a 2.04M-token backend is ~300k — a few whale programs of
-# slack, and the largest single wave the re-armed guard can owe.
-MEASURED_MAX_OVERBOOK = 0.15
+# The base MUST be the REAL ledger: a bound has to be monotone in the
+# resident set, and a decayed base is not — a between-turn ACTING
+# resident melts back toward zero weight, the ledger "repays" its own
+# debt with nothing released, and the next pending window re-grants a
+# full capacity (second governor audit 2026-08-22: 6.5x capacity booked
+# in 9 cycles at a steady low gauge, repaid as a 49-program eviction
+# wave — finding 2 reinstated verbatim).
+# 0.30, not 0.15: under time-slicing the real ledger is STRUCTURALLY
+# 1.05-1.15x — between-turn residents stay booked while the engine has
+# already reclaimed their blocks into prefix/LMCache — so a 0.15 band
+# left ~1% of capacity of admission room: the measured door choked, the
+# ungoverned 45s fallback became the primary door, and the engine idled
+# at kv 0.44-0.71 with 30+ programs queued in 45-300s tolls (live
+# governor run 2026-08-22 15:39-16:35, real booked 1.07-1.14x
+# throughout). 0.30 of a 2.04M-token backend is ~610k: the structural
+# overbook plus a few whale programs of admission slack, and the
+# largest single wave the re-armed guard can owe.
+MEASURED_MAX_OVERBOOK = 0.30
+
+# A small standing engine queue is HEALTHY, not backlogged. vLLM starts a
+# queued prefill the instant blocks free, so holding a few requests at the
+# engine keeps it fed across scheduler ticks; requiring waiting == 0 made
+# every door slam shut on a single queued turn (live governor run
+# 2026-08-22 15:39-16:35: the gauge idled at 0.44-0.71 between turn waves
+# while 30+ programs queued behind 45-300s claim/fallback tolls). Above
+# this depth the engine owes more prefill than its gauge can show — stop
+# admitting. The waiting requests themselves are cheap on-GPU commitments:
+# a re-entering turn prefills mostly from prefix/LMCache blocks (96% hit
+# on the live runs), so 3 queued turns stage ~10-15k new tokens, not 3
+# full contexts. STORM-GUARDED (second governor audit, defect 5): a vLLM
+# preemption FREES the victim's blocks — the gauge DROPS — while parking
+# its request in waiting with a full re-prefill owed that neither the
+# gauge nor pending covers, so the trough a storm creates must not read
+# as room. While the preemption counter advanced between the two most
+# recent scrapes, ANY waiting > 0 is backlogged.
+MEASURED_TARGET_WAITING = 3
+
+# Floor on the measured-path price of a DIRECT (new-program) admission,
+# as a fraction of engine capacity. A program with no history books
+# total_tokens=0 + BUFFER_PER_PROGRAM = ~100 tokens, so the direct door's
+# room check and pending charge were vacuous at cohort scale: 48 arrivals
+# priced at 100 tokens each sailed through 2.03M of measured room in
+# under a minute (live governor run 2026-08-22 15:39-15:44: gauge pinned
+# 0.99, 631 engine preemptions of pure in-flight thrash, and the queue
+# that storm built paid 45-300s tolls for the next half hour). The floor
+# prices what an agent BECOMES — a mature DeepSWE context, ~3% of a
+# 2.04M engine = ~61k — so a cold start self-throttles at ~F/frac (~28)
+# programs per pending window and the rest follow in seconds as first
+# turns complete. A production trickle (even a burst of ~25 unknown
+# programs inside one scrape window) never reaches the floor's bite.
+# Ledger-side checks keep the raw need: blind mode stays the rollback
+# scheduler.
+MEASURED_NEW_PROGRAM_FLOOR_FRAC = 0.03
 
 # Extra measured headroom the claim OWNER may use above the general
 # ceiling (a single bounded slam for the longest waiter; bulk admissions
@@ -778,7 +828,9 @@ class MultiBackendRouter:
                 if gate == "backlogged":
                     continue
                 if (gate == "healthy"
-                        and self._measured_room(backend) < required_capacity):
+                        and self._measured_room(backend)
+                            < self._measured_direct_need(
+                                backend, required_capacity)):
                     continue
             if (claim_snap is not None
                     and backend.url == claim_snap.claim.backend_url
@@ -1081,8 +1133,18 @@ class MultiBackendRouter:
                 backend = self.backends[backend_url]
                 backend.register_program(program_id, state)
                 from ..backend.state import BUFFER_PER_PROGRAM
-                self._measured_note_admission(
-                    backend, state.total_tokens + BUFFER_PER_PROGRAM)
+                raw_need = state.total_tokens + BUFFER_PER_PROGRAM
+                claim_snap = self._claim_snapshot()
+                if (claim_snap is not None
+                        and claim_snap.claim.program_id == program_id):
+                    # owner exemption mirrors the door's is_owner
+                    # carve-out: the check never priced the floor for
+                    # the owner, so the charge must not either
+                    admit_need = raw_need
+                else:
+                    admit_need = self._measured_direct_need(backend,
+                                                            raw_need)
+                self._measured_note_admission(backend, admit_need)
                 logger.debug(f"Assigned new program {program_id} to {backend_url}")
                 state.status = ProgramStatus.REASONING
                 state.acting_since = None
@@ -1542,14 +1604,40 @@ class MultiBackendRouter:
         self._measured_pending.setdefault(
             backend.url, deque()).append((now, need))
 
+    def _measured_direct_need(self, backend: BackendState,
+                              required: int) -> int:
+        """Measured-path price of a DIRECT (new-program) admission:
+        at least MEASURED_NEW_PROGRAM_FLOOR_FRAC of engine capacity
+        (see the constant's comment — a no-history program's raw need
+        is ~BUFFER_PER_PROGRAM, which made the direct door's room check
+        and pending charge vacuous at cohort scale). Used by BOTH the
+        direct door's room comparison and the direct branch's
+        _measured_note_admission so the check and the charge agree.
+        Returns the raw need unless the gate is HEALTHY: on any other
+        gate the direct door never priced the floor (blind is the
+        pure-ledger rollback path), so the charge must not book its
+        fiction either (second governor audit, defect 4: blind-path
+        floor charges booked 75% of capacity in phantom pending and
+        starved a 300s-aged waiter once the scrape returned)."""
+        cfg = backend.cache_config
+        if not self.measured_kv_enabled or cfg is None:
+            return required
+        if self._measured_gate(backend) != "healthy":
+            return required
+        return max(required, int(MEASURED_NEW_PROGRAM_FLOOR_FRAC
+                                 * cfg.total_tokens_capacity))
+
     def _measured_gate(self, backend: BackendState,
                        now: Optional[float] = None) -> str:
         """State of the engine-truth gate for `backend`:
         - 'healthy': fresh scrape, no engine backlog — measured room is
           authoritative for non-owner admissions (the GOVERNOR).
-        - 'backlogged': fresh scrape shows queued engine requests — the
-          engine already owes prefills its gauge cannot show; no
-          non-owner admission at all until the queue clears.
+        - 'backlogged': fresh scrape shows more than
+          MEASURED_TARGET_WAITING queued engine requests — the engine
+          already owes more prefill than its gauge can show; no
+          non-owner admission until the queue drains to the target
+          (a SMALL standing queue is healthy: it keeps the engine fed
+          across scheduler ticks and vLLM times the prefill starts).
         - 'blind': feature off, unsupported client, or missing/stale
           scrape — the pure-ledger scheduler (pre-measured behavior).
 
@@ -1572,9 +1660,39 @@ class MultiBackendRouter:
             now = time.time()
         if now - metrics.timestamp > MEASURED_STALE_S:
             return "blind"
-        if metrics.num_requests_waiting > 0:
+        if metrics.num_requests_waiting > MEASURED_TARGET_WAITING:
+            return "backlogged"
+        if (metrics.num_requests_waiting > 0
+                and self._preempt_advanced(backend)):
+            # A preemption trough is not room (see MEASURED_TARGET_WAITING)
             return "backlogged"
         return "healthy"
+
+    def _preempt_advanced(self, backend: BackendState) -> bool:
+        """True when the engine preempted within the last MEASURED_STALE_S
+        of scrape history — the storm signal that disqualifies a small
+        waiting queue from reading healthy (second governor audit,
+        defect 5: the blocks a preemption frees are owed back to the
+        parked request's re-prefill, which neither the gauge nor pending
+        covers). A WINDOW, not just the newest scrape pair: when a burst
+        ends, the counter stops advancing while the owed re-prefill is
+        still parked in waiting — the trough right after a burst is the
+        most dangerous instant to admit, so small-waiting stays
+        backlogged for a cool-down after the last observed preemption.
+        A counter reset (engine restart) reads not-advanced."""
+        hist = getattr(backend.metrics_client, "metrics_history", None)
+        if not hist or len(hist) < 2:
+            return False
+        latest = hist[-1]
+        horizon = latest.timestamp - MEASURED_STALE_S
+        base = None
+        for m in reversed(hist):
+            if m.timestamp < horizon:
+                break
+            base = m
+        if base is None or base is latest:
+            return False
+        return latest.num_preemptions > base.num_preemptions
 
     def _measured_room(self, backend: BackendState,
                        now: Optional[float] = None,
@@ -1604,10 +1722,14 @@ class MultiBackendRouter:
         gauge_room = ceiling * capacity - used - pending
         # Debt bound (audit finding 2): the gauge cannot vouch for bookings
         # it cannot see, so measured admissions also stop once the ledger
-        # is MEASURED_MAX_OVERBOOK past capacity. remaining_capacity() < 0
-        # IS the overbook; this term caps it, bounds the guard-bypass debt,
-        # and keeps the downstream real-unit arithmetic (demote-to-admit
-        # sizing, non-owner fence terms) within one wave of sanity.
+        # is MEASURED_MAX_OVERBOOK past capacity. The base is the REAL
+        # ledger and must stay so — see the constant's comment: a decayed
+        # base is non-monotone in the resident set and un-bounds
+        # cumulative booking (second governor audit 2026-08-22, defects
+        # 1-3). remaining_capacity() < 0 IS the overbook; this term caps
+        # it, bounds the guard-bypass debt, and keeps the downstream
+        # real-unit arithmetic (demote-to-admit sizing, non-owner fence
+        # terms) within one wave of sanity.
         if max_overbook is None:
             max_overbook = MEASURED_MAX_OVERBOOK
         debt_room = max_overbook * capacity + backend.remaining_capacity()

@@ -31,6 +31,7 @@ from ThunderAgent.scheduler.router import (
     MEASURED_MAX_OVERBOOK,
     MEASURED_PENDING_WINDOW_S,
     MEASURED_STALE_S,
+    MEASURED_TARGET_WAITING,
 )
 
 
@@ -172,7 +173,10 @@ def test_gates_hold_admissions():
             if gate == "stale":
                 set_measured(router, kv=0.1, age=MEASURED_STALE_S + 5.0)
             elif gate == "backlog":
-                set_measured(router, kv=0.1, waiting=1)
+                # a queue deeper than the fed-engine target; a SMALL
+                # standing queue (<= MEASURED_TARGET_WAITING) is healthy
+                set_measured(router, kv=0.1,
+                             waiting=MEASURED_TARGET_WAITING + 1)
             p = add_queued_program(router, "p", tokens=1_000, waited=30.0)
             await router._reconcile()
             assert p.state == ProgramState.PAUSED, gate
@@ -481,18 +485,18 @@ def test_guard_pauses_only_down_to_debt_allowance():
         router = make_router(capacity=10_000, memory_claim=0.0,
                              measured_kv_admission=0.85)
         reasoning_blocker(router, tokens=9_900)
-        v1 = add_program(router, "v1", tokens=900,
+        v1 = add_program(router, "v1", tokens=2_000,
                          status=ProgramStatus.ACTING, backend_url=URL)
-        v2 = add_program(router, "v2", tokens=900,
+        v2 = add_program(router, "v2", tokens=2_000,
                          status=ProgramStatus.ACTING, backend_url=URL,
                          acting_age=50.0)
         set_measured(router, kv=0.95)  # above the guard ceiling
         await router._reconcile()
-        # required 12000 vs capacity 10000: overflow 2000 > allowance
-        # 1500 -> exactly one smallest ACTING victim paused (frees 1000,
-        # overflow 1000 <= 1500), the other stays resident
+        # required 14200 vs capacity 10000: overflow 4200 > allowance
+        # 3000 -> exactly one smallest ACTING victim paused (frees 2100,
+        # overflow 2100 <= 3000), the other stays resident
         paused = [p for p in (v1, v2) if p.state == ProgramState.PAUSED]
         assert len(paused) == 1, [v1.state, v2.state]
-        assert MEASURED_MAX_OVERBOOK == 0.15  # the band this test pins
+        assert MEASURED_MAX_OVERBOOK == 0.30  # the band this test pins
         await close(router)
     run(body())

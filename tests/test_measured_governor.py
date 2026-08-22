@@ -54,9 +54,10 @@ def add_queued_program(router, pid, *, tokens, waited):
     return s
 
 
-def set_measured(router, *, kv, waiting=0, age=0.0, url=URL):
+def set_measured(router, *, kv, waiting=0, age=0.0, url=URL, preempt=0):
     router.backends[url].metrics_client.metrics_history.append(
         VLLMMetrics(kv_cache_usage_perc=kv, num_requests_waiting=waiting,
+                    num_preemptions=preempt,
                     timestamp=time.time() - age))
 
 
@@ -92,17 +93,35 @@ def test_hot_gauge_defers_admission_despite_empty_ledger():
 
 
 # -----------------------------------------------------------------------------
-# 2. Backlogged engine admits nobody (previously: ledger door stayed open)
+# 2. Backlogged engine admits nobody (previously: ledger door stayed open).
+#    Backlogged means MORE than MEASURED_TARGET_WAITING queued engine
+#    requests: a small standing queue is healthy — it keeps the engine fed
+#    across scheduler ticks and vLLM times the prefill starts (live
+#    governor run 2026-08-22: waiting>0 shutting every door idled the
+#    gauge at 0.44-0.71 while 30+ programs queued in 45-300s tolls).
 # -----------------------------------------------------------------------------
 
 def test_backlogged_engine_admits_nobody():
     async def body():
         router = governed_router()
-        set_measured(router, kv=0.3, waiting=3)
+        set_measured(router, kv=0.3, waiting=4)  # above target: backlogged
         p = add_queued_program(router, "p", tokens=1_000, waited=5.0)
         await router._reconcile()
         assert p.state == ProgramState.PAUSED
         set_measured(router, kv=0.3, waiting=0)  # backlog clears
+        await router._reconcile()
+        assert p.state == ProgramState.ACTIVE
+        await close(router)
+    run(body())
+
+
+def test_small_engine_backlog_stays_healthy():
+    """waiting == MEASURED_TARGET_WAITING is the fed-engine steady state,
+    not a stop signal."""
+    async def body():
+        router = governed_router()
+        set_measured(router, kv=0.3, waiting=3)  # at target: healthy
+        p = add_queued_program(router, "p", tokens=1_000, waited=5.0)
         await router._reconcile()
         assert p.state == ProgramState.ACTIVE
         await close(router)
@@ -189,7 +208,7 @@ def test_direct_door_governed():
         state.total_tokens = 1_000
         set_measured(router, kv=0.95)
         assert router._select_backend_for_new_program(1_000, state) is None
-        set_measured(router, kv=0.3, waiting=3)
+        set_measured(router, kv=0.3, waiting=4)
         assert router._select_backend_for_new_program(1_000, state) is None
         set_measured(router, kv=0.3)
         assert router._select_backend_for_new_program(1_000, state) == URL
@@ -296,6 +315,166 @@ def test_idleness_swap_respects_governor():
     run(body())
 
 
+def test_debt_band_is_a_monotone_real_ledger_bound():
+    """Second governor audit (2026-08-22), defects 1-3: the debt bound's
+    base must be the REAL ledger. A decayed base is non-monotone in the
+    resident set — a melted ACTING resident "repays" debt with nothing
+    released — which un-bounds cumulative booking (6.5x cap in 9 cycles)
+    and neuters the aged clamp. Two sides pinned: the 0.30 band covers
+    the STRUCTURAL time-slicing overbook (a modest waiter admits past a
+    ~full real ledger), and it refuses what decay would happily grant (a
+    fat waiter behind a fully-booked-but-melted blocker stays queued)."""
+    async def body():
+        router = governed_router()
+        add_program(router, "blocker", tokens=9_900,
+                    status=ProgramStatus.ACTING, backend_url=URL,
+                    acting_age=600.0)  # melted: decayed weight ~0
+        set_measured(router, kv=0.3)
+        fat = add_queued_program(router, "fat", tokens=5_000, waited=5.0)
+        await router._reconcile()
+        # debt_room = 0.30*10_000 + (10_000-9_900-100) = 3_000 < 5_100
+        # even though decayed remaining would be ~9_900
+        assert fat.state == ProgramState.PAUSED
+        set_measured(router, kv=0.3)
+        thin = add_queued_program(router, "thin", tokens=2_500, waited=6.0)
+        await router._reconcile()
+        assert thin.state == ProgramState.ACTIVE  # 2_600 fits the band
+        assert fat.state == ProgramState.PAUSED
+        await close(router)
+    run(body())
+
+
+def test_debt_band_bounds_cumulative_booking_across_windows():
+    """Audit finding 2's actual shape — a steady LOW gauge across many
+    pending windows with residents melting between them. The single-shot
+    slam case cannot catch a non-monotone base: booking must stop at the
+    band no matter how many windows pass (second governor audit repro:
+    the decayed base admitted 59 programs / 6.5x cap in 9 cycles)."""
+    async def body():
+        router = governed_router()
+        backend = router.backends[URL]
+        for cycle in range(10):
+            for p in router.programs.values():
+                if p.state == ProgramState.ACTIVE:
+                    p.status = ProgramStatus.ACTING
+                    p.acting_since = time.time() - 600.0  # melt everyone
+            for dq in router._measured_pending.values():
+                dq.clear()  # pending window expires
+            set_measured(router, kv=0.0)  # gauge never materializes
+            for i in range(5):
+                add_queued_program(router, f"w{cycle}_{i}",
+                                   tokens=1_000, waited=5.0)
+            await router._reconcile()
+        booked = backend.total_program_tokens
+        # ceiling: capacity x (1 + MEASURED_MAX_OVERBOOK), one program of
+        # quantization slack
+        assert booked <= 13_000 + 1_100, booked
+        await close(router)
+    run(body())
+
+
+def test_preemption_trough_is_backlogged():
+    """Second governor audit, defect 5: a preemption FREES the victim's
+    blocks (the gauge DROPS) while parking its request in waiting with a
+    full re-prefill owed that neither the gauge nor pending covers.
+    While the preempt counter advanced within the last MEASURED_STALE_S
+    of scrapes, a small waiting queue must not read healthy — including
+    the trough right AFTER a burst ends, when the counter is flat but
+    the owed re-prefill is still parked. Once the cool-down passes, the
+    same small queue is a fed engine again."""
+    async def body():
+        router = governed_router()
+        set_measured(router, kv=0.9, preempt=0, age=5.0)
+        set_measured(router, kv=0.63, waiting=3, preempt=3)  # storm
+        p = add_queued_program(router, "p", tokens=1_000, waited=5.0)
+        await router._reconcile()
+        assert p.state == ProgramState.PAUSED
+        # burst over (counter flat) but still inside the cool-down window
+        set_measured(router, kv=0.63, waiting=3, preempt=3)
+        await router._reconcile()
+        assert p.state == ProgramState.PAUSED
+        await close(router)
+
+        # cool-down passed: the advance is older than MEASURED_STALE_S,
+        # the same small queue reads as a fed engine
+        router2 = governed_router()
+        set_measured(router2, kv=0.9, preempt=0, age=20.0)
+        set_measured(router2, kv=0.63, waiting=3, preempt=3, age=16.0)
+        set_measured(router2, kv=0.63, waiting=3, preempt=3)
+        p2 = add_queued_program(router2, "p2", tokens=1_000, waited=5.0)
+        await router2._reconcile()
+        assert p2.state == ProgramState.ACTIVE
+        await close(router2)
+    run(body())
+
+
+def test_floor_not_priced_when_gate_not_healthy():
+    """Second governor audit, defect 4: on a blind gate the direct door
+    admits on the pure ledger (rollback semantics) WITHOUT pricing the
+    floor, so charging the floor's fiction against pending booked
+    phantom room away from real waiters (75% of capacity in the repro).
+    The helper returns the raw need on any non-healthy gate."""
+    async def body():
+        router = governed_router()
+        backend = router.backends[URL]
+        set_measured(router, kv=0.05, age=60.0)  # stale -> blind
+        assert router._measured_direct_need(backend, 100) == 100
+        set_measured(router, kv=0.05, waiting=4)  # backlogged
+        assert router._measured_direct_need(backend, 100) == 100
+        set_measured(router, kv=0.05)  # healthy
+        assert router._measured_direct_need(backend, 100) == 300
+        await close(router)
+    run(body())
+
+
+def test_new_program_floor_throttles_cohort():
+    """A no-history program's raw need is ~BUFFER_PER_PROGRAM (100
+    tokens), which made the direct door's measured check vacuous at
+    cohort scale: 48 programs admitted in under a minute (live governor
+    run 2026-08-22 15:39: gauge pinned 0.99, 631 preemptions of pure
+    in-flight thrash). Priced at the floor (3% of capacity), a cold
+    cohort self-throttles at ~F/frac admissions inside one pending
+    window."""
+    async def body():
+        router = governed_router()  # capacity 10_000 -> floor 300
+        set_measured(router, kv=0.0)
+        backend = router.backends[URL]
+        admitted = 0
+        for i in range(60):
+            s = router.get_or_create_program(f"n{i}")
+            s.total_tokens = 0
+            url = router._select_backend_for_new_program(0, s)
+            if url is None:
+                break
+            # mirror _admission_flow's direct branch: register + charge
+            # the floored need against pending
+            backend.register_program(s.program_id, s)
+            s.backend_url = url
+            router._measured_note_admission(
+                backend, router._measured_direct_need(backend, 100))
+            admitted += 1
+        # gauge term: 8_500 - 300n < 300 stops the door at n == 28
+        assert admitted == 28
+        await close(router)
+    run(body())
+
+
+def test_direct_need_floor_helper():
+    async def body():
+        router = governed_router()  # capacity 10_000 -> floor 300
+        backend = router.backends[URL]
+        set_measured(router, kv=0.1)  # healthy gate: floor prices
+        assert router._measured_direct_need(backend, 100) == 300
+        assert router._measured_direct_need(backend, 5_000) == 5_000
+        await close(router)
+        # measured off: raw need passes through (rollback scheduler)
+        router2 = make_router(capacity=10_000, memory_claim=0.0)
+        backend2 = router2.backends[URL]
+        assert router2._measured_direct_need(backend2, 100) == 100
+        await close(router2)
+    run(body())
+
+
 def test_backlogged_keeps_debt_allowance():
     """Audit finding 5: a preemption storm (waiting>0) must not
     withdraw the 0.15 debt allowance — that made the guard mass-pause
@@ -306,7 +485,7 @@ def test_backlogged_keeps_debt_allowance():
                              measured_kv_admission=0.85)
         backend = router.backends[URL]
         set_measured(router, kv=0.5, waiting=4)  # storm: backlogged
-        assert router._measured_debt_allowance(backend) == 1_500.0
+        assert router._measured_debt_allowance(backend) == 3_000.0
         backend.metrics_client.metrics_history.clear()
         set_measured(router, kv=0.5, waiting=0, age=60.0)  # stale: blind
         assert router._measured_debt_allowance(backend) == 0.0
